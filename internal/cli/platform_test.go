@@ -47,7 +47,8 @@ func TestPlatformCommandError(t *testing.T) {
 			for _, command := range append(platformCommands(), "workspace check --remote", "backend supervise development") {
 				t.Run(goos+"/"+arch+"/"+command, func(t *testing.T) {
 					err := platformCommandError(goos, arch, command, protocol.StageBootstrap)
-					if goos == "windows" || goos == "linux" || command == "version" || (goos == "darwin" && (command == "workspace check" || arch == "arm64" && (command == "environment ensure" || command == "backend supervise development"))) {
+					arm64Only := command == "environment check" || command == "environment ensure" || command == "backend supervise development"
+					if goos == "windows" || goos == "linux" || command == "version" || (goos == "darwin" && (command == "workspace check" || arch == "arm64" && arm64Only)) {
 						if err != nil {
 							t.Fatalf("got %v, want nil", err)
 						}

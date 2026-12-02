@@ -11,7 +11,7 @@ func platformCommandError(goos, goarch, command string, stage protocol.Stage) er
 		switch command {
 		case "workspace check":
 			return nil
-		case "environment ensure", "backend supervise development":
+		case "environment check", "environment ensure", "backend supervise development":
 			if goarch == "arm64" {
 				return nil
 			}
