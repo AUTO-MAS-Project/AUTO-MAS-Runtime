@@ -426,6 +426,12 @@ if ($null -ne $existing.assets) {
     }
 }
 
+foreach ($name in $existingAssets.Keys) {
+    if (-not $localFiles.ContainsKey($name)) {
+        throw "unexpected existing CNB asset $name"
+    }
+}
+
 foreach ($name in ($localFiles.Keys | Sort-Object)) {
     $local = $localFiles[$name]
     if ($existingAssets.ContainsKey($name)) {
@@ -496,6 +502,12 @@ if ($DryRun) {
     Write-Host "DRY-RUN: skipping public download verification"
     Write-Host "==> Dry-run complete: no changes were made to CNB"
     exit 0
+}
+
+foreach ($name in $existingAssets.Keys) {
+    if (-not $localFiles.ContainsKey($name)) {
+        throw "unexpected existing CNB asset $name"
+    }
 }
 
 foreach ($name in ($localFiles.Keys | Sort-Object)) {

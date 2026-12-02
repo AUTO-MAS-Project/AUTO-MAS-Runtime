@@ -44,8 +44,9 @@ if ($ManifestPath) {
     }
 }
 if ($ChecksumsPath) {
-    $line = (Get-Content -LiteralPath $ChecksumsPath -Raw).TrimEnd("`r", "`n")
-    if ($line -cne "$hash  $(Split-Path -Leaf $binary)") { throw 'runtime release checksum mismatch' }
+    $leaf = [regex]::Escape((Split-Path -Leaf $binary))
+    $lines = @(Get-Content -LiteralPath $ChecksumsPath | Where-Object { $_ -cmatch "^[0-9a-f]{64}  ${leaf}$" })
+    if ($lines.Count -ne 1 -or $lines[0] -cne "$hash  $(Split-Path -Leaf $binary)") { throw 'runtime release checksum mismatch' }
 }
 $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo($binary)
 if ($metadata.ProductName -cne 'AUTO-MAS Runtime' -or $metadata.ProductVersion -cne $Tag -or
