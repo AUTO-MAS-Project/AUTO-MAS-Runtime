@@ -110,9 +110,8 @@ func killGuardianSession() {
 			return
 		}
 		for _, member := range members {
-			if current, e := unix.Getsid(int(member.PID)); e == nil && current == sid {
-				_ = unix.Kill(int(member.PID), unix.SIGKILL)
-			}
+			// 单次失败由后续扫描和宿主的 WaitEmpty 复验；不回退裸 PID 信号。
+			_ = signalSessionMember(int(member.PID), sid)
 		}
 		select {
 		case <-deadline.C:
@@ -170,21 +169,7 @@ func (j *posixManagedJob) Terminate(uint32) error {
 			return result
 		}
 		for _, member := range members {
-			sid, e := unix.Getsid(int(member.PID))
-			if errors.Is(e, unix.ESRCH) {
-				continue
-			}
-			if e != nil {
-				result = errors.Join(result, e)
-				continue
-			}
-			if sid != j.session {
-				continue
-			}
-			e = unix.Kill(int(member.PID), unix.SIGKILL)
-			if !errors.Is(e, unix.ESRCH) {
-				result = errors.Join(result, e)
-			}
+			result = errors.Join(result, signalSessionMember(int(member.PID), j.session))
 		}
 		select {
 		case <-deadline.C:
@@ -235,6 +220,14 @@ func StartManaged(ctx context.Context, spec StartSpec) (*ManagedProcess, error) 
 		return nil, errors.New("managed process arguments are invalid")
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// 在启动任何后代前证明 pidfd 可用，不能回退有 PID 复用窗口的 Kill。
+	probeFD, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Close(probeFD); err != nil {
 		return nil, err
 	}
 	executable, err := os.Executable()

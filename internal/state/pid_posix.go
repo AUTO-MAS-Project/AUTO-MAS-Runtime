@@ -38,7 +38,7 @@ func (*SystemPIDProbe) Alive(ctx context.Context, pid uint32) (bool, error) {
 	if err != nil {
 		return false, &PIDProbeError{Operation: "kill-probe", PID: pid, Cause: err}
 	}
-	return true, nil
+	return posixRunning(pid)
 }
 
 // CreatedAt 返回可重复比较的内核创建身份。

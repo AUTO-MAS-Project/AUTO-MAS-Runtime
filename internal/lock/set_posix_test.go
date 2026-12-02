@@ -4,11 +4,14 @@ package lock_test
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/lock"
@@ -215,4 +218,71 @@ func TestLinuxLock_RejectsUnsupportedFilesystem(t *testing.T) {
 		_ = set.Close()
 		t.Fatal("got accepted procfs, want unsupported filesystem rejection")
 	}
+}
+
+func TestLinuxLock_ZombieOwnerRecoversLease(t *testing.T) {
+	root := t.TempDir()
+	command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPOSIXLock_ExitHelper$")
+	command.Env = append(os.Environ(), "M11_LOCK_HELPER_ROOT="+root)
+	out, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	t.Cleanup(func() {
+		if !waited {
+			// 失败路径由 CommandContext 取消，仍需 Wait 回收已启动的子进程。
+			_ = command.Wait()
+		}
+	})
+	output, err := io.ReadAll(out)
+	if err != nil || !strings.Contains(string(output), "ready") {
+		t.Fatalf("got %q, %v, want helper ready", output, err)
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for {
+		data, err := os.ReadFile("/proc/" + strconv.Itoa(command.Process.Pid) + "/stat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := strings.Fields(string(data[strings.LastIndexByte(string(data), ')')+1:]))
+		if len(fields) > 0 && fields[0] == "Z" {
+			break
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatal("helper did not become a zombie")
+		}
+	}
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err := lock.NewSet(t.Context(), layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := set.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	result, err := set.AcquireBackend(t.Context())
+	if err != nil || !result.Recovered() {
+		t.Fatalf("got recovered=%v, %v, want dead zombie owner recovered", result.Recovered(), err)
+	}
+	if err := result.Lease().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	waited = true
 }
