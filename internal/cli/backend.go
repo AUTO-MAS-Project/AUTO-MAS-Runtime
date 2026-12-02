@@ -285,7 +285,7 @@ func runBackendSuperviseSession(
 	if mode == backendModeDevelopment {
 		capability = command + " development"
 	}
-	if failure := platformCommandError(runtime.GOOS, capability, stage); failure != nil {
+	if failure := platformCommandError(runtime.GOOS, runtime.GOARCH, capability, stage); failure != nil {
 		telemetryState.operationErr = failure
 		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, failure)
 		return exitCode

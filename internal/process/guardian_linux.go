@@ -13,6 +13,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const guardianArgument = "--internal-posix-guardian-v1"
+
 func killGuardianSession() {
 	// 自身 PID 固定 session 身份，清理期间不会把复用的 PID 当作受管边界。
 	sid := os.Getpid()
@@ -41,6 +43,7 @@ func killGuardianSession() {
 }
 
 type posixManagedJob struct {
+	posixJob
 	guardian *exec.Cmd
 	life     *os.File
 	session  int
@@ -52,8 +55,6 @@ type posixManagedJob struct {
 	waitErr  error
 }
 
-func (*posixManagedJob) Assign(uint32) error             { return ErrUnsupported }
-func (*posixManagedJob) assignProcess(*os.Process) error { return ErrUnsupported }
 func (j *posixManagedJob) snapshot() ([]Info, error) {
 	probe := state.NewSystemPIDProbe()
 	alive, err := probe.Alive(context.Background(), uint32(j.session))
@@ -110,22 +111,7 @@ func (j *posixManagedJob) Terminate(uint32) error {
 	}
 }
 func (j *posixManagedJob) waitEmpty(ctx context.Context) error {
-	timer := time.NewTicker(10 * time.Millisecond)
-	defer timer.Stop()
-	for {
-		members, err := j.snapshot()
-		if err != nil {
-			return err
-		}
-		if len(members) == 0 {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
+	return waitEmptySnapshot(ctx, j.snapshot)
 }
 func (j *posixManagedJob) Close() error {
 	j.once.Do(func() {

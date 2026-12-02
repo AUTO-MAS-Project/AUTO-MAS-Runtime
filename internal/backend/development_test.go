@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -68,16 +67,13 @@ func TestBackendDevelopment_UsesExistingVenvWithoutSync(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("Supervise() error = %v, want context.Canceled", err)
 	}
-	entry, workingDir := "main.py", ""
-	if runtime.GOOS == "darwin" {
-		entry, workingDir = filepath.Join(repo, "main.py"), f.layout.AppRoot()
-	}
-	wantArgs := []string{"run", "--project", repo, "--no-sync", entry}
+	wantArgs := []string{"run", "--project", repo, "--no-sync", "main.py"}
 	if !equalStrings(f.uv.args, wantArgs) {
 		t.Fatalf("uv args = %#v, want %#v", f.uv.args, wantArgs)
 	}
-	if got := f.uv.options.WorkingDir; got != workingDir {
-		t.Fatalf("development working dir = %q, want %q", got, workingDir)
+	// C6 只改 managed：development 不传 WorkingDir，cwd 仍由 ProjectDir（--repo）决定。
+	if got := f.uv.options.WorkingDir; got != "" {
+		t.Fatalf("development working dir = %q, want empty so it falls back to the repo", got)
 	}
 	if got, want := f.uv.options.ProjectDir, repo; got != want {
 		t.Fatalf("development project dir = %q, want %q", got, want)

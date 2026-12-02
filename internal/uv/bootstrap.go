@@ -219,7 +219,7 @@ func NewBootstrapper(
 	if err != nil {
 		return nil, fmt.Errorf("create uv rotator: %w", err)
 	}
-	artifact, err := ArtifactFor(runtime.GOOS, runtime.GOARCH)
+	artifact, err := CurrentArtifact()
 	if err != nil {
 		return nil, err
 	}

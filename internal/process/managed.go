@@ -195,9 +195,6 @@ func (p *ManagedProcess) Close() error {
 	}
 	p.closeOnce.Do(func() {
 		p.closeError = p.job.Close()
-		p.mu.Lock()
-		p.closeError = errors.Join(p.closeError, p.waitErr)
-		p.mu.Unlock()
 		close(p.closed)
 	})
 	return p.closeError

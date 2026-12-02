@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"runtime"
 	"strings"
 	"sync"
 
@@ -48,7 +47,7 @@ func newNetworkRanker(emitter *protocol.Emitter, opLog *workspaceLogBinding) (*m
 	if err != nil {
 		return nil, err
 	}
-	artifact, err := uv.ArtifactFor(runtime.GOOS, runtime.GOARCH)
+	artifact, err := uv.CurrentArtifact()
 	if err != nil {
 		return nil, err
 	}
