@@ -90,7 +90,7 @@ func TestDarwinState_WriteTimingEvents(t *testing.T) {
 	if _, err := files.WriteAtomic(t.Context(), StateMutation, []byte("state")); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"wait", "acquired", "write-finished", "released"}; !slices.Equal(events, want) {
+	if want := []string{"wait", "acquired", "temp-created", "temp-synced", "renamed", "write-synced", "write-finished", "released"}; !slices.Equal(events, want) {
 		t.Fatalf("events = %v, want %v", events, want)
 	}
 }

@@ -15,7 +15,7 @@ import (
 // replaceDarwin 以同目录独占临时文件、文件同步和 rename 提交状态替换。
 //
 // 提交前复核目录身份，失败时只清理本次创建的临时文件。
-func replaceDarwin(ctx context.Context, directory *darwinDirectory, name string, data []byte) (bool, error) {
+func replaceDarwin(ctx context.Context, directory *darwinDirectory, name string, data []byte, trace func(string)) (bool, error) {
 	if err := verifyDarwinStateDirectory(directory, directory.identity); err != nil {
 		return false, err
 	}
@@ -38,12 +38,14 @@ func replaceDarwin(ctx context.Context, directory *darwinDirectory, name string,
 	if err != nil {
 		return false, err
 	}
+	trace("temp-created")
 	_, err = file.Write(data)
 	if err == nil {
 		err = file.Sync()
 	}
 	err = errors.Join(err, file.Close())
 	if err == nil {
+		trace("temp-synced")
 		err = verifyDarwinStateDirectory(directory, directory.identity)
 	}
 	if err == nil {
@@ -52,5 +54,10 @@ func replaceDarwin(ctx context.Context, directory *darwinDirectory, name string,
 	if err != nil {
 		return false, errors.Join(err, unix.Unlinkat(int(directory.file.Fd()), temp, 0))
 	}
-	return true, directory.file.Sync()
+	trace("renamed")
+	err = directory.file.Sync()
+	if err == nil {
+		trace("write-synced")
+	}
+	return true, err
 }
