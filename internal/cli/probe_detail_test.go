@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"runtime"
 	"testing"
 	"time"
 
@@ -105,7 +104,7 @@ func TestUVDownloadProgress_CarriesItemSourceAndRate(t *testing.T) {
 	if len(downloads) != 3 {
 		t.Fatalf("uv.download events = %d, want 3", len(downloads))
 	}
-	artifact, err := uv.ArtifactFor(runtime.GOOS, runtime.GOARCH)
+	artifact, err := uv.CurrentArtifact()
 	if err != nil {
 		t.Fatal(err)
 	}

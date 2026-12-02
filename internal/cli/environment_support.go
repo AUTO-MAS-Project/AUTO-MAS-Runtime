@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"time"
 
@@ -723,8 +722,8 @@ func uvDownloadProgressWithClock(emitter *protocol.Emitter, clock func() time.Ti
 		lastReceived int64
 		hasLast      bool
 	)
+	artifact, err := uv.CurrentArtifact()
 	return func(progress mirror.DownloadProgress) error {
-		artifact, err := uv.ArtifactFor(runtime.GOOS, runtime.GOARCH)
 		if err != nil {
 			return err
 		}

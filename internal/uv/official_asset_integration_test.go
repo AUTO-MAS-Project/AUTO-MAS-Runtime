@@ -14,7 +14,7 @@ import (
 
 // TestIntegration_OfficialUVArtifact 验证显式提供的官方 uv ZIP 可被真实解压和执行。
 func TestIntegration_OfficialUVArtifact(t *testing.T) {
-	artifact, err := ArtifactFor(runtime.GOOS, runtime.GOARCH)
+	artifact, err := CurrentArtifact()
 	if err != nil {
 		t.Fatal(err)
 	}

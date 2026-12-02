@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -44,20 +43,22 @@ func TestPlatformCommandRegistry(t *testing.T) {
 
 func TestPlatformCommandError(t *testing.T) {
 	for _, goos := range []string{"windows", "darwin", "linux"} {
-		for _, command := range append(platformCommands(), "workspace check --remote", "backend supervise development") {
-			t.Run(goos+"/"+command, func(t *testing.T) {
-				err := platformCommandError(goos, command, protocol.StageBootstrap)
-				if goos == "windows" || goos == "linux" || command == "version" || (goos == "darwin" && (command == "workspace check" || runtime.GOARCH == "arm64" && (command == "environment ensure" || command == "backend supervise development"))) {
-					if err != nil {
-						t.Fatalf("got %v, want nil", err)
+		for _, arch := range []string{"arm64", "amd64"} {
+			for _, command := range append(platformCommands(), "workspace check --remote", "backend supervise development") {
+				t.Run(goos+"/"+arch+"/"+command, func(t *testing.T) {
+					err := platformCommandError(goos, arch, command, protocol.StageBootstrap)
+					if goos == "windows" || goos == "linux" || command == "version" || (goos == "darwin" && (command == "workspace check" || arch == "arm64" && (command == "environment ensure" || command == "backend supervise development"))) {
+						if err != nil {
+							t.Fatalf("got %v, want nil", err)
+						}
+						return
 					}
-					return
-				}
-				failure, ok := err.(operationError)
-				if !ok || failure.Code() != protocol.CodeUnsupportedMode || failure.Stage() != protocol.StageBootstrap {
-					t.Fatalf("got %v, want UNSUPPORTED_MODE at bootstrap", err)
-				}
-			})
+					failure, ok := err.(operationError)
+					if !ok || failure.Code() != protocol.CodeUnsupportedMode || failure.Stage() != protocol.StageBootstrap {
+						t.Fatalf("got %v, want UNSUPPORTED_MODE at bootstrap", err)
+					}
+				})
+			}
 		}
 	}
 }

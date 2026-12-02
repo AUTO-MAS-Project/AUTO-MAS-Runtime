@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-const guardianArgument = "--internal-posix-guardian-v1"
+type posixJob struct{}
+
+func (posixJob) Assign(uint32) error             { return ErrUnsupported }
+func (posixJob) assignProcess(*os.Process) error { return ErrUnsupported }
 
 type guardianSpec struct {
 	Executable string
@@ -214,3 +217,22 @@ func StartManaged(ctx context.Context, spec StartSpec) (*ManagedProcess, error) 
 
 // ResumeSuspended 在 POSIX 上无需恢复；进程组在 exec 前由内核设置。
 func ResumeSuspended(*os.Process) error { return nil }
+
+func waitEmptySnapshot(ctx context.Context, snapshot func() ([]Info, error)) error {
+	timer := time.NewTicker(10 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		members, err := snapshot()
+		if err != nil {
+			return err
+		}
+		if len(members) == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
