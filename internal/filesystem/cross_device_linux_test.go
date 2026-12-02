@@ -2,10 +2,12 @@ package filesystem_test
 
 import (
 	"errors"
+	"testing"
+
+	"golang.org/x/sys/unix"
+
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
-	"golang.org/x/sys/unix"
-	"testing"
 )
 
 func TestLinuxFilesystem_CrossDevice(t *testing.T) {
@@ -13,17 +15,17 @@ func TestLinuxFilesystem_CrossDevice(t *testing.T) {
 	if err := unix.Stat("/dev", &root); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Stat("/dev/shm", &child); err != nil {
+	if err := unix.Stat("/dev/pts", &child); err != nil {
 		t.Fatal(err)
 	}
 	if root.Dev == child.Dev {
-		t.Fatal("cross-device gate requires a distinct /dev/shm mount")
+		t.Fatal("cross-device gate requires a distinct /dev/pts mount")
 	}
 	layout, err := config.NewLayout("/dev", "/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	lease, err := filesystem.OpenManagedDirectory(t.Context(), layout, "/dev/shm")
+	lease, err := filesystem.OpenManagedDirectory(t.Context(), layout, "/dev/pts")
 	if err == nil {
 		_ = lease.Close()
 		t.Fatal("got cross-device lease, want EXDEV rejection")
