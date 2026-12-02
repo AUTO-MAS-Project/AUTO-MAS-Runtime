@@ -65,3 +65,10 @@
 - C13（`42561d2`）：macOS 使用当前系统的产品版本、Darwin 内核信息、目标架构及精确 CPython 版本规划依赖制品。先证明原实现选中要求 macOS 99 的 wheel，再验证修复后 macOS 15 只登记可用的 universal2 制品及准确字节数。新增 Intel、ARM64、macOS 26 和旧版 universal2 标签矩阵。
 - 未知 marker、同名多版本、无兼容候选及并列候选标记为不可估算。真实同步入口回归验证此时不创建中继，改走既有逐源轮换，原锁及暂存边界保持正确。可估算锁仍通过回环 TLS 中继组件，覆盖错误制品校验、换源和取消。
 - 本机 Go 1.26.11 的 UV、Relay、Mirror 定向 race、全仓 vet/build、Windows/Intel 交叉构建均退出 0。带官方 ARM64 uv 归档执行 `bash scripts/verify-posix.sh` 退出 0，脚本实际运行新增 Darwin 用例。Intel 和 macOS 26 托管运行及真正主项目依赖全部下载仍待验收。
+
+## 2026-12-03 只读诊断与远端检查
+
+- C14（`5918b98`）：Apple Silicon 的 `doctor` 和 `workspace check --remote` 契约测试先因平台门失败，放行后通过。远端 HTTPS 组件通过测试 CA 完成一次引用发现、零次 pack 请求。离线零请求；同提交、新提交、失败分类和取消均有定向用例。
+- 在 macOS 15.7.7 ARM64 上，真实 Runtime 对已安装 uv/Python 的根执行 `doctor --offline`，正常完成 9 项检查，前后目录清单和普通文件 SHA-256 完全一致。真实 `workspace check --remote` 查询 GitHub 的 `release/v5.5.0-beta.3`，返回远端提交 `bd87438ba3caa9da5c3f1e3bef4b528f725146a9`、`updateAvailable=true`，目录与摘要完全一致。离线请求返回 `NETWORK_UNAVAILABLE`、退出 30；按既有失败诊断契约，仅新增 workspace check 日志。
+- 带官方 ARM64 uv 归档的 `verify-posix.sh` 退出 0，已实际执行 doctor 二进制冒烟、CLI/诊断/远端组件定向 race。全仓 vet/build、Windows/Intel 交叉构建及 diff 检查通过。Intel 原生诊断和 macOS 26 仍待验证；Darwin 当前的遥测禁用策略保持原样。
+- C15 基线：Darwin 原生 race 的浅克隆、Git 原子替换、Git 恢复组件矩阵和离线暂存激活用例通过，生产命令门待后续验收。
