@@ -72,3 +72,10 @@
 - 在 macOS 15.7.7 ARM64 上，真实 Runtime 对已安装 uv/Python 的根执行 `doctor --offline`，正常完成 9 项检查，前后目录清单和普通文件 SHA-256 完全一致。真实 `workspace check --remote` 查询 GitHub 的 `release/v5.5.0-beta.3`，返回远端提交 `bd87438ba3caa9da5c3f1e3bef4b528f725146a9`、`updateAvailable=true`，目录与摘要完全一致。离线请求返回 `NETWORK_UNAVAILABLE`、退出 30；按既有失败诊断契约，仅新增 workspace check 日志。
 - 带官方 ARM64 uv 归档的 `verify-posix.sh` 退出 0，已实际执行 doctor 二进制冒烟、CLI/诊断/远端组件定向 race。全仓 vet/build、Windows/Intel 交叉构建及 diff 检查通过。Intel 原生诊断和 macOS 26 仍待验证；Darwin 当前的遥测禁用策略保持原样。
 - C15 基线：Darwin 原生 race 的浅克隆、Git 原子替换、Git 恢复组件矩阵和离线暂存激活用例通过，生产命令门待后续验收。
+
+## 2026-12-03 暂存、同步和恢复
+
+- C15（`1f22fc3`）：Apple Silicon 放行 `workspace stage / sync`，Intel 保留原门禁。CLI 契约先因 `UNSUPPORTED_MODE` 失败，放行后通过。Darwin 验证脚本纳入 Git HTTPS 组件、alpha 绑定、离线暂存激活及重命名中断恢复。
+- 真实 ARM64 Runtime 在临时根从 GitHub 浅克隆 `release/v5.5.0-beta.2`。暂存后原 HEAD 不变，离线 `workspace sync` 激活 `5ce950909c5e68cb16fc2764fe60e91d71ff983b`，随后升级至 beta.3 的 `bd87438ba3caa9da5c3f1e3bef4b528f725146a9` 并降回 beta.2。四次退出 0，使用者数据与 venv 哨兵保留，三次激活均无临时 Git 目录或 mutation/update 事务残留。
+- 独立临时根在真实 clone 阶段发送 stdin `cancel`，退出 130，唯一末尾 result 为 `OPERATION_CANCELLED`；原仓库、用户数据及无遗留事务检查通过。正式与 alpha 的两次重命名前后恢复用例在默认 APFS 各通过 10 轮 race，大小写敏感 APFS 上 Git 组件与恢复矩阵复验通过。
+- `verify-posix.sh`、全仓 vet/build、Windows 与 Intel 交叉构建均退出 0。Intel/macOS 26 原生运行与实际 alpha 远端仍待验。用于 C15 的 beta.2 发布分支缺少依赖验收所需的 `.python-version` 和 `uv.lock`，C16 可使用含这两项的实际 AUTO-MAS 修订。
