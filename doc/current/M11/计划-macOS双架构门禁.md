@@ -58,3 +58,4 @@
 - C12（`b168886`）：macOS 15.7.7 ARM64、Go 1.26.11。使用临时浅克隆和真实 Runtime，指定 `--mirror uv=github --mirror python=github environment repair`，从空受管环境安装官方 uv 0.12.3 和精确 CPython 3.12.13。退出码 0，NDJSON 最终结果为 `OK`，解释器为 ARM64 Mach-O。仓库与用户数据哨兵保留，未创建项目 venv，mutation 事务已清理。
 - 同一环境中 `--offline environment check` 返回就绪 uv 与 Python 3.12.13，目录清单及普通文件的 SHA-256 前后一致。`--offline environment ensure` 保留 uv inode，无网络测速和下载字节事件，两条命令均退出 0。
 - `TestEnvironmentRepair_PreservesStableState` 先因平台门返回 2，开放 ARM64 后通过。环境修复契约、stdin 取消和平台边界均通过定向 race，`go vet ./internal/cli` 与 `darwin/amd64` Runtime 交叉构建通过。Intel 二进制经 Rosetta 验证 `version`，Intel 原生修复和链接专项矩阵仍待验收。
+- 独立临时根复跑真实修复，在收到首条带下载字节数的 `uv.download` 事件后发送 stdin `cancel`。Runtime 退出 130，NDJSON 序列连续且唯一末尾 `result` 为 `OPERATION_CANCELLED`，无 `.part` 或 mutation 事务残留，源码树及用户数据、项目 venv 哨兵保持完好。
