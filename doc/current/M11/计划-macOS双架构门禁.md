@@ -59,3 +59,9 @@
 - 同一环境中 `--offline environment check` 返回就绪 uv 与 Python 3.12.13，目录清单及普通文件的 SHA-256 前后一致。`--offline environment ensure` 保留 uv inode，无网络测速和下载字节事件，两条命令均退出 0。
 - `TestEnvironmentRepair_PreservesStableState` 先因平台门返回 2，开放 ARM64 后通过。环境修复契约、stdin 取消和平台边界均通过定向 race，`go vet ./internal/cli` 与 `darwin/amd64` Runtime 交叉构建通过。Intel 二进制经 Rosetta 验证 `version`，Intel 原生修复和链接专项矩阵仍待验收。
 - 独立临时根复跑真实修复，在收到首条带下载字节数的 `uv.download` 事件后发送 stdin `cancel`。Runtime 退出 130，NDJSON 序列连续且唯一末尾 `result` 为 `OPERATION_CANCELLED`，无 `.part` 或 mutation 事务残留，源码树及用户数据、项目 venv 哨兵保持完好。
+
+## 2026-12-03 依赖规划与中继
+
+- C13（`42561d2`）：macOS 使用当前系统的产品版本、Darwin 内核信息、目标架构及精确 CPython 版本规划依赖制品。先证明原实现选中要求 macOS 99 的 wheel，再验证修复后 macOS 15 只登记可用的 universal2 制品及准确字节数。新增 Intel、ARM64、macOS 26 和旧版 universal2 标签矩阵。
+- 未知 marker、同名多版本、无兼容候选及并列候选标记为不可估算。真实同步入口回归验证此时不创建中继，改走既有逐源轮换，原锁及暂存边界保持正确。可估算锁仍通过回环 TLS 中继组件，覆盖错误制品校验、换源和取消。
+- 本机 Go 1.26.11 的 UV、Relay、Mirror 定向 race、全仓 vet/build、Windows/Intel 交叉构建均退出 0。带官方 ARM64 uv 归档执行 `bash scripts/verify-posix.sh` 退出 0，脚本实际运行新增 Darwin 用例。Intel 和 macOS 26 托管运行及真正主项目依赖全部下载仍待验收。
