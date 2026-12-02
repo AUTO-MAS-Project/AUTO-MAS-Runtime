@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -43,10 +44,10 @@ func TestPlatformCommandRegistry(t *testing.T) {
 
 func TestPlatformCommandError(t *testing.T) {
 	for _, goos := range []string{"windows", "darwin", "linux"} {
-		for _, command := range append(platformCommands(), "workspace check --remote") {
+		for _, command := range append(platformCommands(), "workspace check --remote", "backend supervise development") {
 			t.Run(goos+"/"+command, func(t *testing.T) {
 				err := platformCommandError(goos, command, protocol.StageBootstrap)
-				if goos == "windows" || goos == "linux" || command == "version" || (goos == "darwin" && command == "workspace check") {
+				if goos == "windows" || goos == "linux" || command == "version" || (goos == "darwin" && (command == "workspace check" || runtime.GOARCH == "arm64" && (command == "environment ensure" || command == "backend supervise development"))) {
 					if err != nil {
 						t.Fatalf("got %v, want nil", err)
 					}

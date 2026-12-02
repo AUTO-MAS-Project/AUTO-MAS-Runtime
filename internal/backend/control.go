@@ -3,6 +3,8 @@ package backend
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -17,8 +19,7 @@ const (
 	defaultShutdownTimeout        = 5 * time.Second
 	defaultRestartDelay           = 2 * time.Second
 	controlDrainTimeout           = time.Second
-	// developmentEntryArgument 是 development 模式沿用的相对入口：cwd 就是
-	// --repo 指定的源码目录，绝对路径只属于 managed（增补 1 C6 第 2 条）。
+	// 开发模式从调用方选择的源码目录加载入口。
 	developmentEntryArgument = "main.py"
 )
 
@@ -1336,7 +1337,7 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 	projectDir := s.layout.RepoDir()
 	projectEnvDir := ""
 	// managed 的 cwd 与入口按增补 1 C6 固定为 app-root 与绝对入口路径；
-	// development 保持空 WorkingDir（回退 --repo）与裸入口，行为不变。
+	// macOS 源码桌面同样把用户数据与源码分开。
 	workingDir := s.layout.AppRoot()
 	entryArgument := s.layout.BackendEntryFile()
 	var identity *uv.SupervisionIdentity
@@ -1349,6 +1350,10 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 		}
 		workingDir = ""
 		entryArgument = developmentEntryArgument
+		if runtime.GOOS == "darwin" {
+			workingDir = s.layout.AppRoot()
+			entryArgument = filepath.Join(projectDir, developmentEntryArgument)
+		}
 	} else {
 		identity = &uv.SupervisionIdentity{Version: revision.Version, Commit: revision.Commit}
 	}

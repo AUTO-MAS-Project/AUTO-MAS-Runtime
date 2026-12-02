@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -47,9 +48,13 @@ func newNetworkRanker(emitter *protocol.Emitter, opLog *workspaceLogBinding) (*m
 	if err != nil {
 		return nil, err
 	}
+	artifact, err := uv.ArtifactFor(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return nil, err
+	}
 	ranker.SetTarget(mirror.KindUV, mirror.ProbeTarget{
 		Kind:        mirror.KindUV,
-		Path:        uv.FixedVersion + "/" + uv.WindowsX64Artifact,
+		Path:        uv.FixedVersion + "/" + artifact.Name,
 		WindowBytes: mirror.DefaultProbeWindowBytes,
 	})
 	ranker.SetTarget(mirror.KindGit, mirror.ProbeTarget{Kind: mirror.KindGit, Path: gitProbePath})
