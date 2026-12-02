@@ -104,8 +104,12 @@ func TestUVDownloadProgress_CarriesItemSourceAndRate(t *testing.T) {
 	if len(downloads) != 3 {
 		t.Fatalf("uv.download events = %d, want 3", len(downloads))
 	}
+	artifact, err := uv.CurrentArtifact()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, event := range downloads {
-		if eventString(event, "item") != uv.WindowsX64Artifact || eventString(event, "source") != "edgeone-gh-proxy" {
+		if eventString(event, "item") != artifact.Name || eventString(event, "source") != "edgeone-gh-proxy" {
 			t.Fatalf("event item/source = %q/%q", eventString(event, "item"), eventString(event, "source"))
 		}
 	}

@@ -49,6 +49,7 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 				deps.ctx,
 				deps,
 				commandPath(cmd),
+				mode,
 				protocol.StageBackendSpawn,
 				func(ctx context.Context, emitter *protocol.Emitter, mailbox *backend.ControlMailbox, control *backendControl) (sessionSuccess, error) {
 					if mode == "" {
@@ -239,7 +240,7 @@ func parseBackendShutdownTimeout(raw string) (time.Duration, error) {
 func runBackendSuperviseSession(
 	ctx context.Context,
 	deps *deps,
-	command string,
+	command, mode string,
 	stage protocol.Stage,
 	run func(context.Context, *protocol.Emitter, *backend.ControlMailbox, *backendControl) (sessionSuccess, error),
 ) (exitCode int) {
@@ -290,7 +291,11 @@ func runBackendSuperviseSession(
 		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, err)
 		return exitCode
 	}
-	if failure := platformCommandError(runtime.GOOS, command, stage); failure != nil {
+	capability := command
+	if mode == backendModeDevelopment {
+		capability = command + " development"
+	}
+	if failure := platformCommandError(runtime.GOOS, runtime.GOARCH, capability, stage); failure != nil {
 		telemetryState.operationErr = failure
 		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, failure)
 		return exitCode

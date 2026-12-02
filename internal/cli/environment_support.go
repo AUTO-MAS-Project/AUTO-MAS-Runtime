@@ -722,7 +722,11 @@ func uvDownloadProgressWithClock(emitter *protocol.Emitter, clock func() time.Ti
 		lastReceived int64
 		hasLast      bool
 	)
+	artifact, err := uv.CurrentArtifact()
 	return func(progress mirror.DownloadProgress) error {
+		if err != nil {
+			return err
+		}
 		current := progress.Received
 		total := progress.Total
 		percent := progress.Percent
@@ -732,7 +736,7 @@ func uvDownloadProgressWithClock(emitter *protocol.Emitter, clock func() time.Ti
 			Current: &current,
 			Total:   &total,
 			Percent: &percent,
-			Item:    uv.WindowsX64Artifact,
+			Item:    artifact.Name,
 			Source:  progress.Source,
 			Message: "正在下载固定版本 uv",
 		}

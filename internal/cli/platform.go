@@ -3,9 +3,19 @@ package cli
 import "github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 
 // platformCommandError 在原生安全机制通过前关闭未实现的命令，必须先于业务工厂运行。
-func platformCommandError(goos, command string, stage protocol.Stage) error {
-	if goos == "windows" || goos == "linux" || command == "version" || (goos == "darwin" && command == "workspace check") {
+func platformCommandError(goos, goarch, command string, stage protocol.Stage) error {
+	if goos == "windows" || goos == "linux" || command == "version" {
 		return nil
+	}
+	if goos == "darwin" {
+		switch command {
+		case "workspace check":
+			return nil
+		case "environment ensure", "backend supervise development":
+			if goarch == "arm64" {
+				return nil
+			}
+		}
 	}
 	return &commandError{
 		code:    protocol.CodeUnsupportedMode,

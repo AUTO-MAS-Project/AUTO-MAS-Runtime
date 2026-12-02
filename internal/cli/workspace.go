@@ -35,7 +35,7 @@ func workspaceCheckCommand(deps *deps) *cobra.Command {
 						return sessionSuccess{}, flagErr
 					}
 					if remoteRequested {
-						if failure := platformCommandError(runtime.GOOS, "workspace check --remote", protocol.StageWorkspaceCheck); failure != nil {
+						if failure := platformCommandError(runtime.GOOS, runtime.GOARCH, "workspace check --remote", protocol.StageWorkspaceCheck); failure != nil {
 							return sessionSuccess{}, failure
 						}
 					}

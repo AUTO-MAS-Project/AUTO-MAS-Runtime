@@ -76,3 +76,23 @@ func TestDarwinReadManagedFile_Boundaries(t *testing.T) {
 		t.Fatalf("missing parent stat = %v, want not exist", err)
 	}
 }
+
+func TestDarwinReadExternalFile_UsesPinnedPath(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "capabilities")
+	if err := os.WriteFile(target, []byte("abcdef"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := ReadExternalFile(t.Context(), target, 3); err != nil || string(data) != "abc" {
+		t.Fatalf("read external file = %q, %v", data, err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{filepath.Join(alias, "capabilities"), root + "/x/../capabilities"} {
+		if _, err := ReadExternalFile(t.Context(), invalid, 3); err == nil {
+			t.Fatalf("accepted %s", invalid)
+		}
+	}
+}
