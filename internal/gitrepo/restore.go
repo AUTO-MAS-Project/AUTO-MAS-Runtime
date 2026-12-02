@@ -39,18 +39,18 @@ type sourceRestoreFiles struct {
 	replace func(context.Context, sourceRestore) (filesystem.PublishResult, error)
 }
 
-func trackedSourceMatches(ctx context.Context, reader *filesystem.ManagedSourceReader, file *object.File, path string) (bool, error) {
+func trackedSourceMatches(ctx context.Context, reader sourceRestoreFiles, file *object.File, path string) (bool, error) {
 	if (file.Mode != filemode.Regular && file.Mode != filemode.Executable) || file.Size < 0 || file.Size > maxRestoredSourceBytes {
 		return false, errors.New("tracked source has unsupported mode or size")
 	}
-	actual, err := reader.Read(ctx, path, file.Size+1)
+	actual, err := reader.read(ctx, path, file.Size+1)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return int64(len(actual)) == file.Size && plumbing.ComputeHash(plumbing.BlobObject, actual) == file.Hash, nil
+	return actual.exists && int64(len(actual.data)) == file.Size && plumbing.ComputeHash(plumbing.BlobObject, actual.data) == file.Hash, nil
 }
 
 // Restore 以 Commit tree 为准核对跟踪文件；beforeWrite 为 nil 时只统计差异，否则验证后恢复。

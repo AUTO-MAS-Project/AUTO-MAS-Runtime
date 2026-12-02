@@ -35,11 +35,10 @@ func (s *Service) startupInputsMatch(ctx context.Context, lease directoryLease, 
 	if err := verifySourceObject(ctx, repo, plumbing.TreeObject, tree.Hash); err != nil {
 		return false, err
 	}
-	reader, err := filesystem.NewManagedSourceReader(ctx, s.layout)
+	reader, err := restoreFilesFor(gitFiles, s.layout)
 	if err != nil {
 		return false, err
 	}
-	defer func() { returnErr = errors.Join(returnErr, reader.Close()) }()
 	// 旧提交可没有能力声明；已声明的不能因磁盘文件损坏而跳过业务放行。
 	res, err := tree.Tree(path.Dir(config.BackendCapabilitiesPath))
 	if err != nil {
@@ -73,7 +72,7 @@ func (s *Service) startupInputsMatch(ctx context.Context, lease directoryLease, 
 }
 
 // startupModulesMatch 从当前提交枚举 Python 包，覆盖包初始化、传递导入和动态导入。
-func (s *Service) startupModulesMatch(ctx context.Context, repo *git.Repository, tree *object.Tree, reader *filesystem.ManagedSourceReader, prefix string) (bool, error) {
+func (s *Service) startupModulesMatch(ctx context.Context, repo *git.Repository, tree *object.Tree, reader sourceRestoreFiles, prefix string) (bool, error) {
 	if err := verifySourceObject(ctx, repo, plumbing.TreeObject, tree.Hash); err != nil {
 		return false, err
 	}
