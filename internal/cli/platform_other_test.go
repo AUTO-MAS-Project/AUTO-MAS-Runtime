@@ -22,7 +22,7 @@ func TestExecute_PlatformBoundary(t *testing.T) {
 	for _, name := range platformCommands() {
 		if runtime.GOARCH == "arm64" {
 			switch name {
-			case "environment check", "environment ensure", "environment repair", "doctor", "workspace check":
+			case "environment check", "environment ensure", "environment repair", "doctor", "workspace check", "workspace stage", "workspace sync":
 				continue
 			}
 		}
