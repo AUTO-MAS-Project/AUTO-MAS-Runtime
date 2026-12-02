@@ -145,3 +145,44 @@ func TestPOSIXDelete_ProtectUserData(t *testing.T) {
 		t.Fatal("got successful user data deletion, want rejection")
 	}
 }
+
+func TestLinuxDelete_ManagedEnvironmentLinks(t *testing.T) {
+	for _, kind := range []filesystem.DeleteKind{filesystem.DeleteManagedVenv, filesystem.DeleteManagedPython} {
+		t.Run(string(kind), func(t *testing.T) {
+			root := t.TempDir()
+			layout, err := config.NewLayout(root, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := layout.VenvDir()
+			if kind == filesystem.DeleteManagedPython {
+				path = layout.PythonDir()
+			}
+			if err := os.MkdirAll(filepath.Join(path, "bin"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			outside := filepath.Join(t.TempDir(), "keep")
+			if err := os.WriteFile(outside, []byte("shared"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(path, "bin", "python")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(outside, filepath.Join(path, "shared")); err != nil {
+				t.Fatal(err)
+			}
+			op, err := filesystem.New(t.Context(), layout, &posixAuditor{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := op.RemoveTree(t.Context(), filesystem.DeleteRequest{Kind: kind, Target: path, OperationID: "links", Reason: "test"})
+			if err != nil || !got.Removed {
+				t.Fatalf("got %+v, %v, want managed tree removed", got, err)
+			}
+			data, err := os.ReadFile(outside)
+			if err != nil || string(data) != "shared" {
+				t.Fatalf("got %q, %v, want shared inode preserved", data, err)
+			}
+		})
+	}
+}
