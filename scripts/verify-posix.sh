@@ -32,6 +32,7 @@ if [[ "$(go env GOOS)" == "darwin" ]]; then
   go test -race ./internal/lock -run '^TestDarwinLock_' -count=1
   go test -race ./internal/filesystem -run '^TestPOSIXState_' -count=1
   go test -race ./internal/state -count=1
+  go test -race ./internal/uv -run '^(TestPlanLock_Darwin|TestDependencies_(DarwinUnresolvedPlanSkipsRelay|RelayComponent|SyncUsesRelayAndSingleAttempt))' -v -count=1
 else
   go test ./... -count=1
   go test -race ./... -count=1
