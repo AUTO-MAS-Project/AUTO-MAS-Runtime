@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net"
@@ -27,6 +28,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/health"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
@@ -46,6 +48,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 		managed  bool
 		restart  bool
 		reuse    bool
+		broken   bool
 	}{
 		{name: "stdin EOF"},
 		{name: "shutdown control", explicit: true},
@@ -53,6 +56,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 		{name: "managed stdin EOF", managed: true},
 		{name: "single restart", restart: true},
 		{name: "reuse managed environment", reuse: true, explicit: true},
+		{name: "broken stdout and stdin EOF", broken: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.managed && runtime.GOOS == "darwin" {
@@ -116,6 +120,9 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			if tc.force {
 				backendConfig["shutdownDelayMs"] = 10000
 			}
+			if tc.broken {
+				backendConfig["shutdownEvents"] = []any{map[string]string{"stream": "stdout", "line": "closing after host disconnect"}}
+			}
 			if tc.restart {
 				backendConfig["crashAfterHealthRequests"] = 3
 				backendConfig["crashExitCode"] = 73
@@ -178,7 +185,11 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 				select {
 				case event, ok := <-events:
 					if !ok {
-						if !running || results != 1 || tc.restart && runningCount != 2 {
+						expectedResults := 1
+						if tc.broken {
+							expectedResults = 0
+						}
+						if !running || results != expectedResults || tc.restart && runningCount != 2 {
 							t.Fatalf("got running %v results %d stderr %s", running, results, stderr.String())
 						}
 						if tc.force && !forced {
@@ -186,7 +197,12 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 						}
 						select {
 						case err := <-done:
-							if err != nil {
+							if tc.broken {
+								var exitErr *exec.ExitError
+								if !errors.As(err, &exitErr) || exitErr.ExitCode() != int(protocol.ExitCodePreconditionFailed) {
+									t.Fatalf("broken stdout exit = %v, want %d", err, protocol.ExitCodePreconditionFailed)
+								}
+							} else if err != nil {
 								t.Fatal(err)
 							}
 						case <-timeout.C:
@@ -210,6 +226,11 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 					if event["type"] == "state" && event["status"] == "running" {
 						running = true
 						runningCount++
+						if tc.broken {
+							if err := stdout.Close(); err != nil {
+								t.Fatal(err)
+							}
+						}
 						if tc.restart && runningCount == 1 {
 							req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, health.HealthURLForPort(port), nil)
 							if err != nil {
