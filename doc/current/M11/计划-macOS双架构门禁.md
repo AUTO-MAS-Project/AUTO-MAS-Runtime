@@ -42,3 +42,13 @@
 | C23 发布 | 最终 Mach-O 架构/部署目标、五资产清单、Windows 签名、下载后的 NDJSON。 |
 | C24 桌面 | 两架构安装包、固定资产和 SHA-256、用户可写位置、Gatekeeper 及升级。 |
 | C25 回写 | 授权后的 GitHub/CNB 下载、冒烟与双端摘要，同候选逐项登记。 |
+
+## 2026-12-02 本机实施记录
+
+- C06（`5d18f4b`）：macOS 15.7.7 ARM64、Go 1.26.11。临时文件创建、文件同步、rename、目录同步、unlink、删除目录同步六个断点均由子进程确认后强杀。默认 APFS 与已挂载的大小写敏感 APFS 上，`TestPOSIXState_WriterKilledAtCutpoints` 各通过 20 轮 race，证明重新打开后的权威状态与后续写入。整机断电耐久性待单独验证。
+- C07/C08（`e8b42ed`、`f84f775`）：继承 #53 两笔提交，并保留命令注册表、双架构能力断言及 NDJSON 零副作用检查。真实 launchd 测试覆盖 Runtime/guard 强杀、显式脱离与普通终止，退出码均为 0。
+- C09（`6b4f00b`）：真实 Runtime 配合假 uv 与后端，通过 development 的 stdin EOF、显式 shutdown、超时强杀、单次重启及复用受管环境。复用用例匹配 uv 的受管解释器参数并检查源码目录未创建 `.venv`。真实 Python 后端及 Electron 握手待验。
+- C10（`8f108ba`）：断 stdout 后再关 stdin 的黑盒先以 SIGPIPE 终止，修复后三轮 race 均保留后端优雅关闭并按 C13 报告退出码 20。复验 Darwin 日志文件、双流、UTF-8、关闭及离线遥测隔离、uv 子进程环境隔离。Windows 和 Linux amd64 入口交叉构建通过。
+- C11（`cfd52fc`）：Darwin 与 Linux 共用官方 uv 制品验证步骤，托管 CI 缺少归档路径时失败。原生 ARM64 归档通过固定 SHA-256、解包、Mach-O 架构和 uv 版本实测。Intel 制品原生结果待托管 CI。
+- C12（`c613d97`）：ARM64 分项开放只读 `environment check`，缺失根测试先以 `UNSUPPORTED_MODE` 红灯，放行后契约测试与真实离线二进制通过，根目录保持不存在。Intel 放行、真实受管 Python 安装和 `environment repair` 待验。
+- 汇总：在 `c613d97` 上设置 `GITHUB_ACTIONS=true` 和本机官方 ARM64 归档路径，执行 `bash scripts/verify-posix.sh`，退出码 0。该脚本仍使用现阶段 Darwin 定向测试范围。双架构全仓、macOS 26、Windows 桌面回归及发行门禁继续待验。
