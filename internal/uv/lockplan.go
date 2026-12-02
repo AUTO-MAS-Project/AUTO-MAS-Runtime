@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -243,8 +244,8 @@ func wheelScoreFor(fileName string, pythonVersion PythonVersion, goos, goarch st
 				platformScore = max(platformScore, 2)
 			}
 		default:
-			if targetWheelPlatform(tag, goos, goarch) {
-				platformScore = max(platformScore, 2)
+			if goos == "linux" {
+				platformScore = max(platformScore, linuxWheelPlatformScore(tag, goarch))
 			}
 		case "any":
 			platformScore = max(platformScore, 1)
@@ -285,6 +286,9 @@ func wheelScoreFor(fileName string, pythonVersion PythonVersion, goos, goarch st
 	if pythonScore == 0 {
 		return 0
 	}
+	if goos == "linux" {
+		return abiScore*10000 + pythonScore*1000 + platformScore
+	}
 	return platformScore*100 + abiScore*10 + pythonScore
 }
 
@@ -323,20 +327,49 @@ func toLockArtifact(name string, entry *lockArtifactEntry) (LockArtifact, error)
 	}, nil
 }
 
-func targetWheelPlatform(tag, goos, goarch string) bool {
+// linuxWheelPlatformScore 使用本轮唯一支持的 Ubuntu 24.04 glibc 2.39 基线。
+// 兼容标签按 glibc 下限从高到低排序，原生 linux 标签排在 manylinux 之后。
+func linuxWheelPlatformScore(tag, goarch string) int {
 	arch := "x86_64"
+	minimum := 5
 	if goarch == "arm64" {
 		arch = "aarch64"
+		minimum = 17
+	} else if goarch != "amd64" {
+		return 0
 	}
-	if goos == "linux" {
-		return strings.HasPrefix(tag, "manylinux_") && strings.HasSuffix(tag, "_"+arch) || tag == "linux_"+arch || strings.HasPrefix(tag, "manylinux2014_") && strings.HasSuffix(tag, "_"+arch) || goarch == "amd64" && (tag == "manylinux1_x86_64" || tag == "manylinux2010_x86_64")
+	if tag == "linux_"+arch {
+		return 2
 	}
-	if goos == "darwin" {
-		arch = "x86_64"
-		if goarch == "arm64" {
-			arch = "arm64"
+	if !strings.HasSuffix(tag, "_"+arch) {
+		return 0
+	}
+	base := strings.TrimSuffix(tag, "_"+arch)
+	minor := 0
+	switch base {
+	case "manylinux1":
+		if goarch == "amd64" {
+			minor = 5
 		}
-		return strings.HasPrefix(tag, "macosx_") && (strings.HasSuffix(tag, "_"+arch) || strings.HasSuffix(tag, "_universal2"))
+	case "manylinux2010":
+		if goarch == "amd64" {
+			minor = 12
+		}
+	case "manylinux2014":
+		minor = 17
+	default:
+		parts := strings.Split(strings.TrimPrefix(base, "manylinux_"), "_")
+		if !strings.HasPrefix(base, "manylinux_") || len(parts) != 2 || parts[0] != "2" {
+			return 0
+		}
+		parsed, err := strconv.Atoi(parts[1])
+		if err != nil {
+			return 0
+		}
+		minor = parsed
 	}
-	return false
+	if minor < minimum || minor > 39 {
+		return 0
+	}
+	return 100 + minor
 }
