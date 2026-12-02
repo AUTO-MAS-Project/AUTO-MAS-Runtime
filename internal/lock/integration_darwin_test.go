@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,34 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 )
+
+func TestDarwinLock_SystemAliasAndIndependentRoot(t *testing.T) {
+	t.Setenv("TMPDIR", "/private/tmp")
+	layout := darwinLockLayout(t)
+	aliasRoot, found := strings.CutPrefix(layout.AppRoot(), "/private")
+	if !found || !strings.HasPrefix(aliasRoot, "/tmp/") {
+		t.Fatalf("app root = %q, want path under /private/tmp", layout.AppRoot())
+	}
+	aliasLayout, err := config.NewLayout(aliasRoot, aliasRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := darwinTestSet(t, layout)
+	alias := darwinTestSet(t, aliasLayout)
+	independent := darwinTestSet(t, darwinLockLayout(t))
+
+	if got, err := original.AcquireBackend(t.Context()); err != nil || got.Lease() == nil {
+		t.Fatalf("original root acquire = %+v, %v, want lease", got, err)
+	}
+	got, err := alias.AcquireBackend(t.Context())
+	if got.Lease() != nil {
+		t.Fatal("system alias returned a second backend lease")
+	}
+	assertDarwinLockConflict(t, err, protocol.CodeBackendAlreadyRunning)
+	if got, err := independent.AcquireBackend(t.Context()); err != nil || got.Lease() == nil {
+		t.Fatalf("independent root acquire = %+v, %v, want lease", got, err)
+	}
+}
 
 func TestDarwinLock_ConcurrentCrossAcquire(t *testing.T) {
 	layout := darwinLockLayout(t)
