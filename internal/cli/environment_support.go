@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -723,6 +724,10 @@ func uvDownloadProgressWithClock(emitter *protocol.Emitter, clock func() time.Ti
 		hasLast      bool
 	)
 	return func(progress mirror.DownloadProgress) error {
+		artifact, err := uv.ArtifactFor(runtime.GOOS, runtime.GOARCH)
+		if err != nil {
+			return err
+		}
 		current := progress.Received
 		total := progress.Total
 		percent := progress.Percent
@@ -732,7 +737,7 @@ func uvDownloadProgressWithClock(emitter *protocol.Emitter, clock func() time.Ti
 			Current: &current,
 			Total:   &total,
 			Percent: &percent,
-			Item:    uv.WindowsX64Artifact,
+			Item:    artifact.Name,
 			Source:  progress.Source,
 			Message: "正在下载固定版本 uv",
 		}

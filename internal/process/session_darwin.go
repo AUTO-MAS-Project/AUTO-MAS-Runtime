@@ -7,7 +7,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func sessionMembers(session int) ([]Info, error) {
+func processGroupMembers(group int) ([]Info, error) {
 	entries, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
 		return nil, err
@@ -15,17 +15,10 @@ func sessionMembers(session int) ([]Info, error) {
 	result := make([]Info, 0)
 	for _, entry := range entries {
 		pid := int(entry.Proc.P_pid)
-		if pid <= 0 || pid == session || entry.Proc.P_stat == 5 {
+		if pid <= 0 || pid == group || entry.Proc.P_stat == 5 {
 			continue
 		}
-		sid, err := unix.Getsid(pid)
-		if errors.Is(err, unix.ESRCH) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if sid != session {
+		if int(entry.Eproc.Pgid) != group {
 			continue
 		}
 		args, pathErr := unix.SysctlRaw("kern.procargs2", pid)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -37,6 +38,12 @@ func TestExecute_PlatformBoundary(t *testing.T) {
 				}),
 			)
 			wantCode := protocol.ExitCodeInvalidArgument
+			wantFailure := string(protocol.CodeUnsupportedMode)
+			if runtime.GOARCH == "arm64" && strings.Join(command, " ") == "environment ensure" {
+				// 已开放的命令实际尝试写入显式 app-root，并报告缺失路径。
+				wantCode = protocol.ExitCodeOperationConflict
+				wantFailure = string(protocol.CodeStateWriteFailed)
+			}
 			if command[0] == "version" {
 				wantCode = 0
 			}
@@ -59,8 +66,8 @@ func TestExecute_PlatformBoundary(t *testing.T) {
 				t.Fatalf("got events %v, want hello through result", events)
 			}
 			if command[0] != "version" {
-				if len(events) != 3 || events[1]["code"] != string(protocol.CodeUnsupportedMode) || events[2]["code"] != string(protocol.CodeUnsupportedMode) {
-					t.Fatalf("got %v, want hello/error/result with UNSUPPORTED_MODE", events)
+				if len(events) != 3 || events[1]["code"] != wantFailure || events[2]["code"] != wantFailure {
+					t.Fatalf("got %v, want hello/error/result with %s", events, wantFailure)
 				}
 			}
 			if _, err := os.Lstat(root); !os.IsNotExist(err) {

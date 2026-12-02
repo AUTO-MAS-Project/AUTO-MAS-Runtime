@@ -51,13 +51,33 @@ func ReadManagedFile(ctx context.Context, layout *config.Layout, path string, li
 		}
 		return nil, errors.Join(openErr, closeErr)
 	}
-	file, identity, openErr := parent.openFile(ctx, filepath.Base(relative), os.O_RDONLY, 0)
+	return readDarwinPinnedFile(ctx, parent, filepath.Base(relative), limit)
+}
+
+// ReadExternalFile 从明确选择的源码目录读取能力声明，逐段固定目录身份。
+func ReadExternalFile(ctx context.Context, path string, limit int64) ([]byte, error) {
+	if ctx == nil || limit <= 0 {
+		return nil, ErrInvalidArgument
+	}
+	target, err := Canonicalize(path)
+	if err != nil {
+		return nil, err
+	}
+	parent, err := openDarwinAbsoluteDirectory(ctx, filepath.Dir(target.path))
+	if err != nil {
+		return nil, err
+	}
+	return readDarwinPinnedFile(ctx, parent, filepath.Base(target.path), limit)
+}
+
+func readDarwinPinnedFile(ctx context.Context, parent *darwinDirectory, leaf string, limit int64) ([]byte, error) {
+	file, identity, openErr := parent.openFile(ctx, leaf, os.O_RDONLY, 0)
 	if openErr != nil {
 		return nil, errors.Join(openErr, parent.file.Close())
 	}
 	data, readErr := io.ReadAll(io.LimitReader(file, limit))
 	if readErr == nil {
-		_, readErr = parent.verifyFile(filepath.Base(relative), file, identity)
+		_, readErr = parent.verifyFile(leaf, file, identity)
 	}
 	readErr = errors.Join(readErr, ctx.Err(), file.Close(), parent.file.Close())
 	if readErr != nil {
