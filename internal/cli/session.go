@@ -9,6 +9,8 @@ import (
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/logging"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/telemetry"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
 type workspaceControlContextKey struct{}
@@ -102,7 +104,7 @@ func runOperationSession(
 	emitter, err = output.NewEmitter(
 		runtimeVersion,
 		command,
-		capabilities,
+		startupCapabilities(capabilities),
 		protocol.WithClock(deps.options.clock),
 	)
 	if err != nil {
@@ -122,6 +124,10 @@ func runOperationSession(
 		telemetryState.operationErr = failure
 		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, failure)
 		return exitCode
+	}
+	if telemetry.StartupSampleRequested() {
+		deps.archive = uv.NewArchiveObservation(deps.options.clock)
+		ctx = uv.WithArchiveObservation(ctx, deps.archive)
 	}
 	operationContext := ctx
 	var cancelOperation context.CancelFunc
@@ -259,12 +265,34 @@ func sessionSetupFailure(deps *deps, err error) int {
 	return protocol.ExitCodePreconditionFailed
 }
 
+func archiveDetails(deps *deps, details map[string]any) map[string]any {
+	a := deps.archive
+	if a == nil || a.Cached == nil {
+		return details
+	}
+	sample := map[string]any{"cached": *a.Cached}
+	if a.Download != nil {
+		sample["downloadMs"] = a.Download.Milliseconds()
+	}
+	if a.Verify != nil {
+		sample["verifyMs"] = a.Verify.Milliseconds()
+	}
+	if a.Unpack != nil {
+		sample["unpackMs"] = a.Unpack.Milliseconds()
+	}
+	if details == nil {
+		details = map[string]any{}
+	}
+	details["startupArchive"] = sample
+	return details
+}
+
 func emitSuccess(deps *deps, emitter *protocol.Emitter, stage protocol.Stage, success sessionSuccess) (int, bool) {
 	status := success.status
 	if status == "" {
 		status = "succeeded"
 	}
-	result := protocol.NewSuccessResult(stage, status, success.message, success.details)
+	result := protocol.NewSuccessResult(stage, status, success.message, archiveDetails(deps, success.details))
 	if err := emitter.EmitResult(result); err != nil {
 		writeDiagnostic(deps.io, err)
 		return protocol.ExitCodePreconditionFailed, false
@@ -299,7 +327,7 @@ func emitFailure(deps *deps, emitter *protocol.Emitter, fallbackStage protocol.S
 			}
 		}
 	}
-	result := protocol.NewFailureResult(errorEvent, status, message, details)
+	result := protocol.NewFailureResult(errorEvent, status, message, archiveDetails(deps, details))
 	if emitErr := emitter.EmitResult(result); emitErr != nil {
 		writeDiagnostic(deps.io, emitErr)
 		return exitCodeFor(code), false
