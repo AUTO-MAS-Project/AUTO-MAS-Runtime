@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -31,6 +32,9 @@ import (
 )
 
 func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
+	if runtime.GOOS == "darwin" && runtime.GOARCH != "arm64" {
+		t.Skip("Darwin supervision currently requires Apple Silicon")
+	}
 	binaries := t.TempDir()
 	runtimeBinary := buildPOSIXFixture(t, binaries, "runtime", "../../cmd/auto-mas-runtime")
 	uvBinary := buildPOSIXFixture(t, binaries, "uv", "../../testdata/fakeuv")
@@ -41,8 +45,19 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 		explicit bool
 		managed  bool
 		restart  bool
-	}{{name: "stdin EOF"}, {name: "shutdown control", explicit: true}, {name: "shutdown timeout", force: true}, {name: "managed stdin EOF", managed: true}, {name: "single restart", restart: true}} {
+		reuse    bool
+	}{
+		{name: "stdin EOF"},
+		{name: "shutdown control", explicit: true},
+		{name: "shutdown timeout", force: true},
+		{name: "managed stdin EOF", managed: true},
+		{name: "single restart", restart: true},
+		{name: "reuse managed environment", reuse: true, explicit: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.managed && runtime.GOOS == "darwin" {
+				t.Skip("Darwin managed supervision is still gated")
+			}
 			root, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -64,7 +79,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			python := config.PythonExecutableInVenv(filepath.Join(repo, ".venv"))
-			if tc.managed {
+			if tc.managed || tc.reuse {
 				python = layout.VenvPythonExecutable()
 			}
 			for target, source := range map[string]string{uvPath: uvBinary, python: backendBinary} {
@@ -79,11 +94,19 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for name, data := range map[string]string{"main.py": "# fake backend\n", "pyproject.toml": "[project]\nname='fixture'\nversion='1.0.0'\n", ".venv/pyvenv.cfg": "home = managed\n"} {
-				if err = os.MkdirAll(filepath.Dir(filepath.Join(repo, name)), 0700); err != nil {
+			venvConfig := filepath.Join(repo, ".venv", "pyvenv.cfg")
+			if tc.reuse {
+				venvConfig = layout.VenvConfigFile()
+			}
+			for target, data := range map[string]string{
+				filepath.Join(repo, "main.py"):        "# fake backend\n",
+				filepath.Join(repo, "pyproject.toml"): "[project]\nname='fixture'\nversion='1.0.0'\n",
+				venvConfig:                            "home = managed\n",
+			} {
+				if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 					t.Fatal(err)
 				}
-				if err = os.WriteFile(filepath.Join(repo, name), []byte(data), 0600); err != nil {
+				if err = os.WriteFile(target, []byte(data), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -102,10 +125,17 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 				backendConfig["health"] = []any{map[string]any{"ready": true, "backgroundStatus": "ready", "protocol": 1, "version": "v1.0.0", "commit": commit}}
 			}
 			backendConfigPath := writePOSIXJSON(t, root, "backend.json", backendConfig)
-			uvConfigPath := writePOSIXJSON(t, root, "uv.json", map[string]any{"rules": []any{map[string]any{"argumentsPrefix": []string{"--version"}, "stdout": []string{"uv " + uv.FixedVersion}}, map[string]any{"argumentsPrefix": []string{"run"}, "exec": python}}})
+			runPrefix := []string{"run"}
+			if tc.reuse {
+				runPrefix = append(runPrefix, "--no-project", "--no-python-downloads", "--python", python, "python")
+			}
+			uvConfigPath := writePOSIXJSON(t, root, "uv.json", map[string]any{"rules": []any{map[string]any{"argumentsPrefix": []string{"--version"}, "stdout": []string{"uv " + uv.FixedVersion}}, map[string]any{"argumentsPrefix": runPrefix, "exec": python}}})
 			args := []string{"--app-root", app, "--output", "ndjson", "backend", "supervise", "--mode", "development", "--repo", repo, "--port", strconv.Itoa(port), "--shutdown-timeout", "1"}
 			if tc.managed {
 				args = []string{"--app-root", app, "--output", "ndjson", "backend", "supervise", "--mode", "managed", "--port", strconv.Itoa(port), "--shutdown-timeout", "1"}
+			}
+			if tc.reuse {
+				args = append(args, "--reuse-managed-environment")
 			}
 			command := exec.CommandContext(t.Context(), runtimeBinary, args...)
 			command.Env = append(os.Environ(), "FAKE_UV_CONFIG="+uvConfigPath, "FAKE_BACKEND_CONFIG="+backendConfigPath, "AUTO_MAS_TELEMETRY=disabled")
@@ -165,6 +195,11 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 						if !tc.force {
 							if data, err := os.ReadFile(shutdown); err != nil || strings.TrimSpace(string(data)) != "graceful" {
 								t.Fatalf("shutdown marker %q %v", data, err)
+							}
+						}
+						if tc.reuse {
+							if _, err := os.Lstat(filepath.Join(repo, ".venv")); !os.IsNotExist(err) {
+								t.Fatalf("source .venv stat = %v, want no local environment", err)
 							}
 						}
 						return
