@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows || linux || darwin
 
 package backend
 
@@ -17,7 +17,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
-// NewProductionManagedSupervisor 创建延迟打开受管依赖的 Windows supervisor。
+// NewProductionManagedSupervisor 创建延迟打开受管依赖的本机 supervisor。
 func NewProductionManagedSupervisor(
 	ctx context.Context,
 	layout *config.Layout,
@@ -93,18 +93,4 @@ func NewProductionManagedSupervisor(
 	}
 	deps.VerifyPendingSource = repository.VerifyPendingSource
 	return NewManagedSupervisor(layout, deps)
-}
-
-// SupervisorOption 配置生产监督器的可选依赖。
-type SupervisorOption func(*supervisorOptions)
-
-type supervisorOptions struct {
-	ranker *mirror.Ranker
-}
-
-// WithRanker 注入本进程的测速器；nil 表示按目录顺序（调用方无需自己判空）。
-func WithRanker(ranker *mirror.Ranker) SupervisorOption {
-	return func(options *supervisorOptions) {
-		options.ranker = ranker
-	}
 }
