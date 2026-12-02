@@ -12,12 +12,22 @@ import (
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol/contracttest"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/telemetry"
 )
 
 func TestExecute_PlatformBoundary(t *testing.T) {
 	t.Setenv("AUTO_MAS_TELEMETRY", "enabled")
-	for _, command := range [][]string{{"version"}, {"doctor"}, {"bootstrap"}, {"workspace", "check", "--remote"}, {"workspace", "sync", "--version", "v1.0.0"}, {"workspace", "stage", "--version", "v1.0.0"}, {"environment", "check"}, {"environment", "ensure"}, {"environment", "repair"}, {"dependencies", "sync"}, {"dependencies", "check"}, {"dependencies", "rebuild"}, {"backend", "supervise", "--mode", "managed"}, {"repair"}, {"cleanup"}} {
+	for _, name := range platformCommands() {
+		command := strings.Fields(name)
+		switch name {
+		case "workspace check":
+			command = append(command, "--remote")
+		case "workspace sync", "workspace stage":
+			command = append(command, "--version", "v1.0.0")
+		case "backend supervise":
+			command = append(command, "--mode", "managed")
+		}
 		t.Run(strings.Join(command, "_"), func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "尚未创建")
 			var stdout, stderr bytes.Buffer
@@ -37,30 +47,27 @@ func TestExecute_PlatformBoundary(t *testing.T) {
 				}),
 			)
 			wantCode := protocol.ExitCodeInvalidArgument
+			terminal := contracttest.TerminalFailure
 			if command[0] == "version" {
 				wantCode = 0
+				terminal = contracttest.TerminalSuccess
 			}
 			if code != wantCode {
 				t.Fatalf("got exit %d, want %d; stdout=%s stderr=%s", code, wantCode, stdout.String(), stderr.String())
 			}
-			lines := bytes.Split(bytes.TrimSpace(stdout.Bytes()), []byte{'\n'})
-			var events []map[string]any
-			for i, line := range lines {
-				var event map[string]any
-				if err := json.Unmarshal(line, &event); err != nil {
-					t.Fatalf("line %d: %v", i, err)
-				}
-				if event["sequence"] != float64(i+1) {
-					t.Fatalf("got sequence %v, want %d", event["sequence"], i+1)
-				}
-				events = append(events, event)
-			}
-			if events[0]["type"] != "hello" || events[len(events)-1]["type"] != "result" {
-				t.Fatalf("got events %v, want hello through result", events)
-			}
+			contracttest.Assert(t, name, terminal, stdout.Bytes())
 			if command[0] != "version" {
-				if len(events) != 3 || events[1]["code"] != string(protocol.CodeUnsupportedMode) || events[2]["code"] != string(protocol.CodeUnsupportedMode) {
-					t.Fatalf("got %v, want hello/error/result with UNSUPPORTED_MODE", events)
+				lines := bytes.Split(bytes.TrimSpace(stdout.Bytes()), []byte{'\n'})
+				if len(lines) != 3 {
+					t.Fatalf("got %d events, want hello/error/result", len(lines))
+				}
+				for _, line := range lines[1:] {
+					var event struct {
+						Code protocol.Code `json:"code"`
+					}
+					if err := json.Unmarshal(line, &event); err != nil || event.Code != protocol.CodeUnsupportedMode {
+						t.Fatalf("got event %s (%v), want UNSUPPORTED_MODE", line, err)
+					}
 				}
 			}
 			if _, err := os.Lstat(root); !os.IsNotExist(err) {
