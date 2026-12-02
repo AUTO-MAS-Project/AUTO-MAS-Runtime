@@ -13,6 +13,15 @@ import (
 )
 
 func replacePOSIX(ctx context.Context, c *posixChain, name string, data []byte) (bool, error) {
+	return replacePOSIXObserved(ctx, c, name, data, nil)
+}
+
+func replacePOSIXObserved(ctx context.Context, c *posixChain, name string, data []byte, observed func(StateWritePhase)) (bool, error) {
+	notify := func(phase StateWritePhase) {
+		if observed != nil {
+			observed(phase)
+		}
+	}
 	if err := c.verify(ctx); err != nil {
 		return false, err
 	}
@@ -34,9 +43,13 @@ func replacePOSIX(ctx context.Context, c *posixChain, name string, data []byte) 
 	if err != nil {
 		return false, err
 	}
+	notify(StateWritePhaseCreate)
 	_, err = f.Write(data)
 	if err == nil {
 		err = f.Sync()
+	}
+	if err == nil {
+		notify(StateWritePhaseSync)
 	}
 	err = errors.Join(err, f.Close())
 	if err == nil {
@@ -48,5 +61,10 @@ func replacePOSIX(ctx context.Context, c *posixChain, name string, data []byte) 
 	if err != nil {
 		return false, errors.Join(err, unix.Unlinkat(int(c.leaf().Fd()), temp, 0))
 	}
-	return true, c.leaf().Sync()
+	notify(StateWritePhaseRename)
+	err = c.leaf().Sync()
+	if err == nil {
+		notify(StateWritePhaseFinalize)
+	}
+	return true, err
 }

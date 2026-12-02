@@ -24,6 +24,8 @@ type StateFiles struct {
 	identity *DirectoryIdentity
 	owner    *stateFileOwner
 	closed   bool
+	// afterCommitPhase 仅用于确定性崩溃验收，生产构造保持 nil；由 mu 保护。
+	afterCommitPhase func(StateWritePhase)
 }
 
 // NewStateFiles 准备状态目录，不跟随任何目录链接。
@@ -140,7 +142,7 @@ func (f *StateFiles) WriteAtomic(ctx context.Context, kind StateFileKind, data [
 	if err != nil {
 		return WriteAtomicResult{}, err
 	}
-	applied, err := replacePOSIX(ctx, c, name, data)
+	applied, err := replacePOSIXObserved(ctx, c, name, data, f.afterCommitPhase)
 	err = errors.Join(err, c.close())
 	result := WriteAtomicResult{MutationApplied: applied, RecoveryRequired: applied && err != nil}
 	if err != nil {
