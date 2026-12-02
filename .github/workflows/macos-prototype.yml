@@ -133,6 +133,15 @@ jobs:
             hdiutil attach -nobrowse -mountpoint $mountPath $imagePath
             if ($LASTEXITCODE -ne 0) { throw 'APFSX attach failed' }
             $mounted = $true
+            $env:AUTO_MAS_TEST_APFS_MOUNT = $mountPath
+            try {
+              $crossVolumeOutput = & go test -race -v ./internal/filesystem -run '^TestDarwinDirectory_RejectsMountedVolumeBeforeCreate$' -count=1 2>&1
+              $crossVolumeExit = $LASTEXITCODE
+              $crossVolumeOutput | Tee-Object -FilePath artifacts/apfs-cross-volume.txt
+              if ($crossVolumeExit -ne 0 -or -not ($crossVolumeOutput -match '^--- PASS: TestDarwinDirectory_RejectsMountedVolumeBeforeCreate ')) { throw 'cross-volume probe failed' }
+            } finally {
+              Remove-Item Env:AUTO_MAS_TEST_APFS_MOUNT
+            }
             $env:TMPDIR = "$mountPath/"
             $env:AUTO_MAS_PROBE_CASE_SENSITIVE = 'true'
             go test -race -v ./internal/macosprobe -run '^TestRoot_' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive.txt
