@@ -20,8 +20,11 @@ import (
 func TestExecute_PlatformBoundary(t *testing.T) {
 	t.Setenv("AUTO_MAS_TELEMETRY", "enabled")
 	for _, name := range platformCommands() {
-		if runtime.GOARCH == "arm64" && (name == "environment check" || name == "environment ensure" || name == "environment repair") {
-			continue
+		if runtime.GOARCH == "arm64" {
+			switch name {
+			case "environment check", "environment ensure", "environment repair", "doctor", "workspace check":
+				continue
+			}
 		}
 		command := strings.Fields(name)
 		switch name {

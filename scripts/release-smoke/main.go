@@ -20,8 +20,8 @@ func main() {
 	check(err)
 	defer os.RemoveAll(root)
 	commands := [][]string{{"version", "--output", "ndjson"}}
-	if runtime.GOOS != "darwin" {
-		commands = append(commands, []string{"doctor", "--output", "ndjson", "--app-root", root})
+	if runtime.GOOS != "darwin" || runtime.GOARCH == "arm64" {
+		commands = append(commands, []string{"doctor", "--offline", "--output", "ndjson", "--app-root", root})
 	}
 	for _, args := range commands {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -60,6 +60,11 @@ func main() {
 		if terminal != 1 {
 			panic("missing or duplicate terminal result")
 		}
+	}
+	entries, err := os.ReadDir(root)
+	check(err)
+	if len(entries) != 0 {
+		panic(fmt.Sprintf("read-only smoke changed the app root: %v", entries))
 	}
 }
 func check(err error) {

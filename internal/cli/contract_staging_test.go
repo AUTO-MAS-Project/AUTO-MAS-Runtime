@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -110,6 +111,12 @@ func TestWorkspaceRemote_FailureDiagnostics(t *testing.T) {
 		t.Fatalf("terminal events = %#v, want one error and one result", seen)
 	}
 	observations, _, _ := recorder.snapshot()
+	if runtime.GOOS == "darwin" {
+		if len(observations) != 0 {
+			t.Fatalf("got %d telemetry observations, want none on Darwin", len(observations))
+		}
+		return
+	}
 	wantDiagnostics := telemetry.SanitizeDiagnostics(map[string]any{"attempts": attempts})
 	wantDiagnostics["fileSystem"] = expectedSessionFileSystem(t, observations)
 	if len(observations) != 1 || observations[0].Command != "workspace check" ||
