@@ -101,3 +101,9 @@
 - C18 cleanup 红灯为 `TestCleanup_NoTransactionDoesNotCreateRuntimeState`。首次取得 Darwin mutation 租约会创建稳定锁目录，因此需要在只报告无事务遗留目录且没有可删除目标时走只读路径。扫描前后都须确认状态目录缺失。存在任何可删除目标、状态目录出现或无法验证时走原持锁路径，并在锁内重新枚举。见 [T11.5 验证记录](验证-T11.5-macOS锁状态与恢复.md)。
 - C18 cleanup（`4f92b4c`、`ed3b6ec`）：同时修复 Darwin uv 缓存中 archive 叶链接的清理。扫描与删除复核链接身份及内容，仅 unlink 条目。普通缓存、未知链接和外部目标保留原安全判断。清理服务与文件系统全包 race、CLI 契约和锁冲突定向 race 均退出 0。默认 APFS 与大小写敏感 APFS 上，无事务、部分失败、缓存叶链接和两类锁冲突用例各通过 100 轮 race。
 - 真实 ARM64 二进制清除四类缓存并退出 0，用户数据、池目录、插件、新旧诊断日志及缓存链接指向的根外哨兵 SHA-256 一致。独立无事务遗留目录返回 `GIT_REPO_CLEANUP_FAILED`、退出 40，完整保留原目录且没有创建 `runtime-state`。两个场景均返回唯一末行 `result`。Intel/macOS 26 原生待验。
+
+## 2026-12-03 受管监督
+
+- C19（`e8e1bcc`）：Apple Silicon 放行 managed `backend supervise`。正常 CLI 契约先因平台门返回 2，放行后通过。真实二进制通过 launchd 启动受管进程，在动态端口覆盖健康身份校验、stdin EOF、显式 shutdown 超时强制回收、单次重启和错误提交拒绝。错误提交返回 `BACKEND_IDENTITY_MISMATCH`、退出 60，未进入 `running`。
+- 原生 process race 覆盖 Runtime/guard 被终止后的回收及显式脱离，CLI race 覆盖控制契约和无遥测行为，health race 覆盖版本、提交与协议身份错误。全仓 vet/build 和 Windows、Linux、Intel 交叉构建均退出 0。Intel development/managed 原生执行及 macOS 26 托管结果待验。
+- 从 `e8e1bcc` 启动的稳定门禁复跑使用官方 ARM64 uv 归档，`verify-posix.sh` 退出 0。日志实证 cleanup 契约和真实受管监督用例通过，无语法错误或空定向测试。
