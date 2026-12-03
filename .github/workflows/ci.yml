@@ -3,6 +3,12 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      windows-self-hosted:
+        description: Also verify on a project Windows x64 runner
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -13,8 +19,12 @@ permissions:
 
 jobs:
   verify:
-    name: Verify
-    runs-on: windows-latest
+    name: Verify Windows (${{ join(matrix.runner, ", ") }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.repository == 'AUTO-MAS-Project/AUTO-MAS-Runtime' && inputs['windows-self-hosted'] && '[["windows-latest"],["self-hosted","Windows","X64"]]' || '[["windows-latest"]]') }}
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: pwsh
@@ -100,3 +110,5 @@ jobs:
         with:
           go-version: "1.26.11"
       - run: bash scripts/verify-linux.sh
+      - name: Verify official uv asset
+        run: bash scripts/verify-official-linux-uv.sh
