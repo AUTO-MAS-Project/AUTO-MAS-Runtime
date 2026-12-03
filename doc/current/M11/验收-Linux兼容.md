@@ -12,6 +12,10 @@
 | 发行配置 | `TestReleaseAssets_CompleteMatrix`、Linux 二进制 smoke | 用临时 PowerShell 验证三资产集合，覆盖缺失、额外与摘要变更。已构建并运行本地 Linux 二进制，错误的提交标识被拒绝。工作流与脚本 PowerShell AST 检查通过。 |
 | 交叉构建 | `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=false ./...`、对应 Windows amd64 命令 | 两次退出 0，仅记录编译证据。 |
 
+## Ubuntu 真实后端前置条件
+
+精简容器需安装 `libgl1` 和 `libglib2.0-0t64`。AUTO-MAS 快照 `e57b90db1` 使用的 OpenCV 在缺少 `libGL.so.1` 时会在就绪前退出。此时官方 uv、bootstrap 和依赖检查仍可通过，后端启动需单独验证。
+
 ## 未验收
 
 - Ubuntu 24.04 amd64/arm64 原生全量门禁及双架构真实 AUTO-MAS 来回升级、降级和真实游戏/模拟器脱离。现有 Git 组件测试覆盖版本切换和恢复，真实后端用例运行单个源快照。
