@@ -28,7 +28,7 @@
 | C07/C08 监督 | 继承 `c80066c` 与 `b6d6d69`，复验真实域、启动、断连、强杀、脱离与资源收口。 |
 | C09 源码桌面 | Apple Silicon 两种开发环境、动态端口、健康、控制与真 Electron 退出。 |
 | C10 日志遥测 | 双流、UTF-8、截断、分卷、sink 故障、离线和禁用零外发。 |
-| C11 官方 uv | Intel/ARM64 制品、固定哈希、解包、真实版本与负例。 |
+| C11 官方 uv | Intel/ARM64 制品、固定哈希、解包、真实版本与负例。受管 uv 的 Mach-O 架构必须与 Runtime 一致。 |
 | C12 环境 | environment check/ensure/repair、精确 Python、链接身份、离线与取消。 |
 | C13 网络规划 | marker/wheel、镜像、测速、中继、回退、TLS 和字节进度。 |
 | C14 诊断 | doctor 与远端 workspace check；只读目录树对比和真实二进制冒烟。 |
@@ -189,3 +189,9 @@
 - C07/C08/C19（候选 `b23f66d`）：在 macOS 15.7.7 ARM64 上，把测试驱动注册到本机 `user/<uid>` 的独占 Background LaunchAgent。驱动内 `launchctl managername` 实际返回 `Background`。ARM64 原生和 Intel Rosetta 各以 race 实际通过四项真实 Runtime 验收：development 显式关停、managed stdin EOF、managed 二次意外退出及 development 二次意外退出。测试使用假 uv 和假后端，启动与回收走生产 launchd 路径。
 - 独立 Background 驱动复跑 `TestPOSIXProcess_HostDeath`、`TestPOSIXProcess_GuardianDeathFailsClosed` 和 `TestPOSIXProcess_DetachedSession`。ARM64 原生与 Intel Rosetta 的三项用例各通过 10 轮 race，日志按测试逐项核验通过次数。两个测试驱动均按各自的标签撤销，退出后查无对应作业。
 - 分支核对：远端 `fix/macos-arm64-native-followup` 仍在 `eac5652`，候选 `b23f66d` 尚无 push 触发的 Actions 运行。PR #54 仍使用 `codex/macos-arm64`，推送当前分支可触发当前候选 CI，但不会更新 PR #54。
+
+## 2026-12-03 受管 uv 架构混装拒绝
+
+- C11：真实 ARM64 Runtime 原先会执行同版本 Intel uv，并继续到 `python.check`。`TestDarwinUVRunner_RejectsOtherArchitectureBeforeVersion` 以异架构夹具复现版本探针成功并写出调用记录。修复在执行版本探针前有界读取 Mach-O 文件头，复用既有固定 uv 不匹配的退出语义，拒绝后没有 uv 调用记录。
+- 在 macOS 15.7.7 ARM64 上，两架构真实 Runtime 分别装入另一架构的官方 uv 0.12.3。ARM64 原生及 Intel Rosetta 的离线 `environment check` 均返回 `uvReady=false`，树清单与错架构文件摘要一致；离线 `environment ensure` 从各自已缓存的官方归档恢复，均退出 0。恢复后的 Mach-O 架构、二进制原始字节、缓存及用户数据摘要通过核对，无 mutation 残留。两份官方归档的固定 SHA-256、解包和版本集成用例均通过。
+- ARM64 全仓格式、vet、build、普通测试和 uv 全包 race 通过；Intel Rosetta 的异架构拒绝及安装回归定向 race 通过。
