@@ -1,7 +1,8 @@
 # macOS 双架构逐提交门禁
 
-从当前分支 `fix/macos-arm64-native-followup` 继续。PR #54 的 `e6fc0e5` 包含本地
-`eac5652`。编号 C01～C25 是实施顺序，任务名称用于区分历史上重号的 POSIX 主线与 macOS 子线。
+从当前分支 `fix/macos-arm64-native-followup` 继续。PR #54 来源分支推进至 `47480f9`，
+合入 #53 的两笔监督提交。本分支从共同基线 `e6fc0e5` 继续，已通过 `e8b42ed` 和
+`f84f775` 继承同两笔改动。编号 C01～C25 是实施顺序，任务名称用于区分历史上重号的 POSIX 主线与 macOS 子线。
 新增行为先跑正常入口红灯，每项绿灯记录候选 SHA、命令、退出码、系统/架构、卷模式和 CI job。
 架构测试矩阵复用共用用例，Windows 专属系统 API 用例在 Windows 执行，Darwin 用对应原生用例验收。
 
@@ -182,3 +183,9 @@
 
 - C19：扩展 `TestPOSIXBackend_RealRuntimeLifecycle` 的 managed 和 development 场景。真实 Runtime 在本机 Aqua 会话经 launchd 启动假 uv 与假后端。两代后端先通过健康检查并进入 running，再由测试触发意外退出。夹具让两代后代在父进程退出后继续持有 stdout、stderr；Runtime 最终返回 `BACKEND_EXITED_UNEXPECTEDLY`，进程退出码 60，uv 调用记录恰好两次 `run`。
 - macOS 15.7.7、Go 1.26.11 下，ARM64 原生和 Intel Rosetta 各执行两个场景的三轮 race，均退出 0。每轮确认两代后代均已退出、动态端口可重新绑定且后端事务已移除。macOS ARM64 全仓格式、vet、build 和普通测试通过。Intel 硬件与 macOS 26 托管执行仍待验。
+
+## 2026-12-03 生产监督的 Background 会话
+
+- C07/C08/C19（候选 `b23f66d`）：在 macOS 15.7.7 ARM64 上，把测试驱动注册到本机 `user/<uid>` 的独占 Background LaunchAgent。驱动内 `launchctl managername` 实际返回 `Background`。ARM64 原生和 Intel Rosetta 各以 race 实际通过四项真实 Runtime 验收：development 显式关停、managed stdin EOF、managed 二次意外退出及 development 二次意外退出。测试使用假 uv 和假后端，启动与回收走生产 launchd 路径。
+- 独立 Background 驱动复跑 `TestPOSIXProcess_HostDeath`、`TestPOSIXProcess_GuardianDeathFailsClosed` 和 `TestPOSIXProcess_DetachedSession`。ARM64 原生与 Intel Rosetta 的三项用例各通过 10 轮 race，日志按测试逐项核验通过次数。两个测试驱动均按各自的标签撤销，退出后查无对应作业。
+- 分支核对：远端 `fix/macos-arm64-native-followup` 仍在 `eac5652`，候选 `b23f66d` 尚无 push 触发的 Actions 运行。PR #54 仍使用 `codex/macos-arm64`，推送当前分支可触发当前候选 CI，但不会更新 PR #54。
