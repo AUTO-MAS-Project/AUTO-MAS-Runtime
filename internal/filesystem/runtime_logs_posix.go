@@ -4,7 +4,9 @@ package filesystem
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -135,6 +137,10 @@ func (f *RuntimeLogFiles) List(ctx context.Context) ([]RuntimeLogFile, error) {
 		}
 		var st unix.Stat_t
 		err = unix.Fstat(int(file.Fd()), &st)
+		if err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+		digest, complete, err := runtimeLogDigest(ctx, file, st.Size)
 		err = errors.Join(err, file.Close())
 		if err != nil {
 			return nil, err
@@ -149,45 +155,99 @@ func (f *RuntimeLogFiles) List(ctx context.Context) ([]RuntimeLogFile, error) {
 			changeTimeSeconds:     id.changeTimeSeconds,
 			changeTimeNanoseconds: id.changeTimeNanoseconds,
 			generation:            id.generation,
+			contentDigest:         digest,
+			hasContentDigest:      complete,
 		})
 	}
 	return result, nil
 }
 
-// Remove 仅消费本目录生成且仍绑定相同 inode 的日志令牌。
+// Remove 仅消费本目录生成且身份与内容均未改变的日志令牌。
 func (f *RuntimeLogFiles) Remove(ctx context.Context, token RuntimeLogFile) (RemoveResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
 		return RemoveResult{}, ErrClosed
 	}
-	if token.owner != f.owner || token.name != filepath.Base(token.name) {
+	if token.owner != f.owner || token.owner == nil || token.name != filepath.Base(token.name) {
 		return RemoveResult{}, ErrInvalidToken
 	}
 	c := f.pins[0].chain
 	if err := c.verify(ctx); err != nil {
 		return RemoveResult{}, err
 	}
-	var st unix.Stat_t
-	err := unix.Fstatat(int(c.leaf().Fd()), token.name, &st, unix.AT_SYMLINK_NOFOLLOW)
-	if errors.Is(err, unix.ENOENT) {
-		return RemoveResult{}, ErrIdentityChanged
-	}
+	file, err := openPOSIXFile(c, token.name, unix.O_RDONLY)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) || errors.Is(err, ErrUnsafeHardLink) {
+			return RemoveResult{}, ErrIdentityChanged
+		}
 		return RemoveResult{}, err
 	}
-	id := posixIdentityFromStat(&st)
+	result, err := f.removePOSIXLog(ctx, token, file)
+	return result, errors.Join(err, file.Close())
+}
+
+func (f *RuntimeLogFiles) removePOSIXLog(ctx context.Context, token RuntimeLogFile, file *os.File) (RemoveResult, error) {
+	var before unix.Stat_t
+	if err := unix.Fstat(int(file.Fd()), &before); err != nil {
+		return RemoveResult{}, err
+	}
+	id := posixIdentityFromStat(&before)
 	if id.directory.volumeSerial != token.volumeSerial ||
 		id.directory.fileID != token.fileID ||
 		id.directory.attributes&unix.S_IFMT != unix.S_IFREG ||
 		id.directory.numberOfLinks != 1 ||
 		id.changeTimeSeconds != token.changeTimeSeconds ||
 		id.changeTimeNanoseconds != token.changeTimeNanoseconds ||
-		id.generation != token.generation {
+		id.generation != token.generation || !token.hasContentDigest {
+		return RemoveResult{}, ErrIdentityChanged
+	}
+	digest, complete, err := runtimeLogDigest(ctx, file, before.Size)
+	if err != nil {
+		return RemoveResult{}, err
+	}
+	if !complete || digest != token.contentDigest {
+		return RemoveResult{}, ErrIdentityChanged
+	}
+	c := f.pins[0].chain
+	if err := c.verify(ctx); err != nil {
+		return RemoveResult{}, err
+	}
+	var current unix.Stat_t
+	err = unix.Fstatat(int(c.leaf().Fd()), token.name, &current, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return RemoveResult{}, ErrIdentityChanged
+	}
+	if err != nil {
+		return RemoveResult{}, err
+	}
+	if posixIdentityFromStat(&current) != id {
 		return RemoveResult{}, ErrIdentityChanged
 	}
 	err = unix.Unlinkat(int(c.leaf().Fd()), token.name, 0)
 	return RemoveResult{MutationApplied: err == nil}, err
+}
+
+// runtimeLogDigest 补充 Linux 时间戳精度不足时的内容身份。
+// 保留超限或读取时长度变化的日志条目供卷编号分配，但不给它们签发可删除令牌。
+func runtimeLogDigest(ctx context.Context, file *os.File, size int64) ([32]byte, bool, error) {
+	var digest [32]byte
+	if err := ctx.Err(); err != nil {
+		return digest, false, err
+	}
+	if size > MaxRuntimeLogBytes {
+		return digest, false, nil
+	}
+	hash := sha256.New()
+	read, err := io.Copy(hash, io.LimitReader(file, size+1))
+	if err != nil {
+		return digest, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return digest, false, err
+	}
+	copy(digest[:], hash.Sum(nil))
+	return digest, read == size, nil
 }
 
 // Close 幂等关闭日志目录能力。
