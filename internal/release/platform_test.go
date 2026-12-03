@@ -54,3 +54,45 @@ func TestReleaseAssets_CNBNativeMacOSSmoke(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseAssets_MacOSDownloadRunners(t *testing.T) {
+	workflow := releaseWorkflowSource(t)
+	_, github, ok := strings.Cut(workflow, "\n  smoke-posix:\n")
+	if !ok {
+		t.Fatal("missing GitHub POSIX smoke job")
+	}
+	github, cnb, ok := strings.Cut(github, "\n  smoke-cnb-macos:\n")
+	if !ok {
+		t.Fatal("missing CNB macOS smoke job")
+	}
+	for _, job := range []struct {
+		name    string
+		source  string
+		osField string
+	}{
+		{name: "GitHub", source: github, osField: "            os: darwin\n"},
+		{name: "CNB", source: cnb},
+	} {
+		t.Run(job.name, func(t *testing.T) {
+			for _, target := range []struct{ runner, arch, major string }{
+				{runner: "macos-15-intel", arch: "amd64", major: "15"},
+				{runner: "macos-15", arch: "arm64", major: "15"},
+				{runner: "macos-26", arch: "arm64", major: "26"},
+			} {
+				entry := "          - runner: " + target.runner + "\n" + job.osField +
+					"            arch: " + target.arch + "\n            os_major: '" + target.major + "'"
+				if !strings.Contains(job.source, entry+"\n") {
+					t.Errorf("missing runner %s with arch %s and macOS %s", target.runner, target.arch, target.major)
+				}
+			}
+			for _, gate := range []string{
+				"EXPECTED_MACOS_MAJOR: ${{ matrix.os_major }}",
+				`bash scripts/check-macos-runner.sh "$TARGET_ARCH" "$EXPECTED_MACOS_MAJOR"`,
+			} {
+				if !strings.Contains(job.source, gate) {
+					t.Errorf("missing macOS runner check %q", gate)
+				}
+			}
+		})
+	}
+}

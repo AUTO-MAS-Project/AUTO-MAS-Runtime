@@ -39,9 +39,9 @@
 | C20 CI | 三个 macOS 原生 runner 的全仓格式、vet、build、test、race、并发 100 轮。 |
 | C21 原生故障 | ARM64 两系统双 APFS 100 轮，launchd 与实际崩溃恢复。 |
 | C22 全命令 | 同候选 Windows/Linux/macOS CI、协议矩阵及 Windows Electron 复用环境。 |
-| C23 发布 | 最终 Mach-O 架构/部署目标、五资产清单、Windows 签名、下载后的 NDJSON。 |
+| C23 发布 | 最终 Mach-O 架构/部署目标、五资产清单、Windows 签名、下载后的 NDJSON。GitHub 的同一 ARM64 发行制品在 macOS 15 和 26 上验收。 |
 | C24 桌面 | 两架构安装包、固定资产和 SHA-256、用户可写位置、Gatekeeper 及升级。 |
-| C25 回写 | 授权后的 GitHub/CNB 下载、冒烟与双端摘要，同候选逐项登记。 |
+| C25 回写 | 授权后的 GitHub/CNB 下载、冒烟与双端摘要，同候选逐项登记。CNB 对应覆盖 macOS 15 Intel、macOS 15 ARM64 和 macOS 26 ARM64。 |
 
 ## 2026-12-02 本机实施记录
 
@@ -166,3 +166,9 @@
 
 - C16（候选 `120127d`）：macOS 15.7.7 ARM64、Go 1.26.11、受管 uv 0.12.3 和 CPython 3.12.13。在隔离的 AUTO-MAS `v5.8.0-beta.1` 受管根内临时放入无外部依赖的项目和对应锁，随后只升高项目版本。实际 uv 离线完成解析并报告锁需更新。Runtime 的 `--offline dependencies check` 和 `--offline dependencies sync` 均在 `dependencies.check` 输出 `LOCKFILE_CHECK_FAILED` 和 `lock_check_nonzero`，各退出 50。uv 的原始退出码 1 保留在诊断细目中，NDJSON 序号连续且仅有一个末行结果。
 - 只读检查保留原状态文件。同步持久化 `environment_broken`，过期锁校验和与 venv inode 均保持一致，无 mutation 事务残留。恢复真实发布分支的项目文件及原锁后，离线同步和检查均退出 0，环境回到 `ready_to_start`；项目、原锁、venv 配置及用户数据哨兵的 SHA-256 均与基线一致。
+
+## 2026-12-03 macOS 26 下载冒烟门禁
+
+- C23/C25：`TestReleaseAssets_MacOSDownloadRunners` 先确认 GitHub 和 CNB 均缺 macOS 26 矩阵及原生检查。两端的下载 job 加入 macOS 26 ARM64，复用同一个带 SHA-256 和源码提交身份的 `darwin_arm64` 制品。三个 macOS 目标在下载前校验实际系统大版本、机器架构及 Rosetta 状态。
+- macOS 15.7.7 ARM64 本机的原生检查通过，错版本、错架构及 Rosetta 冒充 Intel 均被拒绝。`go test -race ./internal/release -v -count=1` 和 `actionlint .github/workflows/release.yml` 退出 0，五制品组装及 PowerShell AST 用例实际执行。GitHub/CNB 的实发下载及 macOS 26 原生结果待取证。
+- 本机 `bash scripts/verify-posix.sh` 退出 0，覆盖全仓格式、vet、build、NDJSON 冒烟、test、race 和四包 100 轮重复测试。这次命令未配置官方 uv 归档，官方制品门仍以先前记录和托管流水线为证。

@@ -617,7 +617,7 @@ jobs:
           retention-days: 7
 
   smoke-posix:
-    name: Smoke published ${{ matrix.os }}/${{ matrix.arch }}
+    name: Smoke published ${{ matrix.os }}/${{ matrix.arch }} on ${{ matrix.runner }}
     needs: [package, publish]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
@@ -636,11 +636,15 @@ jobs:
           - runner: macos-15-intel
             os: darwin
             arch: amd64
-            uv_asset: uv-x86_64-apple-darwin.tar.gz
+            os_major: '15'
           - runner: macos-15
             os: darwin
             arch: arm64
-            uv_asset: uv-aarch64-apple-darwin.tar.gz
+            os_major: '15'
+          - runner: macos-26
+            os: darwin
+            arch: arm64
+            os_major: '26'
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.package.outputs.tag }}
@@ -648,6 +652,7 @@ jobs:
       REPOSITORY: ${{ github.repository }}
       TARGET_OS: ${{ matrix.os }}
       TARGET_ARCH: ${{ matrix.arch }}
+      EXPECTED_MACOS_MAJOR: ${{ matrix.os_major }}
       AUTO_MAS_TELEMETRY: disabled
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -661,6 +666,9 @@ jobs:
           set -euo pipefail
           test "$(go env GOOS)" = "$TARGET_OS"
           test "$(go env GOARCH)" = "$TARGET_ARCH"
+          if [[ "$TARGET_OS" == darwin ]]; then
+            bash scripts/check-macos-runner.sh "$TARGET_ARCH" "$EXPECTED_MACOS_MAJOR"
+          fi
           name="auto-mas-runtime_${RELEASE_TAG}_${TARGET_OS}_${TARGET_ARCH}"
           mkdir -p downloaded
           gh release download "$RELEASE_TAG" --repo "$REPOSITORY" --pattern "$name" --pattern SHA256SUMS.txt --dir downloaded
@@ -675,7 +683,7 @@ jobs:
           go run ./scripts/release-smoke "$PWD/downloaded/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"
 
   smoke-cnb-macos:
-    name: Smoke CNB macOS/${{ matrix.arch }}
+    name: Smoke CNB macOS/${{ matrix.arch }} on ${{ matrix.runner }}
     needs: [package, publish-cnb]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
@@ -685,14 +693,20 @@ jobs:
         include:
           - runner: macos-15-intel
             arch: amd64
+            os_major: '15'
           - runner: macos-15
             arch: arm64
+            os_major: '15'
+          - runner: macos-26
+            arch: arm64
+            os_major: '26'
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.package.outputs.tag }}
       SOURCE_COMMIT: ${{ needs.package.outputs.source_commit }}
       REPOSITORY: ${{ github.repository }}
       TARGET_ARCH: ${{ matrix.arch }}
+      EXPECTED_MACOS_MAJOR: ${{ matrix.os_major }}
       AUTO_MAS_TELEMETRY: disabled
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -705,6 +719,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(go env GOOS)/$(go env GOARCH)" = "darwin/$TARGET_ARCH"
+          bash scripts/check-macos-runner.sh "$TARGET_ARCH" "$EXPECTED_MACOS_MAJOR"
           name="auto-mas-runtime_${RELEASE_TAG}_darwin_${TARGET_ARCH}"
           base="https://cnb.cool/$REPOSITORY/-/releases/download/$RELEASE_TAG"
           mkdir github cnb
