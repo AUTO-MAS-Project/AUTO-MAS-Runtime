@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   verify:
-    name: Verify Windows (${{ join(matrix.runner, ", ") }})
+    name: Verify Windows (${{ join(matrix.runner, ', ') }})
     strategy:
       fail-fast: false
       matrix:
