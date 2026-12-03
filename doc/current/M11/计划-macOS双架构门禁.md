@@ -93,3 +93,11 @@
 - macOS 15.7.7 ARM64、Go 1.26.11，在独立临时根用真实二进制执行 `bootstrap --version v5.8.0-beta.1`，安装 uv 0.12.3、浅克隆 `b999b609d6cc90948ab14d09cc9bb706cb2d5ca9`、安装 Python 3.12.13、同步完整原锁，按此顺序到达 `ready_to_start`。
 - 通过 `--offline bootstrap --version v5.8.0-beta.1 --if-needed` 复用健康环境，venv inode 不变且无依赖同步、Python 安装和网络测速事件。移走 `aiofiles` 的安装元数据后，重复命令从缓存恢复元数据，结果报告 `synchronized=true`。三次均退出 0，`hello` 在首行，`result` 唯一且位于末行，操作标识一致、序号连续。原锁、项目文件和用户数据哨兵的 SHA-256 一致，无 mutation/update 或临时仓库残留。
 - 本机带官方 ARM64 uv 归档的 `verify-posix.sh`、CLI 定向 race、全仓 vet/build、Windows 与 Intel 交叉构建均退出 0。Intel 和 macOS 26 原生执行待验。
+
+## 2026-12-03 修复与清理
+
+- C18 repair（`c387a1c`）：Apple Silicon 开放 `repair`。契约先因能力门返回 2，放行后通过；CLI 定向 race 通过 repair 契约、阶段顺序、保护目录和九个阶段的失败重试用例。全仓 vet/build、Windows 与 Intel 交叉构建退出 0。
+- macOS 15.7.7 ARM64 在临时受管根执行真实 `repair`。离线缺少可用 uv 下载缓存时返回 `NETWORK_UNAVAILABLE`、退出 30，进入 `environment_broken`。随后联网重试，重新取得固定 uv 0.12.3 和 Python 3.12.13，重建 venv 并同步完整原锁。退出 0，唯一末行 `result` 为 `OK` 和 `ready_to_start`。原锁、项目文件与用户数据的 SHA-256 一致，无 mutation 事务残留。
+- C18 cleanup 红灯为 `TestCleanup_NoTransactionDoesNotCreateRuntimeState`。首次取得 Darwin mutation 租约会创建稳定锁目录，因此需要在只报告无事务遗留目录且没有可删除目标时走只读路径。扫描前后都须确认状态目录缺失。存在任何可删除目标、状态目录出现或无法验证时走原持锁路径，并在锁内重新枚举。见 [T11.5 验证记录](验证-T11.5-macOS锁状态与恢复.md)。
+- C18 cleanup（`4f92b4c`、`ed3b6ec`）：同时修复 Darwin uv 缓存中 archive 叶链接的清理。扫描与删除复核链接身份及内容，仅 unlink 条目。普通缓存、未知链接和外部目标保留原安全判断。清理服务与文件系统全包 race、CLI 契约和锁冲突定向 race 均退出 0。默认 APFS 与大小写敏感 APFS 上，无事务、部分失败、缓存叶链接和两类锁冲突用例各通过 100 轮 race。
+- 真实 ARM64 二进制清除四类缓存并退出 0，用户数据、池目录、插件、新旧诊断日志及缓存链接指向的根外哨兵 SHA-256 一致。独立无事务遗留目录返回 `GIT_REPO_CLEANUP_FAILED`、退出 40，完整保留原目录且没有创建 `runtime-state`。两个场景均返回唯一末行 `result`。Intel/macOS 26 原生待验。
