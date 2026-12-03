@@ -186,15 +186,12 @@ func (j *windowsJob) snapshotMembers(pids []uint32, entries map[uint32]windows.P
 			if exited, exitedErr := processExitedFn(pid); exitedErr == nil && exited {
 				continue
 			}
-			// 无法重新打开进程时，Job 可直接确认该 PID 是否已离组。
-			if pid == j.reapedRoot.Load() {
+			left, membershipErr := j.confirmMemberLeft(pid, pathErr)
+			if left {
 				continue
 			}
-			current, currentErr := j.processIDs()
-			if currentErr == nil && !slices.Contains(current, pid) {
-				continue
-			}
-			return nil, fmt.Errorf("query process job member %d image: %w", pid, errors.Join(pathErr, currentErr))
+			return nil, fmt.Errorf("query process job member %d (parent %d, name %q) image: %w",
+				pid, entry.ParentProcessID, windows.UTF16ToString(entry.ExeFile[:]), errors.Join(pathErr, membershipErr))
 		}
 		if path == "" {
 			return nil, fmt.Errorf("query process job member %d image: path is empty", pid)
@@ -203,6 +200,39 @@ func (j *windowsJob) snapshotMembers(pids []uint32, entries map[uint32]windows.P
 		result = append(result, info)
 	}
 	return result, nil
+}
+
+// confirmMemberLeft 给根进程退出后仍在清理的成员一个有限的离组观察窗口。
+func (j *windowsJob) confirmMemberLeft(pid uint32, pathErr error) (bool, error) {
+	check := func() (bool, error) {
+		if pid == j.reapedRoot.Load() {
+			return true, nil
+		}
+		current, err := j.processIDs()
+		return err == nil && !slices.Contains(current, pid), err
+	}
+	left, err := check()
+	if left || err != nil || j.reapedRoot.Load() == 0 || !errors.Is(pathErr, windows.ERROR_ACCESS_DENIED) {
+		return left, err
+	}
+	// 退出探测与 Job 都必须提供肯定证据；持续拒绝访问仍由调用方上报。
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return check()
+		case <-ticker.C:
+			if exited, probeErr := processExitedFn(pid); probeErr == nil && exited {
+				return true, nil
+			}
+			if left, err := check(); left || err != nil {
+				return left, err
+			}
+		}
+	}
 }
 
 func (j *windowsJob) processIDs() ([]uint32, error) {
