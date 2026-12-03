@@ -155,3 +155,9 @@
 
 - C09（`0ae28e2`）：真实 Electron 握手发现 Darwin 复用受管环境会把 uv 标准 Python 符号链接拒为 `ENVIRONMENT_BROKEN`（`managed_venv/reparse_point`）。正常入口构造标准链接复现红灯。修复在监督锁内复用依赖检查的 Darwin 受管解释器验证，仍要求普通 `pyvenv.cfg`。监督生命周期与受管解释器链接定向 race 均退出 0，根外目标、异常链接及悬空目标继续被拒绝。
 - 在 macOS 15.7.7 ARM64 上，以校验官方摘要的 Electron 43.8.2 启动临时主进程，加载 AUTO-MAS 桌面仓 `df5b65412` 未改动的 `RuntimeClient`，使用真实 ARM64 Runtime、uv 0.12.3 和 v5.8.0-beta.1 Python 后端。源码 `.venv` 场景通过动态端口健康检查、`shutdown` 控制和唯一 `OK/stopped` 终态，随后 Electron 正常退出。受管环境复用场景在健康后直接退出 Electron，Runtime 与后端 PID 均回收、端口可重新绑定，源码未创建 `.venv`。复用参数通过客户端通用命令接口传递，桌面仓的模式选择和打包仍属 C24。
+
+## 2026-12-03 真实 alpha 暂存与激活
+
+- C15（候选 `3361244`）：macOS 15.7.7 ARM64、Go 1.26.11，以真实 AUTO-MAS `dev` 提交 `a8905c08a47a86355b6c232e89aca5fb9c663191` 建立隔离基线，请求版本使用测试值 `v5.6.0-alpha.123`。`--mirror git=github workspace stage` 从 GitHub 浅克隆 `dev` 的 `e10101f46db84edb70bacc73e23d42221a96d659`，返回 `staged=true`，活跃 HEAD 保持在旧提交。
+- 首次离线激活因复制来的正式版状态引用原应用根的日志路径而返回 `UPDATE_STATE_AMBIGUOUS`，活跃 HEAD 和暂存事务保留。移出临时根中这份状态后，复用同一暂存事务运行 `--offline workspace sync` 和 `--offline workspace check`，均退出 0，返回同一 alpha 版本、分支及新提交。三条成功命令均以 `hello` 开始、序号连续且只有一个末行 `OK` 结果。
+- 激活后仓库仍为浅克隆，来源版本保留为 `v5.10.0-beta.1`，环境按换仓语义记录 `environment_broken/repository_changed`。用户数据哨兵 SHA-256 一致，无 update、mutation 事务或临时 Git 目录残留。
