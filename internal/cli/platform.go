@@ -12,7 +12,8 @@ func platformCommandError(goos, goarch, command string, stage protocol.Stage) er
 		case "workspace check":
 			return nil
 		case "doctor", "workspace check --remote", "workspace stage", "workspace sync",
-			"environment check", "environment ensure", "environment repair", "backend supervise development":
+			"environment check", "environment ensure", "environment repair", "backend supervise development",
+			"dependencies check", "dependencies sync", "dependencies rebuild":
 			if goarch == "arm64" {
 				return nil
 			}

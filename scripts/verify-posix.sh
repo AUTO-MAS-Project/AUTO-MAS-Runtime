@@ -30,13 +30,13 @@ if [[ "$(go env GOOS)" == "darwin" ]]; then
   go test ./internal/config ./internal/protocol ./internal/protocol/contracttest ./internal/release ./internal/version -count=1
   go test ./internal/lock -run '^TestDarwinLock_' -count=1
   go test -race ./internal/lock -run '^TestDarwinLock_' -count=1
-  go test -race ./internal/filesystem -run '^TestPOSIXState_' -count=1
+  go test -race ./internal/filesystem -run '^(TestPOSIXState_|TestDarwinOperator_(ManagedVenvInterpreterLinks|UnsafeTreeIsPreserved))' -v -count=1
   go test -race ./internal/state -count=1
-  go test -race ./internal/uv -run '^(TestPlanLock_Darwin|TestDependencies_(DarwinUnresolvedPlanSkipsRelay|RelayComponent|SyncUsesRelayAndSingleAttempt))' -v -count=1
+  go test -race ./internal/uv -run '^(TestPlanLock_Darwin|TestDependencies_(DarwinUnresolvedPlanSkipsRelay|RelayComponent|SyncUsesRelayAndSingleAttempt|CheckRejectsUnsafeVenvBeforeUV|LockfileContract|InvalidLock|SyncCancellation))' -v -count=1
   go test -race ./internal/doctor ./internal/gitrepo -run '^(TestDoctor_|TestPOSIXDoctor_|TestRemoteCheck_|TestRemoteResolve_)' -v -count=1
   go test -race ./internal/gitrepo -run '^(TestComponent_(Git(Acquisition|Replacement|Recovery)Matrix|AlphaDevIdentity)|TestService_(Stage|Alpha|Staged|CancelAfterRecovery)|TestRecovery_(AlphaStaged|StagedSameVersion)SwapWindows)' -v -count=1
   if [[ "$(go env GOARCH)" == "arm64" ]]; then
-    go test -race ./internal/cli -run '^(TestDoctor|TestContract_RegisterDoctor|TestWorkspace(Remote|Contract|Stage|SyncCommand)|TestExecute_PlatformBoundary)' -v -count=1
+    go test -race ./internal/cli -run '^(TestDoctor|TestContract_RegisterDoctor|TestWorkspace(Remote|Contract|Stage|SyncCommand)|TestDependencies(Check|Sync|Rebuild)Contract|TestExecute_PlatformBoundary)' -v -count=1
   fi
 else
   go test ./... -count=1
