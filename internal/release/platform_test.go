@@ -19,8 +19,8 @@ func TestReleaseAssets_CompleteMatrix(t *testing.T) {
 			t.Errorf("missing release gate %s", gate)
 		}
 	}
-	if count := strings.Count(source, "bash scripts/verify-macos-binary.sh"); count != 2 {
-		t.Errorf("Mach-O verification steps = %d, want package and downloaded gates", count)
+	if count := strings.Count(source, "bash scripts/verify-macos-binary.sh"); count != 3 {
+		t.Errorf("Mach-O verification steps = %d, want package, GitHub and CNB gates", count)
 	}
 	script, err := os.ReadFile(filepath.Join(repositoryRoot(t), "scripts", "assemble-runtime-release.ps1"))
 	if err != nil {
@@ -29,6 +29,22 @@ func TestReleaseAssets_CompleteMatrix(t *testing.T) {
 	for _, gate := range []string{"$actual.Count -ne 5", "Compare-Object", "'linux','darwin'", "'amd64','arm64'", "SHA256SUMS.txt", "Get-FileHash"} {
 		if !strings.Contains(string(script), gate) {
 			t.Errorf("missing asset validation %s", gate)
+		}
+	}
+}
+
+func TestReleaseAssets_CNBNativeMacOSSmoke(t *testing.T) {
+	_, job, found := strings.Cut(releaseWorkflowSource(t), "\n  smoke-cnb-macos:\n")
+	if !found {
+		t.Fatal("missing native CNB macOS smoke job")
+	}
+	for _, required := range []string{
+		"needs: [package, publish-cnb]", "runner: macos-15-intel", "runner: macos-15",
+		"cmp github/SHA256SUMS.txt cnb/SHA256SUMS.txt",
+		"shasum -a 256 -c selected.sha256", "go run ./scripts/release-smoke",
+	} {
+		if !strings.Contains(job, required) {
+			t.Errorf("CNB macOS smoke job missing %q", required)
 		}
 	}
 }
