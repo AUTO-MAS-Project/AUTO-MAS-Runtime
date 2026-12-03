@@ -136,3 +136,8 @@
 - C16/C17（候选 `54b8292`）：macOS 15.7.7 ARM64 宿主上以 Rosetta 运行真实 Intel 二进制。将兼容锁写入独立的 `release/v5.8.0-beta.1` 浅克隆夹具，源提交为 `22ba6622ad4cc7fdea26f560d6c5f691b9bd59a6`，沿用官方 Intel uv 0.12.3、CPython 3.12.13 和预热缓存。离线 `bootstrap`、`bootstrap --if-needed`、`dependencies check`、`dependencies rebuild` 均退出 0。按需复用保留 venv inode，未进入 Python 安装、依赖同步和网络探测。重建移除 venv 内哨兵，项目文件、兼容锁与用户数据哨兵 SHA-256 一致，无遗留 mutation。
 - C19（同候选与夹具）：通过 launchd 启动真实 AUTO-MAS v5.8.0-beta.1 受管后端。测试配置经旧 JSON 正常迁移并关闭遥测。动态回环端口的 HTTP 健康响应确认 `ready`、版本和夹具提交后，发送 stdin `shutdown`。Runtime 退出 0，唯一末行 `result` 为 `OK/stopped`，对应后端 PID 已退出，端口可重新绑定。
 - 上述软件闭环使用 Rosetta 和本地兼容锁夹具。真实 Intel runner、正式 AUTO-MAS 发布分支锁、桌面安装与同候选托管结果仍待取证。
+
+## 2026-12-03 五资产发行清单补证
+
+- C23（`238fcec`）：PowerShell 组装脚本按区分大小写的固定名称校验五个制品。回归测试先复现大小写错误的 macOS 资产在默认 APFS 上被接受，修复后验证完整集合、错大小写、缺项、多项和空文件。拒绝场景保留原有摘要清单。官方 PowerShell 7.5.4 下的组装回归、发行契约和工作流 AST 检查均退出 0。
+- 本地交叉构建五个平台制品后实际运行组装脚本，清单中的五项 SHA-256 均与文件一致，两款 Mach-O 均通过架构、部署目标、NDJSON 终态与源码提交检查。本地 Windows 文件用于组装验证，其 Authenticode 签名与远端下载验收仍待发行流程。
