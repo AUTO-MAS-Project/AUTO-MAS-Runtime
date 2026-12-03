@@ -48,7 +48,7 @@ func TestPlatformCommandError(t *testing.T) {
 				t.Run(goos+"/"+arch+"/"+command, func(t *testing.T) {
 					err := platformCommandError(goos, arch, command, protocol.StageBootstrap)
 					arm64Only := command == "environment check" || command == "environment ensure" || command == "environment repair" ||
-						command == "backend supervise development" || command == "doctor" || command == "workspace check --remote" ||
+						command == "backend supervise" || command == "backend supervise development" || command == "doctor" || command == "workspace check --remote" ||
 						command == "workspace stage" || command == "workspace sync" ||
 						command == "dependencies check" || command == "dependencies sync" || command == "dependencies rebuild" ||
 						command == "bootstrap" || command == "repair" || command == "cleanup"

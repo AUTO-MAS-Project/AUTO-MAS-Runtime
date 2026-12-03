@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -699,8 +700,12 @@ func TestBackendSupervise_TelemetryClosesOnShutdown(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
 	_, closes, _ := recorder.snapshot()
-	if closes != 1 {
-		t.Fatalf("close calls = %d, want 1", closes)
+	wantCloses := 1
+	if runtime.GOOS == "darwin" {
+		wantCloses = 0
+	}
+	if closes != wantCloses {
+		t.Fatalf("close calls = %d, want %d", closes, wantCloses)
 	}
 	events := parseNDJSON(t, stdout.String())
 	if got := eventType(events[len(events)-1]); got != string(protocol.TypeResult) {
@@ -761,10 +766,16 @@ func TestBackendSupervise_ControlReaderPanicReportsSentry(t *testing.T) {
 		t.Fatalf("exit code = %d, want %d", code, protocol.ExitCodePreconditionFailed)
 	}
 	internal, closes, _ := recorder.snapshot()
-	if len(internal) != 1 || !internal[0].Panic || closes != 1 {
-		t.Fatalf("telemetry = internal:%d panic:%v close:%d, want 1/true/1", len(internal), len(internal) == 1 && internal[0].Panic, closes)
+	if runtime.GOOS == "darwin" {
+		if len(internal) != 0 || closes != 0 {
+			t.Fatalf("Darwin telemetry emitted %d observations and %d closes, want zero", len(internal), closes)
+		}
+	} else {
+		if len(internal) != 1 || !internal[0].Panic || closes != 1 {
+			t.Fatalf("telemetry = internal:%d panic:%v close:%d, want 1/true/1", len(internal), len(internal) == 1 && internal[0].Panic, closes)
+		}
+		assertPanicFrameModules(t, internal[0].PanicFrames)
 	}
-	assertPanicFrameModules(t, internal[0].PanicFrames)
 	if strings.Contains(stdout.String(), "secret stdin panic") || strings.Contains(stderr.String(), "secret stdin panic") {
 		t.Fatal("raw control reader panic leaked to process output")
 	}

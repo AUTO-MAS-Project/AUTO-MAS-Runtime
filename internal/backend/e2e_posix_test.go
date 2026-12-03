@@ -49,19 +49,20 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 		restart  bool
 		reuse    bool
 		broken   bool
+		mismatch bool
 	}{
 		{name: "stdin EOF"},
 		{name: "shutdown control", explicit: true},
 		{name: "shutdown timeout", force: true},
 		{name: "managed stdin EOF", managed: true},
+		{name: "managed shutdown timeout", managed: true, force: true, explicit: true},
+		{name: "managed single restart", managed: true, restart: true},
+		{name: "managed identity mismatch", managed: true, mismatch: true},
 		{name: "single restart", restart: true},
 		{name: "reuse managed environment", reuse: true, explicit: true},
 		{name: "broken stdout and stdin EOF", broken: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.managed && runtime.GOOS == "darwin" {
-				t.Skip("Darwin managed supervision is still gated")
-			}
 			root, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -129,6 +130,9 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			}
 			if tc.managed {
 				commit := seedPOSIXManagedRepository(t, layout)
+				if tc.mismatch {
+					commit = strings.Repeat("f", 40)
+				}
 				backendConfig["health"] = []any{map[string]any{"ready": true, "backgroundStatus": "ready", "protocol": 1, "version": "v1.0.0", "commit": commit}}
 			}
 			backendConfigPath := writePOSIXJSON(t, root, "backend.json", backendConfig)
@@ -189,7 +193,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 						if tc.broken {
 							expectedResults = 0
 						}
-						if !running || results != expectedResults || tc.restart && runningCount != 2 {
+						if running == tc.mismatch || results != expectedResults || tc.restart && runningCount != 2 {
 							t.Fatalf("got running %v results %d stderr %s", running, results, stderr.String())
 						}
 						if tc.force && !forced {
@@ -197,7 +201,12 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 						}
 						select {
 						case err := <-done:
-							if tc.broken {
+							if tc.mismatch {
+								var exitErr *exec.ExitError
+								if !errors.As(err, &exitErr) || exitErr.ExitCode() != int(protocol.ExitCodeBackendFailure) {
+									t.Fatalf("identity mismatch exit = %v, want %d", err, protocol.ExitCodeBackendFailure)
+								}
+							} else if tc.broken {
 								var exitErr *exec.ExitError
 								if !errors.As(err, &exitErr) || exitErr.ExitCode() != int(protocol.ExitCodePreconditionFailed) {
 									t.Fatalf("broken stdout exit = %v, want %d", err, protocol.ExitCodePreconditionFailed)
@@ -208,7 +217,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 						case <-timeout.C:
 							t.Fatal("runtime wait timed out")
 						}
-						if !tc.force {
+						if !tc.force && !tc.mismatch {
 							if data, err := os.ReadFile(shutdown); err != nil || strings.TrimSpace(string(data)) != "graceful" {
 								t.Fatalf("shutdown marker %q %v", data, err)
 							}
@@ -259,7 +268,11 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 					}
 					if event["type"] == "result" {
 						results++
-						if event["success"] != true {
+						if tc.mismatch {
+							if event["success"] != false || event["code"] != string(protocol.CodeBackendIdentityMismatch) {
+								t.Fatalf("identity mismatch result: %+v; stderr %s", event, stderr.String())
+							}
+						} else if event["success"] != true {
 							t.Fatalf("failed result: %+v; stderr %s", event, stderr.String())
 						}
 					}

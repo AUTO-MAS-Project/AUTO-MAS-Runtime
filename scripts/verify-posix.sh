@@ -39,6 +39,8 @@ if [[ "$(go env GOOS)" == "darwin" ]]; then
     go test -race ./internal/cli -run '^(TestDoctor|TestContract_RegisterDoctor|TestWorkspace(Remote|Contract|Stage|SyncCommand)|TestDependencies(Check|Sync|Rebuild)Contract|TestBootstrap(Contract|Command|_IfNeeded|_Alpha)|TestM13Component_DependencySync|TestExecute_PlatformBoundary|TestPlatformCommand)' -v -count=1
     go test -race ./internal/cli -run '^(TestRepair(Contract|_)|TestM5Component_)' -v -count=1
     go test -race ./internal/cli -run '^(TestContract_RegisterCleanup|TestCleanupCommand_)' -v -count=1
+    go test -race ./internal/cli -run '^TestBackendSupervise' -v -count=1
+    go test -race ./internal/backend ./internal/process ./internal/health -run '^(TestPOSIXBackend_RealRuntimeLifecycle|TestPOSIXProcess_(HostDeath|DetachedSession|GuardianDeathFailsClosed|StartAndTerminate)|TestHealth_IdentityMismatch)' -v -count=1
   fi
 else
   go test ./... -count=1
