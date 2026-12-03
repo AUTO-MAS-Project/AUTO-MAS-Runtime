@@ -150,3 +150,8 @@
 ## 2026-12-03 双架构实际跨卷拒绝
 
 - C04（候选 `9469749`）：在 macOS 15.7.7 ARM64 上挂载独立大小写敏感 APFS 测试卷。父目录和测试卷设备号不同，`CaseProbe` 和 `caseprobe` 可作为不同文件同时存在。设置 `AUTO_MAS_TEST_APFS_MOUNT` 后，ARM64 原生及 Intel Rosetta 分别执行 `go test -race ./internal/filesystem -run '^TestDarwinDirectory_RejectsMountedVolumeBeforeCreate$' -v -count=20`，两次均退出 0，各出现 20 条明确 PASS。跨卷路径在创建目录前返回 `ErrIdentityChanged`，目标父目录在验证后仍不存在。
+
+## 2026-12-03 ARM64 真实 Electron 开发监督
+
+- C09（`0ae28e2`）：真实 Electron 握手发现 Darwin 复用受管环境会把 uv 标准 Python 符号链接拒为 `ENVIRONMENT_BROKEN`（`managed_venv/reparse_point`）。正常入口构造标准链接复现红灯。修复在监督锁内复用依赖检查的 Darwin 受管解释器验证，仍要求普通 `pyvenv.cfg`。监督生命周期与受管解释器链接定向 race 均退出 0，根外目标、异常链接及悬空目标继续被拒绝。
+- 在 macOS 15.7.7 ARM64 上，以校验官方摘要的 Electron 43.8.2 启动临时主进程，加载 AUTO-MAS 桌面仓 `df5b65412` 未改动的 `RuntimeClient`，使用真实 ARM64 Runtime、uv 0.12.3 和 v5.8.0-beta.1 Python 后端。源码 `.venv` 场景通过动态端口健康检查、`shutdown` 控制和唯一 `OK/stopped` 终态，随后 Electron 正常退出。受管环境复用场景在健康后直接退出 Electron，Runtime 与后端 PID 均回收、端口可重新绑定，源码未创建 `.venv`。复用参数通过客户端通用命令接口传递，桌面仓的模式选择和打包仍属 C24。
