@@ -2,7 +2,7 @@ name: macOS prototype (not release acceptance)
 
 on:
   push:
-    branches: [codex/macos-arm64]
+    branches: [codex/macos-arm64, fix/macos-arm64-native-followup]
   pull_request:
   workflow_dispatch:
 

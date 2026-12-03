@@ -19,6 +19,9 @@ func TestMacOSWorkflow_PrototypeBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if !strings.Contains(source, "on:\n  push:\n    branches: [codex/macos-arm64, fix/macos-arm64-native-followup]") {
+		t.Error("both existing macOS branches must run the native APFS workflow on push")
+	}
 	for _, required := range []string{"permissions:\n  contents: read", "runner: macos-15", "runner: macos-26", "MACOSX_DEPLOYMENT_TARGET: \"15.0\"", "shell: pwsh", "AUTO_MAS_TELEMETRY: disabled", "persist-credentials: false", "MACOSX_DEPLOYMENT_TARGET", "uname -m", "sw_vers -productVersion", "go build -buildvcs=false", "go test -race", "-count=100", "TestExecute_PlatformBoundary", "TestLayout_POSIXIdentity", "TestPOSIXState_", "TestSystemPIDProbe_POSIX", "-fs 'Case-sensitive APFS'", "hdiutil detach", "if ($LASTEXITCODE -ne 0)", "if: always()", "if: ${{ !cancelled() && steps.platform.outcome == 'success' }}"} {
 		if !strings.Contains(source, required) {
 			t.Errorf("missing workflow boundary %q", required)
