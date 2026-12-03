@@ -176,7 +176,7 @@ func copyLinuxIntegrationFile(t *testing.T, from, to string, mode os.FileMode) {
 	}
 }
 
-func integrationLinuxCommand(t *testing.T, binary, app string, args ...string) {
+func integrationLinuxCommand(t *testing.T, binary, app string, args ...string) map[string]any {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
@@ -211,6 +211,7 @@ func integrationLinuxCommand(t *testing.T, binary, app string, args ...string) {
 		t.Fatalf("got terminal %+v results=%d, want success", last, results)
 	}
 	t.Logf("runtime %v passed", args)
+	return last
 }
 
 func integrationLinuxSupervise(t *testing.T, binary, app string) {
