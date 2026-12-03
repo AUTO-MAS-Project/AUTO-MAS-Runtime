@@ -293,6 +293,7 @@ jobs:
           generate_release_notes: true
           body: |
             Windows x64 build. The executable is Authenticode signed. Ubuntu 24.04 LTS and macOS 15+: amd64/arm64.
+            Managed setup on Intel macOS requires an AUTO-MAS release whose dependency lock supports macOS x86-64.
             POSIX downloads require `chmod +x <binary>` after download.
             macOS binaries are unsigned and not notarized. Review the source and checksum, then use System Settings → Privacy & Security → Open Anyway for the first launch.
         env:

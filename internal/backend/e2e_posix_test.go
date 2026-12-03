@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -34,9 +33,6 @@ import (
 )
 
 func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
-	if runtime.GOOS == "darwin" && runtime.GOARCH != "arm64" {
-		t.Skip("Darwin supervision currently requires Apple Silicon")
-	}
 	binaries := t.TempDir()
 	runtimeBinary := buildPOSIXFixture(t, binaries, "runtime", "../../cmd/auto-mas-runtime")
 	uvBinary := buildPOSIXFixture(t, binaries, "uv", "../../testdata/fakeuv")

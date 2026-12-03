@@ -26,19 +26,7 @@ fi
 if [[ -n "${AUTO_MAS_UV_INTEGRATION_ARCHIVE:-}" ]]; then
   go test -tags=integration ./internal/uv -run '^TestIntegration_OfficialUVArtifact$' -v -count=1
 fi
-if [[ "$(go env GOOS)/$(go env GOARCH)" == "darwin/amd64" ]]; then
-  go test ./internal/config ./internal/protocol ./internal/protocol/contracttest ./internal/release ./internal/version -count=1
-  go test ./internal/lock -run '^TestDarwinLock_' -count=1
-  go test -race ./internal/lock -run '^TestDarwinLock_' -count=1
-  go test -race ./internal/filesystem -run '^(TestPOSIXState_|TestDarwinOperator_(ManagedVenvInterpreterLinks|UnsafeTreeIsPreserved))' -v -count=1
-  go test -race ./internal/state ./internal/cleanup -count=1
-  go test -race ./internal/uv -run '^(TestPlanLock_Darwin|TestDependencies_(DarwinUnresolvedPlanSkipsRelay|RelayComponent|SyncUsesRelayAndSingleAttempt|CheckRejectsUnsafeVenvBeforeUV|LockfileContract|InvalidLock|SyncCancellation))' -v -count=1
-  go test -race ./internal/doctor ./internal/gitrepo -run '^(TestDoctor_|TestPOSIXDoctor_|TestRemoteCheck_|TestRemoteResolve_)' -v -count=1
-  go test -race ./internal/gitrepo -run '^(TestComponent_(Git(Acquisition|Replacement|Recovery)Matrix|AlphaDevIdentity)|TestService_(Stage|Alpha|Staged|CancelAfterRecovery)|TestRecovery_(AlphaStaged|StagedSameVersion)SwapWindows)' -v -count=1
-  go test -race ./internal/cli -run '^(TestExecute_PlatformBoundary|TestExecute_DarwinLocalWorkspaceCheck|TestPlatformCommand)' -v -count=1
-else
-  go test ./... -count=1
-  go test -race ./... -count=1
-  go test ./internal/protocol ./internal/lock ./internal/state ./internal/process -count=100
-fi
+go test ./... -count=1
+go test -race ./... -count=1
+go test ./internal/protocol ./internal/lock ./internal/state ./internal/process -count=100
 git diff --check

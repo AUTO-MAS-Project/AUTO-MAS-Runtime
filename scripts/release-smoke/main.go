@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"time"
 )
 
@@ -19,9 +18,9 @@ func main() {
 	root, err := os.MkdirTemp("", "runtime-smoke-")
 	check(err)
 	defer os.RemoveAll(root)
-	commands := [][]string{{"version", "--output", "ndjson"}}
-	if runtime.GOOS != "darwin" || runtime.GOARCH == "arm64" {
-		commands = append(commands, []string{"doctor", "--offline", "--output", "ndjson", "--app-root", root})
+	commands := [][]string{
+		{"version", "--output", "ndjson"},
+		{"doctor", "--offline", "--output", "ndjson", "--app-root", root},
 	}
 	for _, args := range commands {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

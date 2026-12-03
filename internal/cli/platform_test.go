@@ -42,17 +42,12 @@ func TestPlatformCommandRegistry(t *testing.T) {
 }
 
 func TestPlatformCommandError(t *testing.T) {
-	for _, goos := range []string{"windows", "darwin", "linux"} {
-		for _, arch := range []string{"arm64", "amd64"} {
+	for _, goos := range []string{"windows", "darwin", "linux", "freebsd"} {
+		for _, arch := range []string{"arm64", "amd64", "386"} {
 			for _, command := range append(platformCommands(), "workspace check --remote", "backend supervise development") {
 				t.Run(goos+"/"+arch+"/"+command, func(t *testing.T) {
 					err := platformCommandError(goos, arch, command, protocol.StageBootstrap)
-					arm64Only := command == "environment check" || command == "environment ensure" || command == "environment repair" ||
-						command == "backend supervise" || command == "backend supervise development" || command == "doctor" || command == "workspace check --remote" ||
-						command == "workspace stage" || command == "workspace sync" ||
-						command == "dependencies check" || command == "dependencies sync" || command == "dependencies rebuild" ||
-						command == "bootstrap" || command == "repair" || command == "cleanup"
-					if goos == "windows" || goos == "linux" || command == "version" || (goos == "darwin" && (command == "workspace check" || arch == "arm64" && arm64Only)) {
+					if goos == "windows" || goos == "linux" || command == "version" || goos == "darwin" && (arch == "arm64" || arch == "amd64") {
 						if err != nil {
 							t.Fatalf("got %v, want nil", err)
 						}

@@ -7,20 +7,17 @@ import (
 	"testing"
 )
 
-func TestVerifyPOSIXScript_VerifiesOfficialUVBeforePlatformSplit(t *testing.T) {
+func TestVerifyPOSIXScript_VerifiesOfficialUVBeforeFullTests(t *testing.T) {
 	path := filepath.Join(repositoryRoot(t), "scripts", "verify-posix.sh")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	source := string(data)
-	common, full, found := strings.Cut(source, `if [[ "$(go env GOOS)/$(go env GOARCH)" == "darwin/amd64" ]]; then`)
-	if !found || !strings.Contains(common, "-run '^TestIntegration_OfficialUVArtifact$'") {
-		t.Fatal("official uv fixture must run before the Intel macOS test split")
-	}
-	_, full, found = strings.Cut(full, "\nelse\n")
-	if !found || !strings.Contains(full, "go test ./... -count=1") || !strings.Contains(full, "go test -race ./... -count=1") {
-		t.Fatal("Apple Silicon and Linux must run full tests and race checks")
+	official, ordinary, race := strings.Index(source, "-run '^TestIntegration_OfficialUVArtifact$'"),
+		strings.Index(source, "\ngo test ./... -count=1\n"), strings.Index(source, "\ngo test -race ./... -count=1\n")
+	if official < 0 || ordinary <= official || race <= ordinary {
+		t.Fatal("all POSIX runners must verify the official uv fixture before full tests and race checks")
 	}
 }
 
