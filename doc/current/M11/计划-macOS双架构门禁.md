@@ -79,3 +79,10 @@
 - 真实 ARM64 Runtime 在临时根从 GitHub 浅克隆 `release/v5.5.0-beta.2`。暂存后原 HEAD 不变，离线 `workspace sync` 激活 `5ce950909c5e68cb16fc2764fe60e91d71ff983b`，随后升级至 beta.3 的 `bd87438ba3caa9da5c3f1e3bef4b528f725146a9` 并降回 beta.2。四次退出 0，使用者数据与 venv 哨兵保留，三次激活均无临时 Git 目录或 mutation/update 事务残留。
 - 独立临时根在真实 clone 阶段发送 stdin `cancel`，退出 130，唯一末尾 result 为 `OPERATION_CANCELLED`；原仓库、用户数据及无遗留事务检查通过。正式与 alpha 的两次重命名前后恢复用例在默认 APFS 各通过 10 轮 race，大小写敏感 APFS 上 Git 组件与恢复矩阵复验通过。
 - `verify-posix.sh`、全仓 vet/build、Windows 与 Intel 交叉构建均退出 0。Intel/macOS 26 原生运行与实际 alpha 远端仍待验。用于 C15 的 beta.2 发布分支缺少依赖验收所需的 `.python-version` 和 `uv.lock`，C16 可使用含这两项的实际 AUTO-MAS 修订。
+
+## 2026-12-03 依赖检查、同步和重建
+
+- C16（`09f2932`、`d5d85aa`）：Apple Silicon 放行 `dependencies check / sync / rebuild`。真实 uv 创建的 `bin/python`、`python3`、`python3.12` 曾使重建以 `UNSAFE_REPARSE_POINT` 拒绝。修复仅识别受管 venv 的标准别名和位于已验证受管 Python 中的普通解释器，删除时复核链接身份及内容后只 unlink 条目。目录、未知链接、根外和悬空目标仍失败关闭。
+- `dependencies check` 在启动 uv 锁校验前验证受管解释器。实机对根外链接返回 `DEPENDENCY_SYNC_FAILED`、退出 50；替代文件保持原样。真实 uv venv 正向检查通过，源码和 venv 的目录清单、文件摘要不变。
+- 真实 ARM64 Runtime 从 `release/v5.8.0-beta.1` 的 `b999b609d6cc90948ab14d09cc9bb706cb2d5ca9` 建立工作区，以 uv 0.12.3 和 Python 3.12.13 同步完整原锁依赖。随后用已有缓存离线重建并删除 venv 哨兵。移走锁文件返回 `LOCKFILE_MISSING`，持久化 `environment_broken`；恢复原锁后离线重试成功到 `ready_to_start`。锁文件、项目文件、用户数据哨兵保留，mutation 事务收口。
+- Darwin `verify-posix.sh`、三包定向 race、全仓 vet/build、Windows uv 测试交叉编译和 Intel Runtime 交叉构建均退出 0。大小写敏感 APFS 的标准链接与拒绝矩阵通过 20 轮 race。Intel/macOS 26 原生、真实锁过期及 C17 初始化编排待验。
