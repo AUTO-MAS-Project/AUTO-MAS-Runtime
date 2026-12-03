@@ -146,3 +146,7 @@
 
 - C20（候选 `c97723c323a54d0f26e597103ee02efb4985feea`）：在 macOS 15.7.7 ARM64 宿主分别执行官方 ARM64 uv 的原生 `bash scripts/verify-posix.sh`，以及设定 `GOOS=darwin GOARCH=amd64 CGO_ENABLED=1`、使用官方 Intel uv 归档的 Rosetta 复跑。两次脚本均退出 0，覆盖格式、vet、build、NDJSON 冒烟、官方 uv 制品、全仓 test/race 及四包 100 轮并发。两个架构的 Go 测试都实际执行了 PowerShell 组装用例。Intel 原生 runner 与 macOS 26 仍需托管取证。
 - 本地工作按用户要求限定 macOS。Linux 和 Windows 验证由同候选 CI 执行。
+
+## 2026-12-03 双架构实际跨卷拒绝
+
+- C04（候选 `9469749`）：在 macOS 15.7.7 ARM64 上挂载独立大小写敏感 APFS 测试卷。父目录和测试卷设备号不同，`CaseProbe` 和 `caseprobe` 可作为不同文件同时存在。设置 `AUTO_MAS_TEST_APFS_MOUNT` 后，ARM64 原生及 Intel Rosetta 分别执行 `go test -race ./internal/filesystem -run '^TestDarwinDirectory_RejectsMountedVolumeBeforeCreate$' -v -count=20`，两次均退出 0，各出现 20 条明确 PASS。跨卷路径在创建目录前返回 `ErrIdentityChanged`，目标父目录在验证后仍不存在。
