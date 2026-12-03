@@ -23,7 +23,7 @@ func TestExecute_PlatformBoundary(t *testing.T) {
 		if runtime.GOARCH == "arm64" {
 			switch name {
 			case "environment check", "environment ensure", "environment repair", "doctor", "workspace check", "workspace stage", "workspace sync",
-				"dependencies check", "dependencies sync", "dependencies rebuild":
+				"dependencies check", "dependencies sync", "dependencies rebuild", "bootstrap":
 				continue
 			}
 		}
