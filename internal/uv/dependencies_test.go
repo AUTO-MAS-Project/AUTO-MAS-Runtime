@@ -142,6 +142,22 @@ func TestDependencies_CheckVerifiesVenvInterpreter(t *testing.T) {
 	}
 }
 
+func TestDependencies_CheckRejectsUnsafeVenvBeforeUV(t *testing.T) {
+	fixture := newMirrorSyncFixture(t)
+	rejected := errors.New("unsafe interpreter")
+	fixture.service.validateVenvPython = func(_ context.Context, executable string) error {
+		if executable != fixture.layout.VenvPythonExecutable() {
+			t.Fatalf("interpreter = %q, want managed interpreter", executable)
+		}
+		return rejected
+	}
+	_, err := fixture.service.Check(t.Context(), dependencyTestRequest(fixture.layout))
+	assertPythonCode(t, err, protocol.CodeDependencySyncFailed)
+	if !errors.Is(err, rejected) || len(fixture.runner.calls) != 0 {
+		t.Fatalf("check error = %v, runner calls = %d; want refusal before uv", err, len(fixture.runner.calls))
+	}
+}
+
 func TestDependenciesService_FailureDetailsIdentifyUVPhase(t *testing.T) {
 	tests := []struct {
 		name        string

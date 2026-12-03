@@ -123,7 +123,11 @@ func (o *Operator) RemoveTree(ctx context.Context, request DeleteRequest) (Delet
 	}
 	result, operationErr := o.auditDarwinRemoval(ctx, request, target.path, func(state *darwinRemoval) error {
 		count := 1
-		proof, err := scanDarwinTree(ctx, directory, 0, &count)
+		var authorizeLink darwinLinkAuthorizer
+		if request.Kind == DeleteManagedVenv {
+			authorizeLink = o.authorizeDarwinVenvLink
+		}
+		proof, err := scanDarwinTree(ctx, directory, 0, &count, authorizeLink)
 		if err != nil {
 			return err
 		}

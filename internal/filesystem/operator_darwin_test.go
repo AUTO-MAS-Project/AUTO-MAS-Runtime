@@ -168,6 +168,76 @@ func TestDarwinOperator_UnsafeTreeIsPreserved(t *testing.T) {
 	}
 }
 
+func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
+	for _, scenario := range []string{"uv layout", "outside target", "unexpected link", "dangling target"} {
+		t.Run(scenario, func(t *testing.T) {
+			layout := darwinTestLayout(t)
+			base := filepath.Join(layout.PythonDir(), "cpython-3.12.13-macos-aarch64-none", "bin", "python3.12")
+			bin := filepath.Join(layout.VenvDir(), "bin")
+			for _, directory := range []string{filepath.Dir(base), bin} {
+				if err := os.MkdirAll(directory, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(base, []byte("managed interpreter"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			target := base
+			if scenario == "outside target" {
+				target = filepath.Join(t.TempDir(), "foreign")
+				if err := os.WriteFile(target, []byte("foreign"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "dangling target" {
+				target = filepath.Join(layout.PythonDir(), "cpython-3.12.13-macos-aarch64-missing", "bin", "python3.12")
+			}
+			for name, destination := range map[string]string{"python": target, "python3": "python", "python3.12": "python"} {
+				if err := os.Symlink(destination, filepath.Join(bin, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "unexpected link" {
+				if err := os.Symlink(base, filepath.Join(bin, "arbitrary")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			probeErr := ValidateManagedVenvPython(t.Context(), layout, filepath.Join(bin, "python"))
+			wantProbeError := scenario == "outside target" || scenario == "dangling target"
+			if (probeErr != nil) != wantProbeError {
+				t.Fatalf("ValidateManagedVenvPython() = %v, want error %v", probeErr, wantProbeError)
+			}
+			operator, err := New(t.Context(), layout, &darwinAudit{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := operator.RemoveTree(t.Context(), DeleteRequest{
+				Kind: DeleteManagedVenv, Target: layout.VenvDir(), OperationID: "operation", Reason: "test",
+			})
+			if scenario == "uv layout" {
+				if err != nil || !result.Removed || result.Partial {
+					t.Fatalf("RemoveTree(venv) = %+v, %v, want removal of the uv layout", result, err)
+				}
+			} else {
+				if err == nil || result.Removed || result.Partial {
+					t.Fatalf("RemoveTree(venv) = %+v, %v, want refusal before mutation", result, err)
+				}
+				if _, err := os.Lstat(filepath.Join(bin, "python")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if content, err := os.ReadFile(base); err != nil || string(content) != "managed interpreter" {
+				t.Fatalf("base interpreter = %q, %v, want unchanged", content, err)
+			}
+			if scenario == "outside target" {
+				if content, err := os.ReadFile(target); err != nil || string(content) != "foreign" {
+					t.Fatalf("foreign interpreter = %q, %v, want unchanged", content, err)
+				}
+			}
+		})
+	}
+}
+
 func TestDarwinOperator_IdentityAndAudit(t *testing.T) {
 	for _, scenario := range []string{"identity", "start audit", "finish audit", "missing", "canceled"} {
 		t.Run(scenario, func(t *testing.T) {
