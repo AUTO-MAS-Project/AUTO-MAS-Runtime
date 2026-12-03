@@ -37,6 +37,7 @@ if [[ "$(go env GOOS)" == "darwin" ]]; then
   go test -race ./internal/gitrepo -run '^(TestComponent_(Git(Acquisition|Replacement|Recovery)Matrix|AlphaDevIdentity)|TestService_(Stage|Alpha|Staged|CancelAfterRecovery)|TestRecovery_(AlphaStaged|StagedSameVersion)SwapWindows)' -v -count=1
   if [[ "$(go env GOARCH)" == "arm64" ]]; then
     go test -race ./internal/cli -run '^(TestDoctor|TestContract_RegisterDoctor|TestWorkspace(Remote|Contract|Stage|SyncCommand)|TestDependencies(Check|Sync|Rebuild)Contract|TestBootstrap(Contract|Command|_IfNeeded|_Alpha)|TestM13Component_DependencySync|TestExecute_PlatformBoundary|TestPlatformCommand)' -v -count=1
+    go test -race ./internal/cli -run '^(TestRepair(Contract|_)|TestM5Component_)' -v -count=1
   fi
 else
   go test ./... -count=1
