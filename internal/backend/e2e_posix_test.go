@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -83,7 +84,21 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			if tc.managed || tc.reuse {
 				python = layout.VenvPythonExecutable()
 			}
-			for target, source := range map[string]string{uvPath: uvBinary, python: backendBinary} {
+			backendPath := python
+			if tc.reuse && runtime.GOOS == "darwin" {
+				arch := "x86_64"
+				if runtime.GOARCH == "arm64" {
+					arch = "aarch64"
+				}
+				backendPath = filepath.Join(layout.PythonDir(), "cpython-3.12.13-macos-"+arch+"-none", "bin", "python3.12")
+				if err := os.MkdirAll(filepath.Dir(python), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(backendPath, python); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for target, source := range map[string]string{uvPath: uvBinary, backendPath: backendBinary} {
 				if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 					t.Fatal(err)
 				}
