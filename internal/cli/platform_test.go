@@ -51,7 +51,7 @@ func TestPlatformCommandError(t *testing.T) {
 						command == "backend supervise development" || command == "doctor" || command == "workspace check --remote" ||
 						command == "workspace stage" || command == "workspace sync" ||
 						command == "dependencies check" || command == "dependencies sync" || command == "dependencies rebuild" ||
-						command == "bootstrap" || command == "repair"
+						command == "bootstrap" || command == "repair" || command == "cleanup"
 					if goos == "windows" || goos == "linux" || command == "version" || (goos == "darwin" && (command == "workspace check" || arch == "arm64" && arm64Only)) {
 						if err != nil {
 							t.Fatalf("got %v, want nil", err)
