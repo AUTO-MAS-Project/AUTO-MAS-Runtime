@@ -3,7 +3,7 @@ verify_integration_cases() {
   local timeout="$1" log status=0
   shift
   local module=github.com/AUTO-MAS-Project/AUTO-MAS-Runtime
-  local case package test
+  local case package test test_root
   local -a packages=() tests=() required=()
   for case in "$@"; do
     package="${case%:*}"
@@ -11,7 +11,10 @@ verify_integration_cases() {
     if [[ " ${packages[*]} " != *" $package "* ]]; then
       packages+=("$package")
     fi
-    tests+=("$test")
+    test_root="${test%%/*}"
+    if [[ " ${tests[*]} " != *" $test_root "* ]]; then
+      tests+=("$test_root")
+    fi
     required+=("$module/${package#./}:$test")
   done
   local pattern

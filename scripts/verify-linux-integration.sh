@@ -5,6 +5,7 @@ export GOTOOLCHAIN=go1.26.11 AUTO_MAS_TELEMETRY=disabled
 cd "$(git rev-parse --show-toplevel)"
 source scripts/linux-integration-gate.sh
 
+phases=()
 case "${1:-snapshot}" in
   snapshot)
     : "${AUTO_MAS_LINUX_BACKEND_SOURCE:?set to an authoritative AUTO-MAS checkout}"
@@ -12,10 +13,20 @@ case "${1:-snapshot}" in
     ;;
   release-round-trip)
     test_case=TestIntegration_LinuxReleaseRoundTrip
+    phases=(first-install upgrade downgrade)
+    ;;
+  package-layouts)
+    : "${AUTO_MAS_LINUX_BACKEND_SOURCE:?set to an authoritative AUTO-MAS checkout}"
+    test_case=TestIntegration_LinuxPackageLayouts
+    phases=(lite full-preinstalled full-version-mismatch)
     ;;
   *)
-    echo "usage: $0 [snapshot|release-round-trip]" >&2
+    echo "usage: $0 [snapshot|release-round-trip|package-layouts]" >&2
     exit 2
     ;;
 esac
-verify_integration_cases 60m "./internal/backend:$test_case" ./internal/uv:TestIntegration_OfficialUVArtifact
+required=("./internal/backend:$test_case" ./internal/uv:TestIntegration_OfficialUVArtifact)
+for phase in "${phases[@]}"; do
+  required+=("./internal/backend:$test_case/$phase")
+done
+verify_integration_cases 60m "${required[@]}"
