@@ -5,9 +5,11 @@ package backend
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -39,14 +41,15 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 	uvBinary := buildPOSIXFixture(t, binaries, "uv", "../../testdata/fakeuv")
 	backendBinary := buildPOSIXFixture(t, binaries, "backend", "../../testdata/fakebackend")
 	for _, tc := range []struct {
-		name     string
-		force    bool
-		explicit bool
-		managed  bool
-		restart  bool
-		reuse    bool
-		broken   bool
-		mismatch bool
+		name           string
+		force          bool
+		explicit       bool
+		managed        bool
+		restart        bool
+		exhaustRestart bool
+		reuse          bool
+		broken         bool
+		mismatch       bool
 	}{
 		{name: "stdin EOF"},
 		{name: "shutdown control", explicit: true},
@@ -54,12 +57,17 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 		{name: "managed stdin EOF", managed: true},
 		{name: "managed shutdown timeout", managed: true, force: true, explicit: true},
 		{name: "managed single restart", managed: true, restart: true},
+		{name: "managed second crash", managed: true, restart: true, exhaustRestart: true},
 		{name: "managed identity mismatch", managed: true, mismatch: true},
 		{name: "single restart", restart: true},
+		{name: "development second crash", restart: true, exhaustRestart: true},
 		{name: "reuse managed environment", reuse: true, explicit: true},
 		{name: "broken stdout and stdin EOF", broken: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.exhaustRestart && runtime.GOOS != "darwin" {
+				t.Skip("requires native launchd")
+			}
 			root, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -128,6 +136,8 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			}
 			port := pickPOSIXBackendPort(t)
 			shutdown := filepath.Join(root, "shutdown")
+			grandchildPIDFile := filepath.Join(root, "grandchild.pid")
+			uvRecord := filepath.Join(root, "uv.ndjson")
 			backendConfig := map[string]any{"shutdownFile": shutdown, "spawnGrandchild": true, "grandchildLifetimeMs": 60000, "health": []any{map[string]any{"ready": true, "backgroundStatus": "ready", "protocol": 1}}}
 			if tc.force {
 				backendConfig["shutdownDelayMs"] = 10000
@@ -138,6 +148,11 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			if tc.restart {
 				backendConfig["crashAfterHealthRequests"] = 3
 				backendConfig["crashExitCode"] = 73
+			}
+			if tc.exhaustRestart {
+				// 父进程退出后让后代继续持有 stdout 和 stderr，由 launchd 回收。
+				backendConfig["leaveGrandchildOnCrash"] = true
+				backendConfig["grandchildPidFile"] = grandchildPIDFile
 			}
 			if tc.managed {
 				commit := seedPOSIXManagedRepository(t, layout)
@@ -161,6 +176,9 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			}
 			command := exec.CommandContext(t.Context(), runtimeBinary, args...)
 			command.Env = append(os.Environ(), "FAKE_UV_CONFIG="+uvConfigPath, "FAKE_BACKEND_CONFIG="+backendConfigPath, "AUTO_MAS_TELEMETRY=disabled")
+			if tc.exhaustRestart {
+				command.Env = append(command.Env, "FAKE_UV_RECORD="+uvRecord)
+			}
 			stdin, err := command.StdinPipe()
 			if err != nil {
 				t.Fatal(err)
@@ -194,6 +212,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			defer timeout.Stop()
 			running := false
 			runningCount := 0
+			var grandchildren []uint32
 			results := 0
 			forced := false
 			for {
@@ -212,10 +231,10 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 						}
 						select {
 						case err := <-done:
-							if tc.mismatch {
+							if tc.mismatch || tc.exhaustRestart {
 								var exitErr *exec.ExitError
 								if !errors.As(err, &exitErr) || exitErr.ExitCode() != int(protocol.ExitCodeBackendFailure) {
-									t.Fatalf("identity mismatch exit = %v, want %d", err, protocol.ExitCodeBackendFailure)
+									t.Fatalf("backend failure exit = %v, want %d", err, protocol.ExitCodeBackendFailure)
 								}
 							} else if tc.broken {
 								var exitErr *exec.ExitError
@@ -228,10 +247,13 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 						case <-timeout.C:
 							t.Fatal("runtime wait timed out")
 						}
-						if !tc.force && !tc.mismatch {
+						if !tc.force && !tc.mismatch && !tc.exhaustRestart {
 							if data, err := os.ReadFile(shutdown); err != nil || strings.TrimSpace(string(data)) != "graceful" {
 								t.Fatalf("shutdown marker %q %v", data, err)
 							}
+						}
+						if tc.exhaustRestart {
+							assertPOSIXCrashCleanup(t, layout, port, uvRecord, grandchildren)
 						}
 						if tc.reuse {
 							if _, err := os.Lstat(filepath.Join(repo, ".venv")); !os.IsNotExist(err) {
@@ -251,7 +273,18 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 								t.Fatal(err)
 							}
 						}
-						if tc.restart && runningCount == 1 {
+						if tc.exhaustRestart {
+							data, readErr := os.ReadFile(grandchildPIDFile)
+							if readErr != nil {
+								t.Fatal(readErr)
+							}
+							pid, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 32)
+							if parseErr != nil || pid == 0 {
+								t.Fatalf("grandchild PID = %q, want nonzero PID: %v", data, parseErr)
+							}
+							grandchildren = append(grandchildren, uint32(pid))
+						}
+						if tc.restart && (runningCount == 1 || tc.exhaustRestart) {
 							req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, health.HealthURLForPort(port), nil)
 							if err != nil {
 								t.Fatal(err)
@@ -283,6 +316,10 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 							if event["success"] != false || event["code"] != string(protocol.CodeBackendIdentityMismatch) {
 								t.Fatalf("identity mismatch result: %+v; stderr %s", event, stderr.String())
 							}
+						} else if tc.exhaustRestart {
+							if event["success"] != false || event["code"] != string(protocol.CodeBackendExitedUnexpectedly) {
+								t.Fatalf("second crash result: %+v; stderr %s", event, stderr.String())
+							}
 						} else if event["success"] != true {
 							t.Fatalf("failed result: %+v; stderr %s", event, stderr.String())
 						}
@@ -294,6 +331,69 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 		})
 	}
 }
+
+func assertPOSIXCrashCleanup(t *testing.T, layout *config.Layout, port int, uvRecord string, grandchildren []uint32) {
+	t.Helper()
+	if len(grandchildren) != 2 || grandchildren[0] == grandchildren[1] {
+		t.Fatalf("grandchild PIDs = %v, want one distinct PID per generation", grandchildren)
+	}
+	trace, err := os.ReadFile(uvRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trace))
+	starts := 0
+	for {
+		var invocation struct {
+			Arguments []string `json:"arguments"`
+		}
+		err := decoder.Decode(&invocation)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(invocation.Arguments) > 0 && invocation.Arguments[0] == "run" {
+			starts++
+		}
+	}
+	if starts != 2 {
+		t.Fatalf("uv run invocations = %d, want 2", starts)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	probe := state.NewSystemPIDProbe()
+	for _, pid := range grandchildren {
+		for {
+			alive, err := probe.Alive(ctx, pid)
+			if err != nil {
+				t.Fatalf("check grandchild PID %d: %v", pid, err)
+			}
+			if !alive {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("grandchild PID %d survived Runtime exit", pid)
+			case <-tick.C:
+			}
+		}
+	}
+	if _, err := os.Lstat(layout.BackendStateFile()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("backend transaction stat = %v, want not found", err)
+	}
+	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("bind released backend port: %v", err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func buildPOSIXFixture(t *testing.T, root, name, source string) string {
 	t.Helper()
 	path := filepath.Join(root, name)

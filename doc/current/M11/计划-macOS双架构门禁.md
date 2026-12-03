@@ -35,7 +35,7 @@
 | C16 依赖 | check/sync/rebuild、真实锁、重建、取消与失败状态。 |
 | C17 初始化 | bootstrap、按需复用、环境破损、阶段顺序和重试。 |
 | C18 维护 | repair/cleanup，协作锁、叶链接和用户/插件/诊断数据保护。 |
-| C19 监督 | Intel development 和双架构 managed，健康身份、重启、超时、脱离。 |
+| C19 监督 | Intel development 和双架构 managed，健康身份、重启、超时、脱离。原生 launchd 黑盒覆盖连续两次意外退出、两代持有输出管道的后代回收及无第三次启动。 |
 | C20 CI | 三个 macOS 原生 runner 的全仓格式、vet、build、test、race、并发 100 轮。 |
 | C21 原生故障 | ARM64 两系统双 APFS 100 轮，launchd 与实际崩溃恢复。状态强杀、Git 交换恢复、锁竞争、cleanup 和生产 launchd 的指定顶层用例必须各有 100 条 PASS。 |
 | C22 全命令 | 同候选 Windows/Linux/macOS CI、协议矩阵及 Windows Electron 复用环境。 |
@@ -177,3 +177,8 @@
 
 - C21：`TestMacOSWorkflow_RequiresFaultPassCounts` 先证明十组关键日志都缺每项执行次数检查。两档 ARM64 Runner 的默认及大小写敏感 APFS 各验收状态强杀、Git 暂存交换恢复、锁竞争与 holder 崩溃、cleanup 安全性和生产 launchd 回收。除 Go 进程退出码外，要求指定的 14 个顶层测试在每种卷上各有 100 条 PASS；仅有子测试、同名前缀、SKIP、空选择或重复次数不符均无法通过。
 - macOS 15.7.7 ARM64、Go 1.26.11 上，两种卷的五包定向 race 和 PASS 计数检查均退出 0。删去默认卷日志中的一条 Git 恢复 PASS 后，检查准确报告 99 并拒绝。大小写敏感卷上的两项 Git 恢复耗时约 309 秒，使用工作流既定的 10 分钟预算。工作流契约测试、`actionlint` 及 Bash 语法检查通过，macOS 26 托管结果待验。
+
+## 2026-12-03 两次意外退出与持管道后代回收
+
+- C19：扩展 `TestPOSIXBackend_RealRuntimeLifecycle` 的 managed 和 development 场景。真实 Runtime 在本机 Aqua 会话经 launchd 启动假 uv 与假后端。两代后端先通过健康检查并进入 running，再由测试触发意外退出。夹具让两代后代在父进程退出后继续持有 stdout、stderr；Runtime 最终返回 `BACKEND_EXITED_UNEXPECTEDLY`，进程退出码 60，uv 调用记录恰好两次 `run`。
+- macOS 15.7.7、Go 1.26.11 下，ARM64 原生和 Intel Rosetta 各执行两个场景的三轮 race，均退出 0。每轮确认两代后代均已退出、动态端口可重新绑定且后端事务已移除。macOS ARM64 全仓格式、vet、build 和普通测试通过。Intel 硬件与 macOS 26 托管执行仍待验。
