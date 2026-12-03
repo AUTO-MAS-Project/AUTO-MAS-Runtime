@@ -1,0 +1,18 @@
+# Linux 双架构验收记录
+
+本地代码提交为 `2a24181`。实施在 `feat/linux` 主工作区完成。支持目标为 Ubuntu 24.04 LTS amd64/arm64。
+
+| 门禁 | 命令或用例 | 本地证据 |
+| --- | --- | --- |
+| 基础与并发 | `bash scripts/verify-linux.sh` | CachyOS amd64、Go 1.26.11。格式、vet、build、全仓测试、全仓 race、protocol/lock/state/process 重复 100 次均通过。最终脚本退出 0，包含真实二进制 NDJSON 冒烟与 diff 检查。 |
+| 漏洞 | `go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...` | 单独重试退出 0，无可达漏洞。 |
+| 状态与挂载 | `go test ./internal/filesystem -run 'TestLinuxState_ProcessCrash\|CrossDevice' -v -count=1` | 四个强杀断点和跨设备拒绝通过。 |
+| 真实依赖和后端 | `bash scripts/verify-linux-integration.sh` | 等价 Go 命令退出 0。官方 Linux amd64 uv 资产、真实 Python/锁定依赖、同版本再次 bootstrap、重建、managed 就绪及 stdin EOF 后关闭、显式脱离夹具、doctor 通过。源快照为 AUTO-MAS `e57b90db1`。 |
+| 发行配置 | `TestReleaseAssets_CompleteMatrix`、Linux 二进制 smoke | 用临时 PowerShell 验证三资产集合，覆盖缺失、额外与摘要变更。已构建并运行本地 Linux 二进制，错误的提交标识被拒绝。工作流与脚本 PowerShell AST 检查通过。 |
+| 交叉构建 | `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=false ./...`、对应 Windows amd64 命令 | 两次退出 0，仅记录编译证据。 |
+
+## 未验收
+
+- Ubuntu 24.04 amd64/arm64 原生全量门禁及双架构真实 AUTO-MAS 来回升级、降级和真实游戏/模拟器脱离。现有 Git 组件测试覆盖版本切换和恢复，真实后端用例运行单个源快照。
+- Windows 托管/项目自托管原生回归，真实 Lite/Full 与 Electron 验收，以及 AUTO-MAS 侧发布和更新入口交接。
+- 关联同一个最终提交的 Windows Authenticode、GitHub 下载冒烟、CNB 同步和历史回填。各远端操作按仓库规则分别授权。
