@@ -86,3 +86,10 @@
 - `dependencies check` 在启动 uv 锁校验前验证受管解释器。实机对根外链接返回 `DEPENDENCY_SYNC_FAILED`、退出 50；替代文件保持原样。真实 uv venv 正向检查通过，源码和 venv 的目录清单、文件摘要不变。
 - 真实 ARM64 Runtime 从 `release/v5.8.0-beta.1` 的 `b999b609d6cc90948ab14d09cc9bb706cb2d5ca9` 建立工作区，以 uv 0.12.3 和 Python 3.12.13 同步完整原锁依赖。随后用已有缓存离线重建并删除 venv 哨兵。移走锁文件返回 `LOCKFILE_MISSING`，持久化 `environment_broken`；恢复原锁后离线重试成功到 `ready_to_start`。锁文件、项目文件、用户数据哨兵保留，mutation 事务收口。
 - Darwin `verify-posix.sh`、三包定向 race、全仓 vet/build、Windows uv 测试交叉编译和 Intel Runtime 交叉构建均退出 0。大小写敏感 APFS 的标准链接与拒绝矩阵通过 20 轮 race。Intel/macOS 26 原生、真实锁过期及 C17 初始化编排待验。
+
+## 2026-12-03 初始化与按需复用
+
+- C17（`9af1e5e`）：Apple Silicon 放行 `bootstrap`。`TestBootstrapCommand_OrderAndStates` 先因平台门返回 2，放行后通过。Darwin 验证脚本覆盖初始化契约、alpha、按需复用、故障状态、镜像回退和依赖同步取消时的暂存清理。
+- macOS 15.7.7 ARM64、Go 1.26.11，在独立临时根用真实二进制执行 `bootstrap --version v5.8.0-beta.1`，安装 uv 0.12.3、浅克隆 `b999b609d6cc90948ab14d09cc9bb706cb2d5ca9`、安装 Python 3.12.13、同步完整原锁，按此顺序到达 `ready_to_start`。
+- 通过 `--offline bootstrap --version v5.8.0-beta.1 --if-needed` 复用健康环境，venv inode 不变且无依赖同步、Python 安装和网络测速事件。移走 `aiofiles` 的安装元数据后，重复命令从缓存恢复元数据，结果报告 `synchronized=true`。三次均退出 0，`hello` 在首行，`result` 唯一且位于末行，操作标识一致、序号连续。原锁、项目文件和用户数据哨兵的 SHA-256 一致，无 mutation/update 或临时仓库残留。
+- 本机带官方 ARM64 uv 归档的 `verify-posix.sh`、CLI 定向 race、全仓 vet/build、Windows 与 Intel 交叉构建均退出 0。Intel 和 macOS 26 原生执行待验。
