@@ -35,6 +35,15 @@ func TestMacOSWorkflow_PrototypeBoundary(t *testing.T) {
 	if directoryStep < 0 || sensitiveStep <= directoryStep || launchdStep <= sensitiveStep {
 		t.Fatal("filesystem evidence must run before launchd probes")
 	}
+	for _, required := range []string{
+		"TestRecovery_(AlphaStaged|StagedSameVersion)SwapWindows",
+		"TestCleanup_(NoTransactionDoesNotCreateRuntimeState|PartialFailureReportsSideEffects|RemovesUVCacheArchiveLinksWithoutFollowingTargets|BackendRunningConflict|MutationLockConflict)",
+		"TestPOSIXProcess_(HostDeath|GuardianDeathFailsClosed)",
+	} {
+		if count := strings.Count(source, required); count != 2 {
+			t.Errorf("workflow occurrences of %q = %d, want one per APFS variant", required, count)
+		}
+	}
 }
 
 // TestMacOSWorkflow_MatchesWindowsToolchain 锁定 macOS 原型与 Windows CI 使用同一 Go 工具链。

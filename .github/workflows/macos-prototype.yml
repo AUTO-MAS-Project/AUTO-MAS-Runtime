@@ -25,7 +25,7 @@ jobs:
           - runner: macos-26
             major: 26
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
@@ -108,13 +108,18 @@ jobs:
 
       - name: Run rooted Git capability tests
         run: |
-          go test -race -v ./internal/gitrepo -run '^(TestDarwinGitFS_|TestDarwinRepository_|TestDarwinSourceRestore_|TestRestoreTrackedFiles_|TestComponent_AlphaDevIdentity$)' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/rooted-git.txt
+          go test -race -v ./internal/gitrepo -run '^(TestDarwinGitFS_|TestDarwinRepository_|TestDarwinSourceRestore_|TestRestoreTrackedFiles_|TestComponent_AlphaDevIdentity$|TestRecovery_(AlphaStaged|StagedSameVersion)SwapWindows$)' -count=100 -timeout=10m 2>&1 | Tee-Object -FilePath artifacts/rooted-git.txt
           if ($LASTEXITCODE -ne 0) { throw 'rooted Git capabilities failed' }
 
       - name: Run Darwin lock capability tests
         run: |
           go test -race -v ./internal/lock -run '^TestDarwinLock_' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/lock-capabilities.txt
           if ($LASTEXITCODE -ne 0) { throw 'Darwin lock capabilities failed' }
+
+      - name: Repeat cleanup safety checks on default APFS
+        run: |
+          go test -race -v ./internal/cleanup -run '^TestCleanup_(NoTransactionDoesNotCreateRuntimeState|PartialFailureReportsSideEffects|RemovesUVCacheArchiveLinksWithoutFollowingTargets|BackendRunningConflict|MutationLockConflict)$' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/cleanup-capabilities.txt
+          if ($LASTEXITCODE -ne 0) { throw 'cleanup safety checks failed' }
 
       - name: Run filesystem mechanism probes
         run: |
@@ -148,10 +153,14 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS probes failed' }
             go test -race -v ./internal/filesystem -run '^(TestDarwin|TestPOSIXState_|TestPOSIXIO_DownloadAndLog$|TestRuntimeLogFiles_RemoveRejectsChangedInodeGeneration$)' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-capabilities.txt
             if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS capabilities failed' }
-            go test -race -v ./internal/gitrepo -run '^(TestDarwinGitFS_|TestDarwinRepository_|TestDarwinSourceRestore_|TestRestoreTrackedFiles_|TestComponent_AlphaDevIdentity$)' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-rooted-git.txt
+            go test -race -v ./internal/gitrepo -run '^(TestDarwinGitFS_|TestDarwinRepository_|TestDarwinSourceRestore_|TestRestoreTrackedFiles_|TestComponent_AlphaDevIdentity$|TestRecovery_(AlphaStaged|StagedSameVersion)SwapWindows$)' -count=100 -timeout=10m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-rooted-git.txt
             if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS rooted Git capabilities failed' }
             go test -race -v ./internal/lock -run '^TestDarwinLock_' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-locks.txt
             if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS lock capabilities failed' }
+            go test -race -v ./internal/cleanup -run '^TestCleanup_(NoTransactionDoesNotCreateRuntimeState|PartialFailureReportsSideEffects|RemovesUVCacheArchiveLinksWithoutFollowingTargets|BackendRunningConflict|MutationLockConflict)$' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-cleanup.txt
+            if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS cleanup checks failed' }
+            go test -race -v ./internal/process -run '^TestPOSIXProcess_(HostDeath|GuardianDeathFailsClosed)$' -count=100 -timeout=10m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-launchd-production.txt
+            if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS production launchd checks failed' }
           } finally {
             if ($mounted) {
               $detached = $false
@@ -174,6 +183,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'launchd probes failed' }
           go test -v ./internal/macosprobe -run '^TestLaunchd_(OwnerDisconnect|GuardKilled)$' -count=100 -timeout=15m 2>&1 | Tee-Object -FilePath artifacts/repeated-probes.txt
           if ($LASTEXITCODE -ne 0) { throw 'repeated launchd probes failed' }
+          go test -race -v ./internal/process -run '^TestPOSIXProcess_(HostDeath|GuardianDeathFailsClosed)$' -count=100 -timeout=10m 2>&1 | Tee-Object -FilePath artifacts/launchd-production.txt
+          if ($LASTEXITCODE -ne 0) { throw 'production launchd checks failed' }
 
       - name: Save prototype evidence
         if: always()
