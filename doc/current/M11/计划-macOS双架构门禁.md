@@ -161,3 +161,8 @@
 - C15（候选 `3361244`）：macOS 15.7.7 ARM64、Go 1.26.11，以真实 AUTO-MAS `dev` 提交 `a8905c08a47a86355b6c232e89aca5fb9c663191` 建立隔离基线，请求版本使用测试值 `v5.6.0-alpha.123`。`--mirror git=github workspace stage` 从 GitHub 浅克隆 `dev` 的 `e10101f46db84edb70bacc73e23d42221a96d659`，返回 `staged=true`，活跃 HEAD 保持在旧提交。
 - 首次离线激活因复制来的正式版状态引用原应用根的日志路径而返回 `UPDATE_STATE_AMBIGUOUS`，活跃 HEAD 和暂存事务保留。移出临时根中这份状态后，复用同一暂存事务运行 `--offline workspace sync` 和 `--offline workspace check`，均退出 0，返回同一 alpha 版本、分支及新提交。三条成功命令均以 `hello` 开始、序号连续且只有一个末行 `OK` 结果。
 - 激活后仓库仍为浅克隆，来源版本保留为 `v5.10.0-beta.1`，环境按换仓语义记录 `environment_broken/repository_changed`。用户数据哨兵 SHA-256 一致，无 update、mutation 事务或临时 Git 目录残留。
+
+## 2026-12-03 真实 uv 过期锁检查与恢复
+
+- C16（候选 `120127d`）：macOS 15.7.7 ARM64、Go 1.26.11、受管 uv 0.12.3 和 CPython 3.12.13。在隔离的 AUTO-MAS `v5.8.0-beta.1` 受管根内临时放入无外部依赖的项目和对应锁，随后只升高项目版本。实际 uv 离线完成解析并报告锁需更新。Runtime 的 `--offline dependencies check` 和 `--offline dependencies sync` 均在 `dependencies.check` 输出 `LOCKFILE_CHECK_FAILED` 和 `lock_check_nonzero`，各退出 50。uv 的原始退出码 1 保留在诊断细目中，NDJSON 序号连续且仅有一个末行结果。
+- 只读检查保留原状态文件。同步持久化 `environment_broken`，过期锁校验和与 venv inode 均保持一致，无 mutation 事务残留。恢复真实发布分支的项目文件及原锁后，离线同步和检查均退出 0，环境回到 `ready_to_start`；项目、原锁、venv 配置及用户数据哨兵的 SHA-256 均与基线一致。
