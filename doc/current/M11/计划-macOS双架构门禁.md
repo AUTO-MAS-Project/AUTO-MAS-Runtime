@@ -112,3 +112,16 @@
 
 - C20（`bae3f72`）：macOS 15/26 ARM64 的 CI 执行全仓格式、vet、build、普通测试、race 及四包 100 轮并发检查。workflow 校验实际系统大版本和架构。Intel runner 仍执行已有能力的定向验证与官方 Intel uv 制品校验，待 Intel 原生功能门补齐后切全仓。
 - 在 macOS 15.7.7 ARM64、Go 1.26.11 上，全仓 `go test ./... -count=1`、`go test -race ./... -count=1` 和 `go test ./internal/protocol ./internal/lock ./internal/state ./internal/process -count=100` 均退出 0。诊断测试显式注入 Sentry 观察器测试平台，生产 Darwin 入口的禁用行为继续由实际平台用例覆盖。托管 macOS 15/26、Intel 原生及同候选 Windows/Linux 的 Actions 结果待验。
+
+## 2026-12-03 故障恢复、全命令与发行
+
+- C21（`e5812db`）：两档 macOS ARM64 的 APFS 工作流加入生产 guard 强杀、Git 两种暂存仓形态的交换恢复和 cleanup 安全回归。macOS 15.7.7 上，默认及大小写敏感卷的状态事务断点强杀、Git 恢复、锁冲突、cleanup 和 Runtime/guard 强杀均取得对应的 100 轮 race 证据。大小写敏感卷的 Git 测试首次达到 5 分钟预算，改用工作流的 10 分钟预算后两组各 100 轮通过。macOS 26 托管证据待验。
+- C22：本机 Linux ARM64 容器在 `e5812db` 发现日志原 inode 同时间戳重写和同时间戳 inode 重用能消费旧删除令牌。`48d76e6` 增加有界内容摘要，在删除前重验打开文件及其路径身份。两个原失败用例在 Linux ARM64 各通过 100 轮。候选 `c76b90a` 的 Linux ARM64 容器使用 Go 1.26.11，vet、build、全仓 test 与全仓 race 均退出 0。Windows 原生及 Electron 复用、同 SHA 托管矩阵待验。
+- C23（`704d784`）：构建后和 GitHub 下载后均校验单一 Mach-O 执行架构、部署版本及系统动态库路径。两个本机构建通过，实际 Mach-O 声明为 macOS 12.0，满足 15.0 上限；错架构和把测试副本改为 16.0 的负例均被拒绝。ARM64 通过 `version` 和 `doctor` NDJSON，Intel 通过 Rosetta 的 `version` NDJSON。五资产和 Windows 签名的静态发行契约通过，真实签名和下载待授权跑发行。
+- C24：AUTO-MAS 桌面仓 `df5b65412` 的构建仍为 Windows，Electron 的运行时资产名与启动路径仍固定为 `.exe`。macOS 资产选择、可写运行目录、双架构安装包、Gatekeeper 与升级验收依赖桌面仓接入和实际安装包。
+- C25（`c76b90a`）：新增 macOS 双架构 CNB 下载冒烟，逐字节比对 GitHub/CNB 的摘要清单，再校验 CNB 下载制品的 SHA-256、Mach-O 与 NDJSON。本地摘要与冒烟正例通过，改动一个字节的副本被拒绝。真实 GitHub/CNB 下载和双端摘要回写仍待发布授权。
+
+## 2026-12-03 Intel 命令与锁文件
+
+- C19/C20（`05649d9`）：Intel 候选开放与 ARM64 相同的命令，POSIX 脚本统一执行全仓普通测试、race 和四包 100 轮并发门禁；Intel Release 冒烟加入只读 `doctor`。Rosetta 下全仓 test/race、真实 Runtime 监督生命周期、官方 Intel uv 归档和 NDJSON smoke 均通过。真实 Intel 硬件、托管 macOS 15/26 及 Windows/Linux 的同候选结果待验。
+- 用 Intel 候选对 `release/v5.8.0-beta.1`（`b999b609`）做真实冷启动。Runtime 安装了 x86-64 的 uv 0.12.3 与 CPython 3.12.13，原锁中的 `onnxruntime==1.29.0` 无 macOS x86-64 制品，依赖同步退出 50。临时副本限定 Intel 使用 `onnxruntime==1.23.2` 后，又发现 `cryptography==50.0.1` 回退 Rust 源码构建；在临时副本再限定该平台使用有 universal2 wheel 的 `cryptography==48.0.1` 后，完整锁同步与两个模块的导入通过。正式依赖版本、锁与对应发布分支须由 AUTO-MAS 侧评审及验收。
