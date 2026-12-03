@@ -9,7 +9,7 @@ foreach ($os in @('linux','darwin')) {
     foreach ($arch in @('amd64','arm64')) { $expected += "auto-mas-runtime_${Tag}_${os}_${arch}" }
 }
 $actual = @(Get-ChildItem -LiteralPath $AssetsDirectory -File | Where-Object Name -cne 'SHA256SUMS.txt')
-if ($actual.Count -ne 5 -or @(Compare-Object ($expected | Sort-Object) ($actual.Name | Sort-Object)).Count -ne 0) {
+if ($actual.Count -ne 5 -or @(Compare-Object -CaseSensitive ($expected | Sort-Object) ($actual.Name | Sort-Object)).Count -ne 0) {
     throw 'release must contain exactly the signed Windows executable and four POSIX binaries'
 }
 $lines = foreach ($name in ($expected | Sort-Object)) {
