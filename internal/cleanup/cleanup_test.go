@@ -854,7 +854,7 @@ func TestCleanup_RepoUpdateReplacementAfterPlanningFailsClosed(t *testing.T) {
 	writeUpdateTransaction(t, layout, testOperationID)
 	service, auditor := newTestService(t, layout)
 
-	plan, err := service.buildPlan(t.Context(), testOperationID)
+	plan, err := service.buildPlan(t.Context(), testOperationID, true)
 	if err != nil {
 		t.Fatalf("buildPlan() error = %v", err)
 	}
@@ -985,11 +985,17 @@ func TestCleanup_NoTransactionDoesNotCreateRuntimeState(t *testing.T) {
 	}
 	writeFixtureFile(t, filepath.Join(updateDir, "partial"), []byte("stale"))
 	before := readRootEntries(t, root)
-	service, _ := newTestService(t, layout)
+	service, auditor := newTestService(t, layout)
 
-	_, err = runService(t, service)
+	report, err := runService(t, service)
 	if err == nil {
 		t.Fatal("Run() error = nil, want no-transaction failure")
+	}
+	if item := findItem(t, report, "repo-update-"+testOperationID); item.Status != ItemFailed {
+		t.Fatalf("repo.update status = %q, want failed", item.Status)
+	}
+	if records := auditor.recordsCopy(); len(records) != 0 {
+		t.Fatalf("deletion records = %v, want none", records)
 	}
 	if !dirExists(updateDir) {
 		t.Error("repo.update directory was removed without state match")
@@ -1102,7 +1108,7 @@ func TestCleanup_BuildPlanCancellationPropagatesContextError(t *testing.T) {
 		}
 	})
 	t.Run("build plan", func(t *testing.T) {
-		plan, err := service.buildPlan(ctx, testOperationID)
+		plan, err := service.buildPlan(ctx, testOperationID, true)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("buildPlan() error = %v, want context.Canceled", err)
 		}

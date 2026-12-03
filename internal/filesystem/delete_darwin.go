@@ -124,8 +124,12 @@ func (o *Operator) RemoveTree(ctx context.Context, request DeleteRequest) (Delet
 	result, operationErr := o.auditDarwinRemoval(ctx, request, target.path, func(state *darwinRemoval) error {
 		count := 1
 		var authorizeLink darwinLinkAuthorizer
-		if request.Kind == DeleteManagedVenv {
+		switch request.Kind {
+		case DeleteManagedVenv:
 			authorizeLink = o.authorizeDarwinVenvLink
+		case DeleteUVCache:
+			// uv 缓存的索引会引用 archive。扫描与删除只复核链接本身的身份与内容。
+			authorizeLink = func(context.Context, *darwinDirectory, string, string) error { return nil }
 		}
 		proof, err := scanDarwinTree(ctx, directory, 0, &count, authorizeLink)
 		if err != nil {
