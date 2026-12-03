@@ -107,3 +107,8 @@
 - C19（`e8e1bcc`）：Apple Silicon 放行 managed `backend supervise`。正常 CLI 契约先因平台门返回 2，放行后通过。真实二进制通过 launchd 启动受管进程，在动态端口覆盖健康身份校验、stdin EOF、显式 shutdown 超时强制回收、单次重启和错误提交拒绝。错误提交返回 `BACKEND_IDENTITY_MISMATCH`、退出 60，未进入 `running`。
 - 原生 process race 覆盖 Runtime/guard 被终止后的回收及显式脱离，CLI race 覆盖控制契约和无遥测行为，health race 覆盖版本、提交与协议身份错误。全仓 vet/build 和 Windows、Linux、Intel 交叉构建均退出 0。Intel development/managed 原生执行及 macOS 26 托管结果待验。
 - 从 `e8e1bcc` 启动的稳定门禁复跑使用官方 ARM64 uv 归档，`verify-posix.sh` 退出 0。日志实证 cleanup 契约和真实受管监督用例通过，无语法错误或空定向测试。
+
+## 2026-12-03 原生全仓门禁
+
+- C20（`bae3f72`）：macOS 15/26 ARM64 的 CI 执行全仓格式、vet、build、普通测试、race 及四包 100 轮并发检查。workflow 校验实际系统大版本和架构。Intel runner 仍执行已有能力的定向验证与官方 Intel uv 制品校验，待 Intel 原生功能门补齐后切全仓。
+- 在 macOS 15.7.7 ARM64、Go 1.26.11 上，全仓 `go test ./... -count=1`、`go test -race ./... -count=1` 和 `go test ./internal/protocol ./internal/lock ./internal/state ./internal/process -count=100` 均退出 0。诊断测试显式注入 Sentry 观察器测试平台，生产 Darwin 入口的禁用行为继续由实际平台用例覆盖。托管 macOS 15/26、Intel 原生及同候选 Windows/Linux 的 Actions 结果待验。
