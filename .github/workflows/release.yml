@@ -521,6 +521,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       AUTO_MAS_TELEMETRY: disabled
       RELEASE_TAG: ${{ needs.package.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.package.outputs.source_commit }}
+      BUILD_DATE: ${{ needs.package.outputs.build_date }}
       TARGET_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

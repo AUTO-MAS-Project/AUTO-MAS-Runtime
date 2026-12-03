@@ -12,8 +12,8 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 3 {
-		panic("expected binary and version")
+	if len(os.Args) != 3 && len(os.Args) != 5 {
+		panic("expected binary, version, and optional commit and build date")
 	}
 	root, err := os.MkdirTemp("", "runtime-smoke-")
 	check(err)
@@ -37,6 +37,10 @@ func main() {
 				Sequence       int    `json:"sequence"`
 				RuntimeVersion string `json:"runtimeVersion"`
 				Success        bool   `json:"success"`
+				Details        struct {
+					Commit    string `json:"commit"`
+					BuildDate string `json:"buildDate"`
+				} `json:"details"`
 			}
 			check(json.Unmarshal(line, &event))
 			if event.Sequence != i+1 {
@@ -49,6 +53,10 @@ func main() {
 				terminal++
 				if i != len(lines)-1 || !event.Success {
 					panic("invalid terminal result")
+				}
+				if len(os.Args) == 5 && args[0] == "version" &&
+					(event.Details.Commit != os.Args[3] || event.Details.BuildDate != os.Args[4]) {
+					panic("unexpected release commit or build date")
 				}
 			}
 		}
