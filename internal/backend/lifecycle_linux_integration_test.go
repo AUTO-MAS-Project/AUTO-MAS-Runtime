@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -34,30 +33,14 @@ import (
 
 func TestIntegration_LinuxRuntimeLifecycle(t *testing.T) {
 	source := os.Getenv("AUTO_MAS_LINUX_BACKEND_SOURCE")
-	archive := os.Getenv("AUTO_MAS_UV_INTEGRATION_ARCHIVE")
-	if source == "" || archive == "" {
-		t.Fatal("Linux integration gate requires AUTO_MAS_LINUX_BACKEND_SOURCE and AUTO_MAS_UV_INTEGRATION_ARCHIVE")
+	if source == "" {
+		t.Fatal("set AUTO_MAS_LINUX_BACKEND_SOURCE to an authoritative AUTO-MAS checkout")
 	}
 	t.Setenv("AUTO_MAS_TELEMETRY", "disabled")
 	root := t.TempDir()
-	app := filepath.Join(root, "app")
-	if err := os.Mkdir(app, 0700); err != nil {
-		t.Fatal(err)
-	}
-	layout, err := config.NewLayout(app, root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	layout := newLinuxIntegrationLayout(t, root)
+	app := layout.AppRoot()
 	version := exportLinuxBackend(t, source, layout)
-	artifact, err := uv.ArtifactFor("linux", runtime.GOARCH)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cache, err := layout.DownloadFile(artifact.Name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	copyLinuxIntegrationFile(t, archive, cache, 0600)
 	binary := buildPOSIXFixture(t, root, "runtime", "../../cmd/auto-mas-runtime")
 	integrationLinuxCommand(t, binary, app, "bootstrap", "--version", version, "--if-needed")
 	integrationLinuxCommand(t, binary, app, "dependencies", "check")
@@ -193,6 +176,7 @@ func integrationLinuxCommand(t *testing.T, binary, app string, args ...string) m
 	results, sequence := 0, float64(0)
 	var last map[string]any
 	for scanner.Scan() {
+		last = nil
 		if err := json.Unmarshal(scanner.Bytes(), &last); err != nil {
 			t.Fatal(err)
 		}
@@ -243,12 +227,17 @@ func integrationLinuxSupervise(t *testing.T, binary, app string) {
 	})
 	scan := bufio.NewScanner(stdout)
 	scan.Buffer(make([]byte, 4096), 2<<20)
-	ready, results := false, 0
+	ready, forced, results := false, false, 0
+	var last map[string]any
 	var tail []string
 	for scan.Scan() {
 		var event map[string]any
 		if err := json.Unmarshal(scan.Bytes(), &event); err != nil {
 			t.Fatal(err)
+		}
+		last = event
+		if event["type"] == "warning" && event["code"] == string(protocol.CodeBackendForceTerminated) {
+			forced = true
 		}
 		if event["type"] == "log" {
 			if len(tail) == 20 {
@@ -274,8 +263,8 @@ func integrationLinuxSupervise(t *testing.T, binary, app string) {
 	}
 	err = cmd.Wait()
 	waited = true
-	if err != nil || !ready || results != 1 {
-		t.Fatalf("got ready=%v results=%d err=%v stderr=%s", ready, results, err, stderr.String())
+	if err != nil || !ready || forced || results != 1 || last["type"] != "result" || last["status"] != string(protocol.StateStopped) {
+		t.Fatalf("got ready=%v forced=%v results=%d last=%+v err=%v stderr=%s\nrecent backend logs: %q", ready, forced, results, last, err, stderr.String(), tail)
 	}
 	t.Log("real backend ready -> stdin EOF -> shutdown passed")
 }

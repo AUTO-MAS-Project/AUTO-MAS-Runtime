@@ -3,6 +3,7 @@
 package backend
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -93,6 +94,11 @@ func newLinuxIntegrationLayout(t *testing.T, root string) *config.Layout {
 		t.Fatal(err)
 	}
 	copyLinuxIntegrationFile(t, archive, cache, 0600)
+	t.Cleanup(func() {
+		if t.Failed() {
+			logLinuxRuntimeTails(t, layout.RuntimeLogDir())
+		}
+	})
 	t.Logf("temporary app root=%s runtime logs=%s", app, layout.RuntimeLogDir())
 	return layout
 }
@@ -113,4 +119,37 @@ func requireLinuxDependencies(t *testing.T, result map[string]any, version, comm
 		t.Fatalf("dependencies result = %+v, want synchronized %s at %s", result, version, commit)
 	}
 	t.Logf("dependencies result: %+v", result)
+}
+
+func logLinuxRuntimeTails(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Logf("runtime diagnostics: %v", err)
+		return
+	}
+	logged := 0
+	for i := len(entries) - 1; i >= 0 && logged < 4; i-- {
+		entry := entries[i]
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			t.Logf("runtime diagnostics %s: %v", entry.Name(), err)
+			continue
+		}
+		file, err := os.Open(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Logf("runtime diagnostics %s: %v", entry.Name(), err)
+			continue
+		}
+		size := min(info.Size(), 8192)
+		tail, readErr := io.ReadAll(io.NewSectionReader(file, info.Size()-size, size))
+		if err := file.Close(); err != nil {
+			t.Logf("close runtime diagnostics %s: %v", entry.Name(), err)
+		}
+		t.Logf("runtime diagnostics %s (read error: %v)\n%s", entry.Name(), readErr, tail)
+		logged++
+	}
 }
