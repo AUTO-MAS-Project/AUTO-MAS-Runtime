@@ -141,3 +141,8 @@
 
 - C23（`238fcec`）：PowerShell 组装脚本按区分大小写的固定名称校验五个制品。回归测试先复现大小写错误的 macOS 资产在默认 APFS 上被接受，修复后验证完整集合、错大小写、缺项、多项和空文件。拒绝场景保留原有摘要清单。官方 PowerShell 7.5.4 下的组装回归、发行契约和工作流 AST 检查均退出 0。
 - 本地交叉构建五个平台制品后实际运行组装脚本，清单中的五项 SHA-256 均与文件一致，两款 Mach-O 均通过架构、部署目标、NDJSON 终态与源码提交检查。本地 Windows 文件用于组装验证，其 Authenticode 签名与远端下载验收仍待发行流程。
+
+## 2026-12-03 同候选 macOS 双架构全仓复验
+
+- C20（候选 `c97723c323a54d0f26e597103ee02efb4985feea`）：在 macOS 15.7.7 ARM64 宿主分别执行官方 ARM64 uv 的原生 `bash scripts/verify-posix.sh`，以及设定 `GOOS=darwin GOARCH=amd64 CGO_ENABLED=1`、使用官方 Intel uv 归档的 Rosetta 复跑。两次脚本均退出 0，覆盖格式、vet、build、NDJSON 冒烟、官方 uv 制品、全仓 test/race 及四包 100 轮并发。两个架构的 Go 测试都实际执行了 PowerShell 组装用例。Intel 原生 runner 与 macOS 26 仍需托管取证。
+- 本地工作按用户要求限定 macOS。Linux 和 Windows 验证由同候选 CI 执行。
