@@ -37,7 +37,7 @@
 | C18 维护 | repair/cleanup，协作锁、叶链接和用户/插件/诊断数据保护。 |
 | C19 监督 | Intel development 和双架构 managed，健康身份、重启、超时、脱离。 |
 | C20 CI | 三个 macOS 原生 runner 的全仓格式、vet、build、test、race、并发 100 轮。 |
-| C21 原生故障 | ARM64 两系统双 APFS 100 轮，launchd 与实际崩溃恢复。 |
+| C21 原生故障 | ARM64 两系统双 APFS 100 轮，launchd 与实际崩溃恢复。状态强杀、Git 交换恢复、锁竞争、cleanup 和生产 launchd 的指定顶层用例必须各有 100 条 PASS。 |
 | C22 全命令 | 同候选 Windows/Linux/macOS CI、协议矩阵及 Windows Electron 复用环境。 |
 | C23 发布 | 最终 Mach-O 架构/部署目标、五资产清单、Windows 签名、下载后的 NDJSON。GitHub 的同一 ARM64 发行制品在 macOS 15 和 26 上验收。 |
 | C24 桌面 | 两架构安装包、固定资产和 SHA-256、用户可写位置、Gatekeeper 及升级。 |
@@ -172,3 +172,8 @@
 - C23/C25：`TestReleaseAssets_MacOSDownloadRunners` 先确认 GitHub 和 CNB 均缺 macOS 26 矩阵及原生检查。两端的下载 job 加入 macOS 26 ARM64，复用同一个带 SHA-256 和源码提交身份的 `darwin_arm64` 制品。三个 macOS 目标在下载前校验实际系统大版本、机器架构及 Rosetta 状态。
 - macOS 15.7.7 ARM64 本机的原生检查通过，错版本、错架构及 Rosetta 冒充 Intel 均被拒绝。`go test -race ./internal/release -v -count=1` 和 `actionlint .github/workflows/release.yml` 退出 0，五制品组装及 PowerShell AST 用例实际执行。GitHub/CNB 的实发下载及 macOS 26 原生结果待取证。
 - 本机 `bash scripts/verify-posix.sh` 退出 0，覆盖全仓格式、vet、build、NDJSON 冒烟、test、race 和四包 100 轮重复测试。这次命令未配置官方 uv 归档，官方制品门仍以先前记录和托管流水线为证。
+
+## 2026-12-03 双 APFS 故障执行次数门禁
+
+- C21：`TestMacOSWorkflow_RequiresFaultPassCounts` 先证明十组关键日志都缺每项执行次数检查。两档 ARM64 Runner 的默认及大小写敏感 APFS 各验收状态强杀、Git 暂存交换恢复、锁竞争与 holder 崩溃、cleanup 安全性和生产 launchd 回收。除 Go 进程退出码外，要求指定的 14 个顶层测试在每种卷上各有 100 条 PASS；仅有子测试、同名前缀、SKIP、空选择或重复次数不符均无法通过。
+- macOS 15.7.7 ARM64、Go 1.26.11 上，两种卷的五包定向 race 和 PASS 计数检查均退出 0。删去默认卷日志中的一条 Git 恢复 PASS 后，检查准确报告 99 并拒绝。大小写敏感卷上的两项 Git 恢复耗时约 309 秒，使用工作流既定的 10 分钟预算。工作流契约测试、`actionlint` 及 Bash 语法检查通过，macOS 26 托管结果待验。

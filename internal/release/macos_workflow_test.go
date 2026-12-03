@@ -86,3 +86,25 @@ func TestMacOSWorkflow_MatchesWindowsToolchain(t *testing.T) {
 		t.Fatalf("go-version = %q, want %q to match Windows CI", macOSVersion[1], windowsVersion[1])
 	}
 }
+
+func TestMacOSWorkflow_RequiresFaultPassCounts(t *testing.T) {
+	path := filepath.Join(repositoryRoot(t), ".github", "workflows", "macos-prototype.yml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.ReplaceAll(string(data), "\r\n", "\n")
+	for _, artifact := range []string{
+		"filesystem-capabilities", "rooted-git", "lock-capabilities", "cleanup-capabilities", "launchd-production",
+		"apfs-sensitive-capabilities", "apfs-sensitive-rooted-git", "apfs-sensitive-locks",
+		"apfs-sensitive-cleanup", "apfs-sensitive-launchd-production",
+	} {
+		gate := "bash scripts/check-go-test-passes.sh artifacts/" + artifact + ".txt 100 Test"
+		_, after, ok := strings.Cut(source, gate)
+		_, after, hasNewline := strings.Cut(after, "\n")
+		want := "if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in " + artifact + ".txt' }"
+		if !ok || !hasNewline || !strings.HasPrefix(strings.TrimLeft(after, " "), want+"\n") {
+			t.Errorf("missing enforced per-test pass count gate for %s", artifact)
+		}
+	}
+}
