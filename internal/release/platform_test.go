@@ -22,6 +22,12 @@ func TestReleaseAssets_CompleteMatrix(t *testing.T) {
 	if count := strings.Count(source, "bash scripts/verify-macos-binary.sh"); count != 3 {
 		t.Errorf("Mach-O verification steps = %d, want package, GitHub and CNB gates", count)
 	}
+	for _, directory := range []string{"dist", "downloaded", "cnb"} {
+		gate := `go run ./scripts/release-smoke "$PWD/` + directory + `/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"`
+		if !strings.Contains(source, gate) {
+			t.Errorf("missing version and source-commit smoke for %s", directory)
+		}
+	}
 	script, err := os.ReadFile(filepath.Join(repositoryRoot(t), "scripts", "assemble-runtime-release.ps1"))
 	if err != nil {
 		t.Fatal(err)

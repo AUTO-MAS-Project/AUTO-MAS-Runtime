@@ -608,7 +608,7 @@ jobs:
           if [[ "$TARGET_OS" == darwin ]]; then
             bash scripts/verify-macos-binary.sh "dist/$name" "$TARGET_ARCH"
           fi
-          "dist/$name" version --output ndjson
+          go run ./scripts/release-smoke "$PWD/dist/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: runtime-release-assets-${{ matrix.os }}-${{ matrix.arch }}
@@ -644,6 +644,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.package.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.package.outputs.source_commit }}
       REPOSITORY: ${{ github.repository }}
       TARGET_OS: ${{ matrix.os }}
       TARGET_ARCH: ${{ matrix.arch }}
@@ -671,7 +672,7 @@ jobs:
           if [[ "$TARGET_OS" == darwin ]]; then
             bash scripts/verify-macos-binary.sh "downloaded/$name" "$TARGET_ARCH"
           fi
-          go run ./scripts/release-smoke "$PWD/downloaded/$name" "$RELEASE_TAG"
+          go run ./scripts/release-smoke "$PWD/downloaded/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"
 
   smoke-cnb-macos:
     name: Smoke CNB macOS/${{ matrix.arch }}
@@ -689,6 +690,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.package.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.package.outputs.source_commit }}
       REPOSITORY: ${{ github.repository }}
       TARGET_ARCH: ${{ matrix.arch }}
       AUTO_MAS_TELEMETRY: disabled
@@ -717,4 +719,4 @@ jobs:
           (cd cnb && shasum -a 256 -c selected.sha256)
           bash scripts/verify-macos-binary.sh "cnb/$name" "$TARGET_ARCH"
           chmod +x "cnb/$name"
-          go run ./scripts/release-smoke "$PWD/cnb/$name" "$RELEASE_TAG"
+          go run ./scripts/release-smoke "$PWD/cnb/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"

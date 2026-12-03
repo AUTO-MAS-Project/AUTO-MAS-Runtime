@@ -8,12 +8,20 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"time"
 )
 
 func main() {
-	if len(os.Args) != 3 {
-		panic("expected binary and version")
+	if len(os.Args) != 3 && len(os.Args) != 4 {
+		panic("expected binary, version, and optional release source commit")
+	}
+	expectedCommit := ""
+	if len(os.Args) == 4 {
+		expectedCommit = os.Args[3]
+		if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(expectedCommit) {
+			panic("invalid release source commit")
+		}
 	}
 	root, err := os.MkdirTemp("", "runtime-smoke-")
 	check(err)
@@ -41,6 +49,9 @@ func main() {
 				Sequence       int    `json:"sequence"`
 				RuntimeVersion string `json:"runtimeVersion"`
 				Success        bool   `json:"success"`
+				Details        struct {
+					Commit string `json:"commit"`
+				} `json:"details"`
 			}
 			check(json.Unmarshal(line, &event))
 			if event.Sequence != i+1 {
@@ -53,6 +64,9 @@ func main() {
 				terminal++
 				if i != len(lines)-1 || !event.Success {
 					panic("invalid terminal result")
+				}
+				if args[0] == "version" && expectedCommit != "" && event.Details.Commit != expectedCommit {
+					panic(fmt.Sprintf("version result commit = %q, want %q", event.Details.Commit, expectedCommit))
 				}
 			}
 		}
