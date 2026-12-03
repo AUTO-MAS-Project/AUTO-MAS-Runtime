@@ -5,6 +5,7 @@
 | 门禁 | 命令或用例 | 本地证据 |
 | --- | --- | --- |
 | 基础与并发 | `bash scripts/verify-linux.sh` | CachyOS amd64、Go 1.26.11。格式、vet、build、全仓测试、全仓 race、protocol/lock/state/process 重复 100 次均通过。最终脚本退出 0，包含真实二进制 NDJSON 冒烟与 diff 检查。 |
+| Ubuntu 24.04 amd64 容器 | `bash scripts/verify-linux.sh` | 对 `2f95480` 使用只读工作区运行，容器退出 0。使用 CachyOS 宿主内核，单列为 Ubuntu 用户空间证据。 |
 | 漏洞 | `go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...` | 单独重试退出 0，无可达漏洞。 |
 | 状态与挂载 | `go test ./internal/filesystem -run 'TestLinuxState_ProcessCrash\|CrossDevice' -v -count=1` | 四个强杀断点和跨设备拒绝通过。 |
 | 真实依赖和后端 | `bash scripts/verify-linux-integration.sh` | 等价 Go 命令退出 0。官方 Linux amd64 uv 资产、真实 Python/锁定依赖、同版本再次 bootstrap、重建、managed 就绪及 stdin EOF 后关闭、显式脱离夹具、doctor 通过。源快照为 AUTO-MAS `e57b90db1`。 |
