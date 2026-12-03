@@ -704,7 +704,7 @@ func mirrorAttemptProgress(emitter *protocol.Emitter) uv.MirrorAttemptFunc {
 
 // uvDownloadProgress 把下载器确认写入的真实字节进度映射为协议进度。
 //
-// item 固定为 uv 制品文件名，source 由 bootstrap 的轮换回调填入；吞吐按相邻两次回调的
+// item 和 source 由 bootstrap 的轮换回调按当前制品和下载源填入；吞吐按相邻两次回调的
 // 字节差与时钟差计算（下载器每 200 ms 报一次），第一次回调没有吞吐。
 func uvDownloadProgress(emitter *protocol.Emitter) mirror.ProgressFunc {
 	return uvDownloadProgressWithClock(emitter, time.Now)
@@ -732,7 +732,7 @@ func uvDownloadProgressWithClock(emitter *protocol.Emitter, clock func() time.Ti
 			Current: &current,
 			Total:   &total,
 			Percent: &percent,
-			Item:    uv.WindowsX64Artifact,
+			Item:    progress.FileName,
 			Source:  progress.Source,
 			Message: "正在下载固定版本 uv",
 		}

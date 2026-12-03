@@ -2,6 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"net/url"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,9 +87,9 @@ func TestUVDownloadProgress_CarriesItemSourceAndRate(t *testing.T) {
 	clock := func() time.Time { return now }
 	progress := uvDownloadProgressWithClock(emitter, clock)
 	steps := []mirror.DownloadProgress{
-		{Received: 0, Total: 19013455, Percent: 0, Source: "edgeone-gh-proxy"},
-		{Received: 4_000_000, Total: 19013455, Percent: 21.04, Source: "edgeone-gh-proxy"},
-		{Received: 19013455, Total: 19013455, Percent: 100, Source: "edgeone-gh-proxy"},
+		{Received: 0, Total: 19013455, Percent: 0, Source: "edgeone-gh-proxy", FileName: uv.WindowsX64Artifact},
+		{Received: 4_000_000, Total: 19013455, Percent: 21.04, Source: "edgeone-gh-proxy", FileName: uv.WindowsX64Artifact},
+		{Received: 19013455, Total: 19013455, Percent: 100, Source: "edgeone-gh-proxy", FileName: uv.WindowsX64Artifact},
 	}
 	for index, step := range steps {
 		if index > 0 {
@@ -119,3 +124,91 @@ func TestUVDownloadProgress_CarriesItemSourceAndRate(t *testing.T) {
 }
 
 func int64Ptr(value int64) *int64 { return &value }
+
+func TestUVBootstrap_ColdDownloadUsesPlatformArtifact(t *testing.T) {
+	var filename string
+	switch runtime.GOOS + "/" + runtime.GOARCH {
+	case "linux/amd64":
+		filename = "uv-x86_64-unknown-linux-gnu.tar.gz"
+	case "linux/arm64":
+		filename = "uv-aarch64-unknown-linux-gnu.tar.gz"
+	case "windows/amd64":
+		filename = "uv-x86_64-pc-windows-msvc.zip"
+	default:
+		t.Skip("uv bootstrap unsupported on this platform")
+	}
+	wantPath := uv.FixedVersion + "/" + filename
+
+	var stdout bytes.Buffer
+	output, err := protocol.NewProcessOutput(nopFlusher{&stdout})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter, err := output.NewEmitter("dev", "environment ensure", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probePath string
+	ranker, err := newNetworkRanker(emitter, nil, mirror.WithRankerProbeFunc(
+		func(_ context.Context, plan mirror.Plan, target mirror.ProbeTarget, report func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+			probePath = target.Path
+			source := plan.Sources()[0]
+			result := mirror.ProbeResult{Source: source, OK: true, Bytes: 1024, BytesPerSecond: 1024}
+			report(result)
+			return []mirror.ProbeResult{result}, nil
+		},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("fixture stops after download progress")
+	var downloadPath string
+	downloader := uvDownloadFunc(func(_ context.Context, request mirror.DownloadRequest) (mirror.DownloadResult, error) {
+		parsed, err := url.Parse(request.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		downloadPath = parsed.Path
+		if err := request.Progress(mirror.DownloadProgress{Received: 512, Total: 1024, Percent: 50}); err != nil {
+			t.Fatal(err)
+		}
+		return mirror.DownloadResult{}, &mirror.DownloadFailure{Kind: mirror.FailureProgress, Err: stop}
+	})
+	root := t.TempDir()
+	bootstrapper, err := uv.NewBootstrapper(t59Layout(t, root, root),
+		uv.WithDownloader(downloader),
+		uv.WithBootstrapPlanner(ranker.PlanFunc()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := mirror.NewPolicy(mirror.PolicySpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = bootstrapper.EnsureWithProgress(t.Context(), "01J00000000000000000000005", policy, nil, uvDownloadProgress(emitter))
+	if !errors.Is(err, stop) {
+		t.Fatalf("EnsureWithProgress() error = %v, want %v", err, stop)
+	}
+	if probePath != wantPath {
+		t.Errorf("probe path = %q, want %q", probePath, wantPath)
+	}
+	if !strings.HasSuffix(downloadPath, "/"+wantPath) {
+		t.Errorf("download path = %q, want suffix %q", downloadPath, "/"+wantPath)
+	}
+	var items []string
+	for _, event := range parseNDJSON(t, stdout.String()) {
+		if eventString(event, "stage") == string(protocol.StageUVDownload) {
+			items = append(items, eventString(event, "item"))
+		}
+	}
+	if len(items) != 1 || items[0] != filename {
+		t.Errorf("uv.download items = %q, want [%q]", items, filename)
+	}
+}
+
+type uvDownloadFunc func(context.Context, mirror.DownloadRequest) (mirror.DownloadResult, error)
+
+func (f uvDownloadFunc) Download(ctx context.Context, request mirror.DownloadRequest) (mirror.DownloadResult, error) {
+	return f(ctx, request)
+}
