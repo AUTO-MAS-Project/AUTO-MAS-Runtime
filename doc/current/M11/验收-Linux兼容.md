@@ -10,6 +10,7 @@
 | 状态与挂载 | `go test ./internal/filesystem -run 'TestLinuxState_ProcessCrash\|CrossDevice' -v -count=1` | 四个强杀断点和跨设备拒绝通过。 |
 | 真实依赖和后端 | `bash scripts/verify-linux-integration.sh` | 等价 Go 命令退出 0。官方 Linux amd64 uv 资产、真实 Python/锁定依赖、同版本再次 bootstrap、重建、managed 就绪及 stdin EOF 后关闭、显式脱离夹具、doctor 通过。源快照为 AUTO-MAS `e57b90db1`。 |
 | Ubuntu 24.04 amd64 真实后端 | `bash scripts/verify-linux-integration.sh` | 对 `c80946f` 使用补齐系统库的容器执行，退出 0。源快照 `e57b90db1`，后端 `v5.9.0-beta.1`。官方 uv、bootstrap、依赖重建、两次就绪与 EOF 关闭、显式脱离夹具、doctor 通过。 |
+| 真实发布分支源码切换 | `workspace sync --version` | 在 CachyOS amd64 对 `e60abcf` 执行首次同步 `v5.7.0`、升级至 `v5.8.0-beta.1`、降级至 `v5.7.0`。三次均成功，激活提交依次为 `77ba7a2d5`、`b999b609d`、`77ba7a2d5`，与 GitHub 远端分支一致。环境同步与运行状态单列。 |
 | 发行配置 | `TestReleaseAssets_CompleteMatrix`、Linux 二进制 smoke | 用临时 PowerShell 验证三资产集合，覆盖缺失、额外与摘要变更。已构建并运行本地 Linux 二进制，错误的提交标识被拒绝。工作流与脚本 PowerShell AST 检查通过。 |
 | 交叉构建 | `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=false ./...`、对应 Windows amd64 命令 | 两次退出 0，仅记录编译证据。 |
 
