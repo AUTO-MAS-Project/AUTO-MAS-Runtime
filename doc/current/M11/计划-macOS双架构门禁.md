@@ -130,3 +130,9 @@
 
 - C21（`e77549b`）：在现有 `fix/macos-arm64-native-followup` 上进行普通推送，CI 和双 APFS 工作流会使用同一 SHA，分别覆盖全仓及故障恢复。工作流本地契约和 actionlint 已通过，远端取证待授权。
 - C23/C25（`256d48d`）：POSIX 打包、GitHub 下载与 CNB 下载均用 `version` 的 `result.details.commit` 对照本次发行的完整源码 SHA。在本机构建的同版本二进制上，匹配、错误及空 SHA 分别验证通过、拒绝及拒绝。普通 CI 的开发版本冒烟通过。
+
+## 2026-12-03 Intel 兼容锁闭环补证
+
+- C16/C17（候选 `54b8292`）：macOS 15.7.7 ARM64 宿主上以 Rosetta 运行真实 Intel 二进制。将兼容锁写入独立的 `release/v5.8.0-beta.1` 浅克隆夹具，源提交为 `22ba6622ad4cc7fdea26f560d6c5f691b9bd59a6`，沿用官方 Intel uv 0.12.3、CPython 3.12.13 和预热缓存。离线 `bootstrap`、`bootstrap --if-needed`、`dependencies check`、`dependencies rebuild` 均退出 0。按需复用保留 venv inode，未进入 Python 安装、依赖同步和网络探测。重建移除 venv 内哨兵，项目文件、兼容锁与用户数据哨兵 SHA-256 一致，无遗留 mutation。
+- C19（同候选与夹具）：通过 launchd 启动真实 AUTO-MAS v5.8.0-beta.1 受管后端。测试配置经旧 JSON 正常迁移并关闭遥测。动态回环端口的 HTTP 健康响应确认 `ready`、版本和夹具提交后，发送 stdin `shutdown`。Runtime 退出 0，唯一末行 `result` 为 `OK/stopped`，对应后端 PID 已退出，端口可重新绑定。
+- 上述软件闭环使用 Rosetta 和本地兼容锁夹具。真实 Intel runner、正式 AUTO-MAS 发布分支锁、桌面安装与同候选托管结果仍待取证。
