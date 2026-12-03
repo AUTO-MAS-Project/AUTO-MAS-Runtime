@@ -19,6 +19,9 @@ func TestReleaseAssets_CompleteMatrix(t *testing.T) {
 			t.Errorf("missing release gate %s", gate)
 		}
 	}
+	if count := strings.Count(source, "bash scripts/verify-macos-binary.sh"); count != 2 {
+		t.Errorf("Mach-O verification steps = %d, want package and downloaded gates", count)
+	}
 	script, err := os.ReadFile(filepath.Join(repositoryRoot(t), "scripts", "assemble-runtime-release.ps1"))
 	if err != nil {
 		t.Fatal(err)

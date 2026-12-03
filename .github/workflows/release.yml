@@ -600,7 +600,13 @@ jobs:
           mkdir -p dist
           name="auto-mas-runtime_${RELEASE_TAG}_${TARGET_OS}_${TARGET_ARCH}"
           flags="-s -w -X github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version.Version=$RELEASE_TAG -X github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version.Commit=$SOURCE_COMMIT -X github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version.BuildDate=$BUILD_DATE"
+          if [[ "$TARGET_OS" == darwin ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=15.0
+          fi
           go build -trimpath -buildvcs=false -ldflags "$flags" -o "dist/$name" ./cmd/auto-mas-runtime
+          if [[ "$TARGET_OS" == darwin ]]; then
+            bash scripts/verify-macos-binary.sh "dist/$name" "$TARGET_ARCH"
+          fi
           "dist/$name" version --output ndjson
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -661,4 +667,7 @@ jobs:
           shasum -a 256 -c selected.sha256
           chmod +x "$name"
           cd ..
+          if [[ "$TARGET_OS" == darwin ]]; then
+            bash scripts/verify-macos-binary.sh "downloaded/$name" "$TARGET_ARCH"
+          fi
           go run ./scripts/release-smoke "$PWD/downloaded/$name" "$RELEASE_TAG"
