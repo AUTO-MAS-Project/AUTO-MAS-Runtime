@@ -200,6 +200,7 @@ func TestSessionDiagnostics_TelemetryReceipt(t *testing.T) {
 	t.Setenv("AUTO_MAS_TELEMETRY", "enabled")
 	d, out, _ := diagnosticSessionFixture(t)
 	recorder := &telemetryRecorderSpy{}
+	d.options.telemetryGOOS = "linux"
 	d.options.telemetryFactory = func(telemetry.Config) telemetry.Recorder { return recorder }
 	code := runOperation(t.Context(), d, "bootstrap", protocol.StageBootstrap, func(context.Context, *protocol.Emitter) (sessionSuccess, error) {
 		return sessionSuccess{}, &commandError{code: protocol.CodeMutexOperationFailed, stage: protocol.StageBootstrap, message: "锁失败"}

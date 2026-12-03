@@ -62,7 +62,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "vulnerability check failed" }
 
   verify-posix:
-    name: Verify ${{ matrix.os }}/${{ matrix.arch }}
+    name: Verify ${{ matrix.os }}/${{ matrix.arch }}${{ matrix.job_suffix }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -80,10 +80,18 @@ jobs:
           - runner: macos-15-intel
             os: darwin
             arch: amd64
+            os_major: '15'
             uv_asset: uv-x86_64-apple-darwin.tar.gz
           - runner: macos-15
             os: darwin
             arch: arm64
+            os_major: '15'
+            uv_asset: uv-aarch64-apple-darwin.tar.gz
+          - runner: macos-26
+            os: darwin
+            arch: arm64
+            os_major: '26'
+            job_suffix: ' (macOS 26)'
             uv_asset: uv-aarch64-apple-darwin.tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -96,6 +104,7 @@ jobs:
         env:
           EXPECTED_OS: ${{ matrix.os }}
           EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_OS_MAJOR: ${{ matrix.os_major }}
         run: |
           set -euo pipefail
           test "$(go env GOOS)" = "$EXPECTED_OS"
@@ -104,6 +113,11 @@ jobs:
             x86_64/amd64|aarch64/arm64|arm64/arm64) ;;
             *) exit 1 ;;
           esac
+          if [[ "$EXPECTED_OS" == darwin ]]; then
+            system_version="$(sw_vers -productVersion)"
+            printf 'macOS %s (%s)\n' "$system_version" "$(uname -m)"
+            test "${system_version%%.*}" = "$EXPECTED_OS_MAJOR"
+          fi
       - name: Download official uv verification fixture
         env:
           UV_ASSET: ${{ matrix.uv_asset }}

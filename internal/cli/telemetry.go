@@ -44,7 +44,14 @@ func WithTelemetryFactory(factory telemetryFactory) Option {
 }
 
 func newTelemetryRecorder(deps *deps, runtimeVersion string) telemetry.Recorder {
-	if deps == nil || runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+	if deps == nil {
+		return nil
+	}
+	goos := deps.options.telemetryGOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos != "windows" && goos != "linux" {
 		return nil
 	}
 	config := telemetry.LoadConfig()

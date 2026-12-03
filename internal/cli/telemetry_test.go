@@ -99,10 +99,16 @@ func (w *resultTrackingWriter) Write(value []byte) (int, error) {
 	return n, err
 }
 
+func withTelemetryTestPlatform(values *options) error {
+	values.telemetryGOOS = "linux"
+	return nil
+}
+
 func executeWithTelemetry(t *testing.T, args []string, recorder telemetry.Recorder, output io.Writer, additional ...Option) int {
 	t.Helper()
 	t.Setenv("AUTO_MAS_TELEMETRY", "enabled")
 	options := []Option{
+		withTelemetryTestPlatform,
 		WithCWD(t.TempDir()),
 		WithClock(func() time.Time { return time.Date(2026, 8, 11, 8, 0, 0, 0, time.UTC) }),
 		WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder { return recorder }),
@@ -157,6 +163,7 @@ func TestRunOperation_OfflineHasZeroTelemetryNetworkCalls(t *testing.T) {
 	t.Setenv("AUTO_MAS_TELEMETRY", "enabled")
 	code := Execute(context.Background(), []string{"--output", "ndjson", "--offline", "version"},
 		IO{In: strings.NewReader(""), Out: &stdout, Err: io.Discard},
+		withTelemetryTestPlatform,
 		WithCWD(t.TempDir()),
 		WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder { factoryCalls.Add(1); return &telemetryRecorderSpy{} }),
 	)
@@ -582,6 +589,7 @@ func TestRunOperation_CancelledDoesNotReportSentry(t *testing.T) {
 	t.Setenv("AUTO_MAS_TELEMETRY", "enabled")
 	var stdout bytes.Buffer
 	code := Execute(ctx, []string{"--output", "ndjson", "version"}, IO{In: strings.NewReader(""), Out: &stdout, Err: io.Discard},
+		withTelemetryTestPlatform,
 		WithCWD(t.TempDir()), WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder { return recorder }))
 	if code != protocol.ExitCodeOperationCancelled {
 		t.Fatalf("exit code = %d, want %d", code, protocol.ExitCodeOperationCancelled)
@@ -598,6 +606,7 @@ func TestRunOperation_DisabledSkipsTelemetryFactory(t *testing.T) {
 	t.Setenv("AUTO_MAS_SENTRY_DSN", "https://public@example.invalid/1")
 	var stdout bytes.Buffer
 	code := Execute(context.Background(), []string{"--output", "ndjson", "version"}, IO{In: strings.NewReader(""), Out: &stdout, Err: io.Discard},
+		withTelemetryTestPlatform,
 		WithCWD(t.TempDir()), WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder {
 			factoryCalls.Add(1)
 			return &telemetryRecorderSpy{}
@@ -640,6 +649,7 @@ func TestRunOperation_AllCommandPathsCloseTelemetryOnCancellation(t *testing.T) 
 			args := append([]string{"--output", "ndjson"}, test.args...)
 			var stdout bytes.Buffer
 			code := Execute(ctx, args, IO{In: strings.NewReader(""), Out: &stdout, Err: io.Discard},
+				withTelemetryTestPlatform,
 				WithCWD(t.TempDir()), WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder { return recorder }))
 			if code != protocol.ExitCodeOperationCancelled {
 				t.Fatalf("exit code = %d, want %d; stdout=%s", code, protocol.ExitCodeOperationCancelled, stdout.String())
