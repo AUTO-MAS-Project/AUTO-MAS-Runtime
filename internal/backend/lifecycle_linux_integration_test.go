@@ -243,12 +243,19 @@ func integrationLinuxSupervise(t *testing.T, binary, app string) {
 	scan := bufio.NewScanner(stdout)
 	scan.Buffer(make([]byte, 4096), 2<<20)
 	ready, results := false, 0
+	var tail []string
 	for scan.Scan() {
 		var event map[string]any
 		if err := json.Unmarshal(scan.Bytes(), &event); err != nil {
 			t.Fatal(err)
 		}
-		if event["type"] == "state" && event["status"] == "running" {
+		if event["type"] == "log" {
+			if len(tail) == 20 {
+				tail = tail[1:]
+			}
+			tail = append(tail, scan.Text())
+		}
+		if event["type"] == "state" && event["status"] == "running" && !ready {
 			ready = true
 			if err := stdin.Close(); err != nil {
 				t.Fatal(err)
@@ -257,7 +264,7 @@ func integrationLinuxSupervise(t *testing.T, binary, app string) {
 		if event["type"] == "result" {
 			results++
 			if event["success"] != true {
-				t.Fatalf("real backend result=%+v", event)
+				t.Fatalf("real backend result=%+v\nrecent backend logs: %q", event, tail)
 			}
 		}
 	}
