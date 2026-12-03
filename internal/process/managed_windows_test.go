@@ -868,3 +868,24 @@ func TestManagedProcess_WaitEmptyClosesInheritedReaders(t *testing.T) {
 		t.Fatalf("got %v, %v, want surviving breakaway", result, err)
 	}
 }
+
+func TestJob_SnapshotSkipsReapedRootAndChecksRemainingMembers(t *testing.T) {
+	const root, child = 100, 101
+	original := processImagePathFn
+	t.Cleanup(func() { processImagePathFn = original })
+	processImagePathFn = func(pid uint32) (string, error) {
+		if pid == root {
+			t.Error("snapshot queried the image of a reaped root")
+			return "", windows.ERROR_ACCESS_DENIED
+		}
+		return `C:\runtime\child.exe`, nil
+	}
+	job := &windowsJob{}
+	job.reapedRoot.Store(root)
+	members, err := job.snapshotMembers([]uint32{root, child}, map[uint32]windows.ProcessEntry32{
+		root: {}, child: {ParentProcessID: root},
+	})
+	if err != nil || len(members) != 1 || members[0].PID != child {
+		t.Fatalf("snapshot = %#v, %v, want only the live child", members, err)
+	}
+}

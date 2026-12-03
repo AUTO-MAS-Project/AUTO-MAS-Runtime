@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -20,6 +22,10 @@ type windowsJob struct {
 	handle   windows.Handle
 	closed   bool
 	closeErr error
+	// rootHandle 保留根进程对象，防止其 PID 在 Job 仍存活时被复用。
+	rootHandle windows.Handle
+	// reapedRoot 记录已由原有进程句柄等待回收的根 PID，零值表示尚未确认。
+	reapedRoot atomic.Uint32
 }
 
 // Supported 报告 Windows 已提供 Job Object 进程树回收实现。
@@ -84,9 +90,21 @@ func (j *windowsJob) assignProcess(process *os.Process) error {
 	if j.closed {
 		return errors.New("process job is closed")
 	}
+	if j.rootHandle != 0 {
+		return errors.New("managed process job already has a root")
+	}
 	var assignErr error
 	if err := process.WithHandle(func(handle uintptr) {
-		assignErr = windows.AssignProcessToJobObject(j.handle, windows.Handle(handle))
+		current := windows.CurrentProcess()
+		var rootHandle windows.Handle
+		if assignErr = windows.DuplicateHandle(current, windows.Handle(handle), current, &rootHandle, 0, false, windows.DUPLICATE_SAME_ACCESS); assignErr != nil {
+			return
+		}
+		if assignErr = windows.AssignProcessToJobObject(j.handle, windows.Handle(handle)); assignErr != nil {
+			assignErr = errors.Join(assignErr, windows.CloseHandle(rootHandle))
+			return
+		}
+		j.rootHandle = rootHandle
 	}); err != nil {
 		return err
 	}
@@ -117,6 +135,9 @@ func (j *windowsJob) Close() error {
 		return j.closeErr
 	}
 	j.closeErr = windows.CloseHandle(j.handle)
+	if j.rootHandle != 0 {
+		j.closeErr = errors.Join(j.closeErr, windows.CloseHandle(j.rootHandle))
+	}
 	j.closed = true
 	return j.closeErr
 }
@@ -133,8 +154,17 @@ func (j *windowsJob) snapshot() ([]Info, error) {
 	if err != nil {
 		return nil, err
 	}
+	return j.snapshotMembers(pids, entries)
+}
+
+func (j *windowsJob) snapshotMembers(pids []uint32, entries map[uint32]windows.ProcessEntry32) ([]Info, error) {
 	result := make([]Info, 0, len(pids))
 	for _, pid := range pids {
+		// Job 列表可能仍含已回收的根进程。使用原句柄的等待结果，避免按 PID
+		// 重新打开进程时因对象正在清理而收到拒绝访问。
+		if pid == j.reapedRoot.Load() {
+			continue
+		}
 		entry, ok := entries[pid]
 		if !ok {
 			// 成员在两次查询之间退出了：pid 列表来自 Job，进程表来自 Toolhelp32
@@ -156,7 +186,15 @@ func (j *windowsJob) snapshot() ([]Info, error) {
 			if exited, exitedErr := processExitedFn(pid); exitedErr == nil && exited {
 				continue
 			}
-			return nil, fmt.Errorf("query process job member %d image: %w", pid, pathErr)
+			// 无法重新打开进程时，Job 可直接确认该 PID 是否已离组。
+			if pid == j.reapedRoot.Load() {
+				continue
+			}
+			current, currentErr := j.processIDs()
+			if currentErr == nil && !slices.Contains(current, pid) {
+				continue
+			}
+			return nil, fmt.Errorf("query process job member %d image: %w", pid, errors.Join(pathErr, currentErr))
 		}
 		if path == "" {
 			return nil, fmt.Errorf("query process job member %d image: path is empty", pid)
