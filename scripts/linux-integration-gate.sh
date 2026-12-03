@@ -3,7 +3,7 @@ verify_integration_cases() {
   local timeout="$1" log status=0
   shift
   local module=github.com/AUTO-MAS-Project/AUTO-MAS-Runtime
-  local package test
+  local case package test
   local -a packages=() tests=() required=()
   for case in "$@"; do
     package="${case%:*}"
@@ -21,5 +21,5 @@ verify_integration_cases() {
   go test -json -tags integration "${packages[@]}" -run "^($pattern)$" -count=1 -timeout "$timeout" > "$log" 2>&1 || status=$?
   cat "$log"
   echo "go test exit status: $status"
-  python3 scripts/require-go-test-pass.py "$log" "$status" "${required[@]}"
+  go run ./scripts/linuxgate "$log" "$status" "${required[@]}"
 }

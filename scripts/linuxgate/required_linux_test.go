@@ -1,10 +1,7 @@
-package linuxgate
+package main
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -28,17 +25,9 @@ func TestLinuxVerification_RequiredIntegrationCases(t *testing.T) {
 				fields := strings.Fields(event)
 				fmt.Fprintf(&output, "{\"Action\":%q,\"Package\":%q,\"Test\":%q}\n", fields[0], prefix+fields[1], fields[2])
 			}
-			log := filepath.Join(t.TempDir(), "test.jsonl")
-			if err := os.WriteFile(log, []byte(output.String()), 0600); err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.CommandContext(t.Context(), "python3", "../require-go-test-pass.py", log, fmt.Sprint(tc.status), prefix+"uv:Official", prefix+"backend:Lifecycle")
-			data, err := cmd.CombinedOutput()
-			if _, ok := err.(*exec.ExitError); err != nil && (!ok || !strings.Contains(string(data), "integration gate:")) {
-				t.Fatalf("checker could not run: %v\n%s", err, data)
-			}
+			err := requirePasses(strings.NewReader(output.String()), tc.status, []string{prefix + "uv:Official", prefix + "backend:Lifecycle"})
 			if pass := err == nil; pass != tc.wantPass {
-				t.Fatalf("got pass=%v, want %v\n%s", pass, tc.wantPass, data)
+				t.Fatalf("got pass=%v, want %v (error: %v)", pass, tc.wantPass, err)
 			}
 		})
 	}
