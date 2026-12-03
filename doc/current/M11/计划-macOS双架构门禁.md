@@ -125,3 +125,8 @@
 
 - C19/C20（`05649d9`）：Intel 候选开放与 ARM64 相同的命令，POSIX 脚本统一执行全仓普通测试、race 和四包 100 轮并发门禁；Intel Release 冒烟加入只读 `doctor`。Rosetta 下全仓 test/race、真实 Runtime 监督生命周期、官方 Intel uv 归档和 NDJSON smoke 均通过。真实 Intel 硬件、托管 macOS 15/26 及 Windows/Linux 的同候选结果待验。
 - 用 Intel 候选对 `release/v5.8.0-beta.1`（`b999b609`）做真实冷启动。Runtime 安装了 x86-64 的 uv 0.12.3 与 CPython 3.12.13，原锁中的 `onnxruntime==1.29.0` 无 macOS x86-64 制品，依赖同步退出 50。临时副本限定 Intel 使用 `onnxruntime==1.23.2` 后，又发现 `cryptography==50.0.1` 回退 Rust 源码构建；在临时副本再限定该平台使用有 universal2 wheel 的 `cryptography==48.0.1` 后，完整锁同步与两个模块的导入通过。正式依赖版本、锁与对应发布分支须由 AUTO-MAS 侧评审及验收。
+
+## 2026-12-03 同候选触发与制品身份
+
+- C21（`e77549b`）：在现有 `fix/macos-arm64-native-followup` 上进行普通推送，CI 和双 APFS 工作流会使用同一 SHA，分别覆盖全仓及故障恢复。工作流本地契约和 actionlint 已通过，远端取证待授权。
+- C23/C25（`256d48d`）：POSIX 打包、GitHub 下载与 CNB 下载均用 `version` 的 `result.details.commit` 对照本次发行的完整源码 SHA。在本机构建的同版本二进制上，匹配、错误及空 SHA 分别验证通过、拒绝及拒绝。普通 CI 的开发版本冒烟通过。
