@@ -33,7 +33,7 @@
 | C13 网络规划 | marker/wheel、镜像、测速、中继、回退、TLS 和字节进度。 |
 | C14 诊断 | doctor 与远端 workspace check；只读目录树对比和真实二进制冒烟。 |
 | C15 Git | stage/sync、HTTPS 浅克隆、alpha/正式、升降级与中断恢复。 |
-| C16 依赖 | check/sync/rebuild、真实锁、重建、取消与失败状态。 |
+| C16 依赖 | check/sync/rebuild、真实锁、重建、取消与失败状态。macOS 同步前校验已有解释器，同步成功后复验解释器再标记就绪。 |
 | C17 初始化 | bootstrap、按需复用、环境破损、阶段顺序和重试。 |
 | C18 维护 | repair/cleanup，协作锁、叶链接和用户/插件/诊断数据保护。 |
 | C19 监督 | Intel development 和双架构 managed，健康身份、重启、超时、脱离。原生 launchd 黑盒覆盖连续两次意外退出、两代持有输出管道的后代回收及无第三次启动。 |
@@ -200,3 +200,9 @@
 
 - C12/C19：Darwin 复用受管 venv 时校验普通解释器及标准链接目标的实际 Mach-O。依赖检查与两种监督模式复用安全读取和架构检查。managed 监督红灯曾启动错架构夹具，修复后 managed 及 development 复用均在启动 uv 前返回 `ENVIRONMENT_BROKEN` 和 `reason=executable_arch`。重建删除只沿用已验证的链接归属，错架构 venv 可重建且基解释器内容保留。
 - macOS 15.7.7 ARM64 原生及 Intel Rosetta 各通过三轮受管链接定向 race、两轮真实 Runtime 的四个监督正负场景及 uv 回归。隔离浅克隆以真实 ARM64 Runtime 和假 uv 执行离线 `dependencies check`，返回 `DEPENDENCY_SYNC_FAILED`、退出 50，调用记录中没有 `uv lock` 或解释器探针，符号链接、解释器和锁文件均保留。macOS 全仓格式、vet、build 及普通测试退出 0。
+
+## 2026-12-04 依赖同步的解释器就绪门禁
+
+- C16/C17：真实 Runtime 配合假 uv 和错架构解释器夹具，复现离线同步退出 0 并错误写入 `ready_to_start`。同步入口现在先在 uv 锁检查前验证已有解释器，允许缺失的解释器进入安装。所有同步路径退出 0 后共用同一复验，再返回可发布的就绪结果。
+- macOS ARM64 黑盒中，离线 `dependencies sync` 与 `bootstrap --if-needed` 均在 `dependencies.check` 退出 50，没有请求 `uv lock` 或 `uv sync`，受管状态为 `environment_broken`。显式 rebuild 删除旧链接后，uv 夹具退出 0 但产出错架构解释器时在 `dependencies.sync` 退出 50。让夹具产出同架构解释器后重跑，退出 0 并恢复 `ready_to_start`。锁、旧链接目标及用户数据摘要一致，无 mutation 残留。
+- macOS ARM64 全仓格式、vet、build 和普通测试退出 0。ARM64 原生与 Intel Rosetta 分别通过三轮 uv 定向 race，覆盖同步前混装、离线产物混装、在线产物缺失和正常创建。

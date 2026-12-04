@@ -158,6 +158,51 @@ func TestDependencies_CheckRejectsUnsafeVenvBeforeUV(t *testing.T) {
 	}
 }
 
+func TestDependencies_SyncValidatesVenvBeforeAndAfterUV(t *testing.T) {
+	wrongArch := filesystem.ErrExecutableArchitecture
+	for _, tc := range []struct {
+		name       string
+		offline    bool
+		before     error
+		after      error
+		wantStage  protocol.Stage
+		wantUVRuns int
+	}{
+		{name: "mixed existing environment", offline: true, before: wrongArch, wantStage: protocol.StageDependenciesCheck},
+		{name: "mixed result offline", offline: true, before: os.ErrNotExist, after: wrongArch, wantStage: protocol.StageDependenciesSync, wantUVRuns: 2},
+		{name: "missing result online", before: os.ErrNotExist, after: os.ErrNotExist, wantStage: protocol.StageDependenciesSync, wantUVRuns: 2},
+		{name: "created native environment", offline: true, before: os.ErrNotExist, wantUVRuns: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newMirrorSyncFixture(t)
+			fixture.service.validateVenvPython = func(_ context.Context, path string) error {
+				if path != fixture.layout.VenvPythonExecutable() {
+					t.Fatalf("interpreter = %q, want %q", path, fixture.layout.VenvPythonExecutable())
+				}
+				if len(fixture.runner.calls) == 0 {
+					return tc.before
+				}
+				return tc.after
+			}
+			result, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{Offline: tc.offline}))
+			if tc.wantStage == "" {
+				if err != nil || !result.Synchronized {
+					t.Fatalf("Sync() = %+v, %v, want synchronized environment", result, err)
+				}
+			} else {
+				var failure *Error
+				if !errors.As(err, &failure) || failure.Code() != protocol.CodeDependencySyncFailed ||
+					failure.Stage() != tc.wantStage || result.Synchronized {
+					t.Fatalf("Sync() = %+v, %v, want %s at %s", result, err, protocol.CodeDependencySyncFailed, tc.wantStage)
+				}
+			}
+			if got := len(fixture.runner.calls); got != tc.wantUVRuns {
+				t.Fatalf("uv calls = %d, want %d", got, tc.wantUVRuns)
+			}
+		})
+	}
+}
+
 func TestDependenciesService_FailureDetailsIdentifyUVPhase(t *testing.T) {
 	tests := []struct {
 		name        string
