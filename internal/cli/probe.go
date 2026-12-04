@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -19,7 +20,7 @@ const gitProbePath = "info/refs?service=git-upload-pack"
 //
 // 每个源探测完成发一条 network.probe running，一轮排序完成发一条 succeeded；探测本身失败只落操作日志，
 // 不会让操作失败（C16 第 4 条）。返回的 Ranker 只在本进程内有效，缓存也随进程结束。
-func newNetworkRanker(emitter *protocol.Emitter, opLog *workspaceLogBinding) (*mirror.Ranker, error) {
+func newNetworkRanker(emitter *protocol.Emitter, opLog *workspaceLogBinding, extraOptions ...mirror.RankerOption) (*mirror.Ranker, error) {
 	catalog, err := mirror.DefaultCatalog()
 	if err != nil {
 		return nil, fmt.Errorf("build network catalog: %w", err)
@@ -43,15 +44,17 @@ func newNetworkRanker(emitter *protocol.Emitter, opLog *workspaceLogBinding) (*m
 			mirror.WithRankerRanked(probeRanked(emitter)),
 		)
 	}
-	ranker, err := mirror.NewRanker(catalog, options...)
+	ranker, err := mirror.NewRanker(catalog, append(options, extraOptions...)...)
 	if err != nil {
 		return nil, err
 	}
-	ranker.SetTarget(mirror.KindUV, mirror.ProbeTarget{
-		Kind:        mirror.KindUV,
-		Path:        uv.FixedVersion + "/" + uv.WindowsX64Artifact,
-		WindowBytes: mirror.DefaultProbeWindowBytes,
-	})
+	if artifact, err := uv.ArtifactFor(runtime.GOOS, runtime.GOARCH); err == nil {
+		ranker.SetTarget(mirror.KindUV, mirror.ProbeTarget{
+			Kind:        mirror.KindUV,
+			Path:        artifact.ReleasePath(),
+			WindowBytes: mirror.DefaultProbeWindowBytes,
+		})
+	}
 	ranker.SetTarget(mirror.KindGit, mirror.ProbeTarget{Kind: mirror.KindGit, Path: gitProbePath})
 	return ranker, nil
 }

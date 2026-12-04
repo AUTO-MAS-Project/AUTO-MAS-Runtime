@@ -55,7 +55,7 @@ func startManagedWindows(
 	if err != nil {
 		return nil, fmt.Errorf("create managed process job: %w", err)
 	}
-	job, ok := jobValue.(managedJob)
+	job, ok := jobValue.(*windowsJob)
 	if !ok {
 		return nil, errors.Join(
 			errors.New("create managed process job: implementation lacks managed operations"),
@@ -205,6 +205,9 @@ func resumeInitialThread(pid uint32, operations windowsStartOperations) error {
 }
 
 func validateStartSpec(ctx context.Context, spec StartSpec) error {
+	if spec.ReadStream != nil {
+		return ErrUnsupported
+	}
 	if ctx == nil {
 		return errors.New("managed process context is nil")
 	}
@@ -323,7 +326,7 @@ func ownManagedProcess(
 	ctx context.Context,
 	sink StreamSink,
 	processValue *os.Process,
-	job managedJob,
+	job *windowsJob,
 	stdout *os.File,
 	stderr *os.File,
 ) *ManagedProcess {
@@ -380,6 +383,9 @@ func ownManagedProcess(
 	go func() { readers.Wait(); close(readersDone) }()
 	go func() {
 		state, waitErr := processValue.Wait()
+		if waitErr == nil && state != nil {
+			job.reapedRoot.Store(managed.pid)
+		}
 		close(managed.exited)
 		readers.Wait()
 		close(settled)

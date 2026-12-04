@@ -3,6 +3,12 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      windows-self-hosted:
+        description: Also verify on a project Windows x64 runner
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -13,8 +19,12 @@ permissions:
 
 jobs:
   verify:
-    name: Verify
-    runs-on: windows-latest
+    name: Verify Windows (${{ join(matrix.runner, ', ') }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(github.event_name == 'workflow_dispatch' && github.repository == 'AUTO-MAS-Project/AUTO-MAS-Runtime' && inputs['windows-self-hosted'] && '[["windows-latest"],["self-hosted","Windows","X64"]]' || '[["windows-latest"]]') }}
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: pwsh
@@ -33,7 +43,10 @@ jobs:
 
       - name: Check formatting
         run: |
-          $formatDiff = gofmt -d .
+          $formatDiff = git ls-files -- "*.go" | ForEach-Object {
+            gofmt -l -- $_
+            if ($LASTEXITCODE -ne 0) { throw "gofmt failed for $_" }
+          }
           if ($LASTEXITCODE -ne 0) { throw "gofmt failed" }
           if ($formatDiff) {
             $formatDiff
@@ -59,3 +72,43 @@ jobs:
         run: |
           go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
           if ($LASTEXITCODE -ne 0) { throw "vulnerability check failed" }
+
+      - name: Run race and concurrency gates
+        run: |
+          $gccBin = Split-Path -Parent (Get-Command gcc -ErrorAction Stop).Source
+          $env:PATH = "$gccBin;$env:PATH"
+          $env:CGO_ENABLED = '1'
+          go test -race ./... -count=1
+          if ($LASTEXITCODE -ne 0) { throw "race tests failed" }
+          go test ./internal/protocol ./internal/lock ./internal/state ./internal/process -count=100
+          if ($LASTEXITCODE -ne 0) { throw "repeated tests failed" }
+
+      - name: Smoke test and check diff
+        env:
+          AUTO_MAS_TELEMETRY: disabled
+        run: |
+          $binary = Join-Path $env:RUNNER_TEMP 'auto-mas-runtime.exe'
+          go build -buildvcs=false -o $binary ./cmd/auto-mas-runtime
+          if ($LASTEXITCODE -ne 0) { throw "smoke build failed" }
+          go run ./scripts/release-smoke $binary dev
+          if ($LASTEXITCODE -ne 0) { throw "smoke failed" }
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { throw "diff check failed" }
+
+  verify-linux:
+    name: Verify Linux (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.26.11"
+      - run: bash scripts/verify-linux.sh
+      - name: Verify official uv asset
+        run: bash scripts/verify-official-linux-uv.sh

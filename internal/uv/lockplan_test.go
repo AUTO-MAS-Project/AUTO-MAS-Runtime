@@ -1,6 +1,7 @@
 package uv
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,9 +14,9 @@ func TestPlanLock_RealDevLockTotalsWindowsArtifacts(t *testing.T) {
 	t.Parallel()
 
 	lock := readLockFixture(t, "dev-cca4ac486.lock")
-	plan, err := PlanLock(lock, PythonVersion{Major: 3, Minor: 12, Patch: 13})
+	plan, err := windowsTestPlanLock(lock, PythonVersion{Major: 3, Minor: 12, Patch: 13})
 	if err != nil {
-		t.Fatalf("PlanLock() error = %v", err)
+		t.Fatalf("windowsTestPlanLock() error = %v", err)
 	}
 	names := make(map[string]LockArtifact, len(plan.Items))
 	for _, item := range plan.Items {
@@ -81,9 +82,9 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/bb/beta-1.0.0-py3-none-any.whl", hash = "sha256:` + strings.Repeat("b", 64) + `", size = 20 },
 ]
 `
-	plan, err := PlanLock(lock, PythonVersion{Major: 3, Minor: 12, Patch: 13})
+	plan, err := windowsTestPlanLock(lock, PythonVersion{Major: 3, Minor: 12, Patch: 13})
 	if err != nil {
-		t.Fatalf("PlanLock() error = %v", err)
+		t.Fatalf("windowsTestPlanLock() error = %v", err)
 	}
 	if len(plan.Items) != 1 || plan.Items[0].Package != "alpha" {
 		t.Fatalf("Items = %+v, want only alpha", plan.Items)
@@ -144,9 +145,9 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ee/h2-1.0.0-py3-none-any.whl", hash = "sha256:` + strings.Repeat("e", 64) + `", size = 50 },
 ]
 `
-	plan, err := PlanLock(lock, PythonVersion{Major: 3, Minor: 12, Patch: 13})
+	plan, err := windowsTestPlanLock(lock, PythonVersion{Major: 3, Minor: 12, Patch: 13})
 	if err != nil {
-		t.Fatalf("PlanLock() error = %v", err)
+		t.Fatalf("windowsTestPlanLock() error = %v", err)
 	}
 	got := make(map[string]bool, len(plan.Items))
 	for _, item := range plan.Items {
@@ -189,9 +190,9 @@ func TestPlanLock_WheelSelection(t *testing.T) {
 				builder.WriteString("    { url = \"https://files.pythonhosted.org/packages/wh/" + file + "\", hash = \"sha256:" + strings.Repeat("d", 64) + "\", size = 7 },\n")
 			}
 			builder.WriteString("]\n")
-			plan, err := PlanLock(builder.String(), PythonVersion{Major: 3, Minor: 12, Patch: 13})
+			plan, err := windowsTestPlanLock(builder.String(), PythonVersion{Major: 3, Minor: 12, Patch: 13})
 			if err != nil {
-				t.Fatalf("PlanLock() error = %v", err)
+				t.Fatalf("windowsTestPlanLock() error = %v", err)
 			}
 			if len(plan.Items) != 1 {
 				t.Fatalf("Items = %+v, want one", plan.Items)
@@ -208,11 +209,11 @@ func TestPlanLock_RejectsUnparsableLock(t *testing.T) {
 	t.Parallel()
 
 	version := PythonVersion{Major: 3, Minor: 12, Patch: 13}
-	if _, err := PlanLock("this is not toml = = =", version); err == nil {
-		t.Fatal("PlanLock(garbage) error = nil, want error")
+	if _, err := windowsTestPlanLock("this is not toml = = =", version); err == nil {
+		t.Fatal("windowsTestPlanLock(garbage) error = nil, want error")
 	}
-	if _, err := PlanLock("version = 1\n", version); err == nil {
-		t.Fatal("PlanLock(no root) error = nil, want error")
+	if _, err := windowsTestPlanLock("version = 1\n", version); err == nil {
+		t.Fatal("windowsTestPlanLock(no root) error = nil, want error")
 	}
 }
 
@@ -228,4 +229,46 @@ func readLockFixture(t *testing.T, name string) string {
 		t.Fatalf("read lock fixture %s: %v", name, err)
 	}
 	return string(content)
+}
+
+func windowsTestPlanLock(lock string, version PythonVersion) (LockPlan, error) {
+	return planLockFor(lock, version, "windows", "amd64")
+}
+
+func TestLinuxPlanLock_GlibcAndPlatformPriority(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run(arch, func(t *testing.T) {
+			machine := "x86_64"
+			if arch == "arm64" {
+				machine = "aarch64"
+			}
+			for _, tc := range []struct {
+				name string
+				tags []string
+				want string
+			}{
+				{name: "reject newer glibc", tags: []string{"manylinux_2_40_", "manylinux_2_28_"}, want: "manylinux_2_28_"},
+				{name: "prefer highest compatible glibc", tags: []string{"manylinux_2_17_", "linux_", "manylinux_2_39_", "manylinux_2_28_"}, want: "manylinux_2_39_"},
+				{name: "legacy alias", tags: []string{"manylinux2014_", "manylinux_2_28_"}, want: "manylinux_2_28_"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var lock strings.Builder
+					lock.WriteString(lockHeader())
+					lock.WriteString("\n[[package]]\nname=\"root\"\nversion=\"1\"\nsource={virtual=\".\"}\ndependencies=[{name=\"x\"}]\n\n[[package]]\nname=\"x\"\nversion=\"1\"\nsource={registry=\"https://pypi.org/simple\"}\nwheels=[\n")
+					for _, tag := range tc.tags {
+						fmt.Fprintf(&lock, "{url=\"https://files.pythonhosted.org/packages/x-1-cp312-cp312-%s%s.whl\",hash=\"sha256:%s\",size=7},\n", tag, machine, strings.Repeat("d", 64))
+					}
+					lock.WriteString("]\n")
+					plan, err := planLockFor(lock.String(), PythonVersion{Major: 3, Minor: 12, Patch: 13}, "linux", arch)
+					want := "x-1-cp312-cp312-" + tc.want + machine + ".whl"
+					if err != nil || len(plan.Items) != 1 {
+						t.Fatalf("got %+v, %v, want one wheel", plan, err)
+					}
+					if got := filepath.Base(plan.Items[0].Path); got != want {
+						t.Fatalf("got %q, want %q", got, want)
+					}
+				})
+			}
+		})
+	}
 }

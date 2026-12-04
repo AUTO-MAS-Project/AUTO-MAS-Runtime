@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -62,6 +64,10 @@ type lockArtifactEntry struct {
 // PlanLock 解析锁文本，从根项目（source 为 virtual / editable "."）的 dependencies 出发，
 // 按 marker 求值收集可达包，并为每个包选出本平台制品。
 func PlanLock(lock string, pythonVersion PythonVersion) (LockPlan, error) {
+	return planLockFor(lock, pythonVersion, runtime.GOOS, runtime.GOARCH)
+}
+
+func planLockFor(lock string, pythonVersion PythonVersion, goos, goarch string) (LockPlan, error) {
 	var document lockDocument
 	if _, err := toml.Decode(lock, &document); err != nil {
 		return LockPlan{}, fmt.Errorf("%w: %w", errLockPlan, err)
@@ -89,7 +95,7 @@ func PlanLock(lock string, pythonVersion PythonVersion) (LockPlan, error) {
 		return LockPlan{}, fmt.Errorf("%w: root package is missing", errLockPlan)
 	}
 
-	env := windowsMarkerEnvironment(pythonVersion)
+	env := targetMarkerEnvironment(pythonVersion, goos, goarch)
 	walker := &lockWalker{packages: packages, env: env, visited: make(map[string]map[string]struct{})}
 	walker.visit(root, "", root.Dependencies)
 
@@ -101,7 +107,7 @@ func PlanLock(lock string, pythonVersion PythonVersion) (LockPlan, error) {
 	sort.Strings(names)
 	for _, name := range names {
 		entry := packages[name]
-		artifact, ok, err := selectArtifact(entry, pythonVersion)
+		artifact, ok, err := selectArtifactFor(entry, pythonVersion, goos, goarch)
 		if err != nil {
 			return LockPlan{}, err
 		}
@@ -181,11 +187,14 @@ func (w *lockWalker) visit(from *lockPackage, extra string, edges []lockDependen
 
 // selectArtifact 按增补 2 C18 第 3 条选制品：cp312 > abi3 > py3 的 win_amd64 wheel，其次 none-any，都没有取 sdist。
 func selectArtifact(entry *lockPackage, pythonVersion PythonVersion) (LockArtifact, bool, error) {
+	return selectArtifactFor(entry, pythonVersion, runtime.GOOS, runtime.GOARCH)
+}
+func selectArtifactFor(entry *lockPackage, pythonVersion PythonVersion, goos, goarch string) (LockArtifact, bool, error) {
 	bestScore := 0
 	var best *lockArtifactEntry
 	for index := range entry.Wheels {
 		wheel := &entry.Wheels[index]
-		score := wheelScore(artifactFileName(wheel.URL), pythonVersion)
+		score := wheelScoreFor(artifactFileName(wheel.URL), pythonVersion, goos, goarch)
 		if score > bestScore {
 			bestScore = score
 			best = wheel
@@ -213,6 +222,9 @@ func artifactFileName(rawURL string) string {
 
 // wheelScore 给 wheel 文件名打分，0 表示与 Windows x64 CPython 不兼容。
 func wheelScore(fileName string, pythonVersion PythonVersion) int {
+	return wheelScoreFor(fileName, pythonVersion, runtime.GOOS, runtime.GOARCH)
+}
+func wheelScoreFor(fileName string, pythonVersion PythonVersion, goos, goarch string) int {
 	if !strings.HasSuffix(fileName, ".whl") {
 		return 0
 	}
@@ -228,7 +240,13 @@ func wheelScore(fileName string, pythonVersion PythonVersion) int {
 	for _, tag := range platformTags {
 		switch tag {
 		case "win_amd64":
-			platformScore = max(platformScore, 2)
+			if goos == "windows" && goarch == "amd64" {
+				platformScore = max(platformScore, 2)
+			}
+		default:
+			if goos == "linux" {
+				platformScore = max(platformScore, linuxWheelPlatformScore(tag, goarch))
+			}
 		case "any":
 			platformScore = max(platformScore, 1)
 		}
@@ -268,6 +286,9 @@ func wheelScore(fileName string, pythonVersion PythonVersion) int {
 	if pythonScore == 0 {
 		return 0
 	}
+	if goos == "linux" {
+		return abiScore*10000 + pythonScore*1000 + platformScore
+	}
 	return platformScore*100 + abiScore*10 + pythonScore
 }
 
@@ -304,4 +325,51 @@ func toLockArtifact(name string, entry *lockArtifactEntry) (LockArtifact, error)
 		Size:    entry.Size,
 		SHA256:  strings.ToLower(digest),
 	}, nil
+}
+
+// linuxWheelPlatformScore 使用本轮唯一支持的 Ubuntu 24.04 glibc 2.39 基线。
+// 兼容标签按 glibc 下限从高到低排序，原生 linux 标签排在 manylinux 之后。
+func linuxWheelPlatformScore(tag, goarch string) int {
+	arch := "x86_64"
+	minimum := 5
+	if goarch == "arm64" {
+		arch = "aarch64"
+		minimum = 17
+	} else if goarch != "amd64" {
+		return 0
+	}
+	if tag == "linux_"+arch {
+		return 2
+	}
+	if !strings.HasSuffix(tag, "_"+arch) {
+		return 0
+	}
+	base := strings.TrimSuffix(tag, "_"+arch)
+	minor := 0
+	switch base {
+	case "manylinux1":
+		if goarch == "amd64" {
+			minor = 5
+		}
+	case "manylinux2010":
+		if goarch == "amd64" {
+			minor = 12
+		}
+	case "manylinux2014":
+		minor = 17
+	default:
+		parts := strings.Split(strings.TrimPrefix(base, "manylinux_"), "_")
+		if !strings.HasPrefix(base, "manylinux_") || len(parts) != 2 || parts[0] != "2" {
+			return 0
+		}
+		parsed, err := strconv.Atoi(parts[1])
+		if err != nil {
+			return 0
+		}
+		minor = parsed
+	}
+	if minor < minimum || minor > 39 {
+		return 0
+	}
+	return 100 + minor
 }

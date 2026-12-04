@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -219,15 +220,23 @@ func NewBootstrapper(
 	if err != nil {
 		return nil, fmt.Errorf("create uv rotator: %w", err)
 	}
+	artifact, err := ArtifactFor(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return nil, err
+	}
+	var extractor ArchiveExtractor = zipExtractor{}
+	if runtime.GOOS == "linux" {
+		extractor = tarExtractor{}
+	}
 	values := bootstrapOptions{
 		downloader: downloader,
-		extractor:  zipExtractor{},
+		extractor:  extractor,
 		publisher:  filesystemPublisher{layout: layout},
 		remover:    filesystemVersionRemover{layout: layout},
 		checker:    runnerVersionChecker{layout: layout},
 		catalog:    catalog,
 		rotator:    rotator,
-		artifact:   WindowsX64ArtifactSpec(),
+		artifact:   artifact,
 	}
 	for _, option := range optionValues {
 		if option == nil {
@@ -604,12 +613,13 @@ func (b *Bootstrapper) download(
 		attempt mirror.Attempt,
 	) mirror.AttemptOutcome {
 		statuses = append(statuses, 0)
-		url := strings.TrimRight(attempt.Source.BaseURL(), "/") + "/" + spec.Version + "/" + spec.Name
+		url := strings.TrimRight(attempt.Source.BaseURL(), "/") + "/" + spec.ReleasePath()
 		var attemptProgress mirror.ProgressFunc
 		if progress != nil {
 			sourceKey := attempt.Source.Key()
 			attemptProgress = func(update mirror.DownloadProgress) error {
 				update.Source = sourceKey
+				update.FileName = spec.Name
 				return progress(update)
 			}
 		}
