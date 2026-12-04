@@ -1149,7 +1149,7 @@ func (s *ManagedSupervisor) controlPreflight(ctx context.Context, request Reques
 	if modeForRequest(request) == ModeDevelopment {
 		if request.ReuseManagedEnvironment {
 			if err := s.inspectReusedManagedEnvironment(ctx); err != nil {
-				return state.EnvironmentState{}, state.Revision{}, newError(protocol.CodeEnvironmentBroken, protocol.StageBackendSpawn, "发行版虚拟环境不可用，请先正常启动发行版完成初始化", map[string]any{"field": "managed_venv", "reason": developmentPathReason(err)}, err)
+				return state.EnvironmentState{}, state.Revision{}, managedVenvUnavailable(protocol.StageBackendSpawn, err)
 			}
 		}
 		if err := s.deps.UV.Check(ctx, uv.RunOptions{

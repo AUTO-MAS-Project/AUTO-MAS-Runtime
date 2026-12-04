@@ -29,7 +29,7 @@
 | C09 源码桌面 | Apple Silicon 两种开发环境、动态端口、健康、控制与真 Electron 退出。 |
 | C10 日志遥测 | 双流、UTF-8、截断、分卷、sink 故障、离线和禁用零外发。 |
 | C11 官方 uv | Intel/ARM64 制品、固定哈希、解包、真实版本与负例。受管 uv 的 Mach-O 架构必须与 Runtime 一致。 |
-| C12 环境 | environment check/ensure/repair、精确 Python、链接身份、离线与取消。 |
+| C12 环境 | environment check/ensure/repair、精确 Python、链接身份、离线与取消。受管 venv 的解释器复用前校验 Mach-O 架构。 |
 | C13 网络规划 | marker/wheel、镜像、测速、中继、回退、TLS 和字节进度。 |
 | C14 诊断 | doctor 与远端 workspace check；只读目录树对比和真实二进制冒烟。 |
 | C15 Git | stage/sync、HTTPS 浅克隆、alpha/正式、升降级与中断恢复。 |
@@ -195,3 +195,8 @@
 - C11：真实 ARM64 Runtime 原先会执行同版本 Intel uv，并继续到 `python.check`。`TestDarwinUVRunner_RejectsOtherArchitectureBeforeVersion` 以异架构夹具复现版本探针成功并写出调用记录。修复在执行版本探针前有界读取 Mach-O 文件头，复用既有固定 uv 不匹配的退出语义，拒绝后没有 uv 调用记录。
 - 在 macOS 15.7.7 ARM64 上，两架构真实 Runtime 分别装入另一架构的官方 uv 0.12.3。ARM64 原生及 Intel Rosetta 的离线 `environment check` 均返回 `uvReady=false`，树清单与错架构文件摘要一致；离线 `environment ensure` 从各自已缓存的官方归档恢复，均退出 0。恢复后的 Mach-O 架构、二进制原始字节、缓存及用户数据摘要通过核对，无 mutation 残留。两份官方归档的固定 SHA-256、解包和版本集成用例均通过。
 - ARM64 全仓格式、vet、build、普通测试和 uv 全包 race 通过；Intel Rosetta 的异架构拒绝及安装回归定向 race 通过。
+
+## 2026-12-04 受管 venv 解释器架构复核
+
+- C12/C19：Darwin 复用受管 venv 时校验普通解释器及标准链接目标的实际 Mach-O。依赖检查与两种监督模式复用安全读取和架构检查。managed 监督红灯曾启动错架构夹具，修复后 managed 及 development 复用均在启动 uv 前返回 `ENVIRONMENT_BROKEN` 和 `reason=executable_arch`。重建删除只沿用已验证的链接归属，错架构 venv 可重建且基解释器内容保留。
+- macOS 15.7.7 ARM64 原生及 Intel Rosetta 各通过三轮受管链接定向 race、两轮真实 Runtime 的四个监督正负场景及 uv 回归。隔离浅克隆以真实 ARM64 Runtime 和假 uv 执行离线 `dependencies check`，返回 `DEPENDENCY_SYNC_FAILED`、退出 50，调用记录中没有 `uv lock` 或解释器探针，符号链接、解释器和锁文件均保留。macOS 全仓格式、vet、build 及普通测试退出 0。

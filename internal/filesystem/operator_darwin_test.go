@@ -2,9 +2,12 @@ package filesystem
 
 import (
 	"context"
+	"debug/macho"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -169,7 +172,7 @@ func TestDarwinOperator_UnsafeTreeIsPreserved(t *testing.T) {
 }
 
 func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
-	for _, scenario := range []string{"uv layout", "outside target", "unexpected link", "dangling target"} {
+	for _, scenario := range []string{"uv layout", "other architecture", "outside target", "unexpected link", "dangling target"} {
 		t.Run(scenario, func(t *testing.T) {
 			layout := darwinTestLayout(t)
 			base := filepath.Join(layout.PythonDir(), "cpython-3.12.13-macos-aarch64-none", "bin", "python3.12")
@@ -179,7 +182,8 @@ func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := os.WriteFile(base, []byte("managed interpreter"), 0o700); err != nil {
+			content := darwinInterpreterFixture(scenario == "other architecture")
+			if err := os.WriteFile(base, content, 0o700); err != nil {
 				t.Fatal(err)
 			}
 			target := base
@@ -203,7 +207,7 @@ func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
 				}
 			}
 			probeErr := ValidateManagedVenvPython(t.Context(), layout, filepath.Join(bin, "python"))
-			wantProbeError := scenario == "outside target" || scenario == "dangling target"
+			wantProbeError := scenario == "outside target" || scenario == "dangling target" || scenario == "other architecture"
 			if (probeErr != nil) != wantProbeError {
 				t.Fatalf("ValidateManagedVenvPython() = %v, want error %v", probeErr, wantProbeError)
 			}
@@ -214,7 +218,7 @@ func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
 			result, err := operator.RemoveTree(t.Context(), DeleteRequest{
 				Kind: DeleteManagedVenv, Target: layout.VenvDir(), OperationID: "operation", Reason: "test",
 			})
-			if scenario == "uv layout" {
+			if scenario == "uv layout" || scenario == "other architecture" {
 				if err != nil || !result.Removed || result.Partial {
 					t.Fatalf("RemoveTree(venv) = %+v, %v, want removal of the uv layout", result, err)
 				}
@@ -226,8 +230,8 @@ func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if content, err := os.ReadFile(base); err != nil || string(content) != "managed interpreter" {
-				t.Fatalf("base interpreter = %q, %v, want unchanged", content, err)
+			if actual, err := os.ReadFile(base); err != nil || string(actual) != string(content) {
+				t.Fatalf("base interpreter = %q, %v, want unchanged", actual, err)
 			}
 			if scenario == "outside target" {
 				if content, err := os.ReadFile(target); err != nil || string(content) != "foreign" {
@@ -236,6 +240,18 @@ func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func darwinInterpreterFixture(otherArchitecture bool) []byte {
+	cpu := macho.CpuAmd64
+	if (runtime.GOARCH == "arm64") != otherArchitecture {
+		cpu = macho.CpuArm64
+	}
+	header := make([]byte, 32)
+	binary.LittleEndian.PutUint32(header[0:4], macho.Magic64)
+	binary.LittleEndian.PutUint32(header[4:8], uint32(cpu))
+	binary.LittleEndian.PutUint32(header[12:16], uint32(macho.TypeExec))
+	return header
 }
 
 func TestDarwinOperator_IdentityAndAudit(t *testing.T) {

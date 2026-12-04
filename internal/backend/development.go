@@ -151,6 +151,8 @@ func developmentPathReason(err error) string {
 		return "reparse_point"
 	case errors.Is(err, errDevelopmentPathType):
 		return "not_ordinary"
+	case errors.Is(err, filesystem.ErrExecutableArchitecture):
+		return "executable_arch"
 	default:
 		return "inspect_failed"
 	}

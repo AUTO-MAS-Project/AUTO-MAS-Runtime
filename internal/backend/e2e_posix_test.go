@@ -50,6 +50,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 		reuse          bool
 		broken         bool
 		mismatch       bool
+		wrongArch      bool
 	}{
 		{name: "stdin EOF"},
 		{name: "shutdown control", explicit: true},
@@ -59,13 +60,15 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 		{name: "managed single restart", managed: true, restart: true},
 		{name: "managed second crash", managed: true, restart: true, exhaustRestart: true},
 		{name: "managed identity mismatch", managed: true, mismatch: true},
+		{name: "managed wrong interpreter architecture", managed: true, wrongArch: true},
 		{name: "single restart", restart: true},
 		{name: "development second crash", restart: true, exhaustRestart: true},
 		{name: "reuse managed environment", reuse: true, explicit: true},
+		{name: "reuse wrong interpreter architecture", reuse: true, wrongArch: true},
 		{name: "broken stdout and stdin EOF", broken: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.exhaustRestart && runtime.GOOS != "darwin" {
+			if (tc.exhaustRestart || tc.wrongArch) && runtime.GOOS != "darwin" {
 				t.Skip("requires native launchd")
 			}
 			root, err := filepath.EvalSymlinks(t.TempDir())
@@ -106,7 +109,17 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for target, source := range map[string]string{uvPath: uvBinary, backendPath: backendBinary} {
+			interpreter := backendBinary
+			if tc.wrongArch {
+				otherArch := "arm64"
+				if runtime.GOARCH == "arm64" {
+					otherArch = "amd64"
+				}
+				t.Setenv("GOARCH", otherArch)
+				t.Setenv("CGO_ENABLED", "0")
+				interpreter = buildPOSIXFixture(t, root, "other-arch-backend", "../../testdata/fakebackend")
+			}
+			for target, source := range map[string]string{uvPath: uvBinary, backendPath: interpreter} {
 				if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 					t.Fatal(err)
 				}
@@ -176,7 +189,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			}
 			command := exec.CommandContext(t.Context(), runtimeBinary, args...)
 			command.Env = append(os.Environ(), "FAKE_UV_CONFIG="+uvConfigPath, "FAKE_BACKEND_CONFIG="+backendConfigPath, "AUTO_MAS_TELEMETRY=disabled")
-			if tc.exhaustRestart {
+			if tc.exhaustRestart || tc.wrongArch {
 				command.Env = append(command.Env, "FAKE_UV_RECORD="+uvRecord)
 			}
 			stdin, err := command.StdinPipe()
@@ -223,7 +236,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 						if tc.broken {
 							expectedResults = 0
 						}
-						if running == tc.mismatch || results != expectedResults || tc.restart && runningCount != 2 {
+						if running == (tc.mismatch || tc.wrongArch) || results != expectedResults || tc.restart && runningCount != 2 {
 							t.Fatalf("got running %v results %d stderr %s", running, results, stderr.String())
 						}
 						if tc.force && !forced {
@@ -236,6 +249,11 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 								if !errors.As(err, &exitErr) || exitErr.ExitCode() != int(protocol.ExitCodeBackendFailure) {
 									t.Fatalf("backend failure exit = %v, want %d", err, protocol.ExitCodeBackendFailure)
 								}
+							} else if tc.wrongArch {
+								var exitErr *exec.ExitError
+								if !errors.As(err, &exitErr) || exitErr.ExitCode() != int(protocol.ExitCodeEnvironmentFailure) {
+									t.Fatalf("interpreter architecture failure exit = %v, want %d", err, protocol.ExitCodeEnvironmentFailure)
+								}
 							} else if tc.broken {
 								var exitErr *exec.ExitError
 								if !errors.As(err, &exitErr) || exitErr.ExitCode() != int(protocol.ExitCodePreconditionFailed) {
@@ -247,13 +265,18 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 						case <-timeout.C:
 							t.Fatal("runtime wait timed out")
 						}
-						if !tc.force && !tc.mismatch && !tc.exhaustRestart {
+						if !tc.force && !tc.mismatch && !tc.exhaustRestart && !tc.wrongArch {
 							if data, err := os.ReadFile(shutdown); err != nil || strings.TrimSpace(string(data)) != "graceful" {
 								t.Fatalf("shutdown marker %q %v", data, err)
 							}
 						}
 						if tc.exhaustRestart {
 							assertPOSIXCrashCleanup(t, layout, port, uvRecord, grandchildren)
+						}
+						if tc.wrongArch {
+							if _, err := os.Lstat(uvRecord); !errors.Is(err, os.ErrNotExist) {
+								t.Fatalf("uv invocation file stat = %v, want not found", err)
+							}
 						}
 						if tc.reuse {
 							if _, err := os.Lstat(filepath.Join(repo, ".venv")); !os.IsNotExist(err) {
@@ -319,6 +342,11 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 						} else if tc.exhaustRestart {
 							if event["success"] != false || event["code"] != string(protocol.CodeBackendExitedUnexpectedly) {
 								t.Fatalf("second crash result: %+v; stderr %s", event, stderr.String())
+							}
+						} else if tc.wrongArch {
+							details, _ := event["details"].(map[string]any)
+							if event["success"] != false || event["code"] != string(protocol.CodeEnvironmentBroken) || details["reason"] != "executable_arch" {
+								t.Fatalf("wrong interpreter architecture result: %+v", event)
 							}
 						} else if event["success"] != true {
 							t.Fatalf("failed result: %+v; stderr %s", event, stderr.String())
