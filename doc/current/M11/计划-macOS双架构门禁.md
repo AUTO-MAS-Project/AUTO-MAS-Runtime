@@ -31,7 +31,7 @@
 | C11 官方 uv | Intel/ARM64 制品、固定哈希、解包、真实版本与负例。受管 uv 的 Mach-O 架构必须与 Runtime 一致。 |
 | C12 环境 | environment check/ensure/repair、精确 Python、链接身份、离线与取消。受管 venv 的解释器复用前校验 Mach-O 架构。 |
 | C13 网络规划 | marker/wheel、镜像、测速、中继、回退、TLS 和字节进度。 |
-| C14 诊断 | doctor 与远端 workspace check；只读目录树对比和真实二进制冒烟。 |
+| C14 诊断 | doctor 与远端 workspace check；只读目录树对比和真实二进制冒烟。Darwin 诊断区分工具和 venv 的架构错误。 |
 | C15 Git | stage/sync、HTTPS 浅克隆、alpha/正式、升降级与中断恢复。 |
 | C16 依赖 | check/sync/rebuild、真实锁、重建、取消与失败状态。macOS 同步前校验已有解释器，同步成功后复验解释器再标记就绪。 |
 | C17 初始化 | bootstrap、按需复用、环境破损、阶段顺序和重试。 |
@@ -217,3 +217,9 @@
 
 - C10：`TestPOSIXBackend_RealRuntimeLifecycle/Darwin_log_rotation_and_stream_truncation` 用接近 128 MiB 的稀疏日志夹具启动真实 Runtime。假后端经 launchd 写入逾 1 MiB 的多字节 stdout 单行及单独的 stderr 行。首卷在写满前分卷，保留原始哨兵；从首卷新记录和 `.001.log` 按流重组，stdout 与 stderr 均逐字节还原。NDJSON 的 stdout 只有一条合法 UTF-8 截断事件，接近且不超过 1 MiB，带截断标记；stderr 完整出现一次，监督正常关闭。
 - macOS 15.7.7 上，ARM64 原生和 Intel Rosetta 在默认与大小写敏感 APFS 各通过三轮 race，进程退出码均为 0，四组各有三条明确子测试 PASS。全仓格式、vet、build 与普通测试通过。
+
+## 2026-12-04 只读诊断中的架构检查
+
+- C14：ARM64 Runtime 原先将同版本 Intel uv 报为可用。生产探针现在在启动 uv 之前检查 Mach-O，受管 Python 和 venv 的检查也复核解释器架构。官方 uv 返回的次版本目录别名经解析及受管根核对后可正常使用。架构不符只影响相关检查项，返回 `error` 和 `architecture-mismatch`，九项诊断仍完整输出。
+- macOS 15.7.7 ARM64 原生与 Intel Rosetta 均使用官方 uv 0.12.3 和真实 CPython 3.12.13 验证三组 `--offline doctor`：正常工具与 venv、错架构 uv、错架构 venv。每次退出 0 且给出唯一末行结果，目录清单、文件 SHA-256 和链接清单前后一致。架构错配的受管 Python 路径另由生产诊断夹具复核。
+- macOS 全仓格式、vet、build 和普通测试通过。ARM64 原生与 Intel Rosetta 的架构、目录别名和零持久副作用三个用例，各执行三轮 race。
