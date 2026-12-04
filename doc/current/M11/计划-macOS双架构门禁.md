@@ -206,3 +206,9 @@
 - C16/C17：真实 Runtime 配合假 uv 和错架构解释器夹具，复现离线同步退出 0 并错误写入 `ready_to_start`。同步入口现在先在 uv 锁检查前验证已有解释器，允许缺失的解释器进入安装。所有同步路径退出 0 后共用同一复验，再返回可发布的就绪结果。
 - macOS ARM64 黑盒中，离线 `dependencies sync` 与 `bootstrap --if-needed` 均在 `dependencies.check` 退出 50，没有请求 `uv lock` 或 `uv sync`，受管状态为 `environment_broken`。显式 rebuild 删除旧链接后，uv 夹具退出 0 但产出错架构解释器时在 `dependencies.sync` 退出 50。让夹具产出同架构解释器后重跑，退出 0 并恢复 `ready_to_start`。锁、旧链接目标及用户数据摘要一致，无 mutation 残留。
 - macOS ARM64 全仓格式、vet、build 和普通测试退出 0。ARM64 原生与 Intel Rosetta 分别通过三轮 uv 定向 race，覆盖同步前混装、离线产物混装、在线产物缺失和正常创建。
+
+## 2026-12-04 真实 CPython 与按需初始化失效
+
+- C12/C16/C17：在 macOS 15.7.7 ARM64 上分别以原生 ARM64 和 Intel Rosetta 运行候选 `0ac138a`，使用官方 uv 0.12.3 置备各自的 CPython 3.12.13。用无外部依赖的隔离浅克隆、实际生成的锁和从空 venv 开始的 Runtime 离线 `bootstrap` 验收。两种架构均通过按需复用、依赖检查、显式重建和环境检查；复用保留 inode，重建后解释器架构与 Runtime 一致。
+- 真实且结构完整的 venv 指向另一架构 CPython 时，修复前 `bootstrap --if-needed` 返回失败却回滚到旧 `ready_to_start`。修复后，`--if-needed` 和 `--reuse-ready-environment` 在确认架构不符时直接持久化 `environment_broken`，保留上次成功版本。两架构的离线依赖检查、同步与两种按需入口均退出 50，显式重建和后续依赖检查均退出 0。两侧基解释器、锁、项目和用户数据摘要一致，无遗留 mutation/update 事务。
+- macOS 全仓格式、vet、build 和普通测试退出 0。ARM64 原生和 Intel Rosetta 的按需初始化契约各通过三轮 race，包含两种错架构失效、取消和输出故障用例。
