@@ -27,7 +27,7 @@
 | C06 状态 | 逐阶段强杀、旧/新/未知对象、并发、条件删除与恢复标志；断电耐久性单列证据。 |
 | C07/C08 监督 | 继承 `c80066c` 与 `b6d6d69`，复验真实域、启动、断连、强杀、脱离与资源收口。 |
 | C09 源码桌面 | Apple Silicon 两种开发环境、动态端口、健康、控制与真 Electron 退出。 |
-| C10 日志遥测 | 双流、UTF-8、截断、分卷、sink 故障、离线和禁用零外发。 |
+| C10 日志遥测 | 双流、UTF-8、截断、分卷、sink 故障、离线和禁用零外发。真实 Darwin Runtime 验收同一长行跨 128 MiB 分卷及 NDJSON 独立截断。 |
 | C11 官方 uv | Intel/ARM64 制品、固定哈希、解包、真实版本与负例。受管 uv 的 Mach-O 架构必须与 Runtime 一致。 |
 | C12 环境 | environment check/ensure/repair、精确 Python、链接身份、离线与取消。受管 venv 的解释器复用前校验 Mach-O 架构。 |
 | C13 网络规划 | marker/wheel、镜像、测速、中继、回退、TLS 和字节进度。 |
@@ -212,3 +212,8 @@
 - C12/C16/C17：在 macOS 15.7.7 ARM64 上分别以原生 ARM64 和 Intel Rosetta 运行候选 `0ac138a`，使用官方 uv 0.12.3 置备各自的 CPython 3.12.13。用无外部依赖的隔离浅克隆、实际生成的锁和从空 venv 开始的 Runtime 离线 `bootstrap` 验收。两种架构均通过按需复用、依赖检查、显式重建和环境检查；复用保留 inode，重建后解释器架构与 Runtime 一致。
 - 真实且结构完整的 venv 指向另一架构 CPython 时，修复前 `bootstrap --if-needed` 返回失败却回滚到旧 `ready_to_start`。修复后，`--if-needed` 和 `--reuse-ready-environment` 在确认架构不符时直接持久化 `environment_broken`，保留上次成功版本。两架构的离线依赖检查、同步与两种按需入口均退出 50，显式重建和后续依赖检查均退出 0。两侧基解释器、锁、项目和用户数据摘要一致，无遗留 mutation/update 事务。
 - macOS 全仓格式、vet、build 和普通测试退出 0。ARM64 原生和 Intel Rosetta 的按需初始化契约各通过三轮 race，包含两种错架构失效、取消和输出故障用例。
+
+## 2026-12-04 真实 Runtime 日志分卷与 NDJSON 截断
+
+- C10：`TestPOSIXBackend_RealRuntimeLifecycle/Darwin_log_rotation_and_stream_truncation` 用接近 128 MiB 的稀疏日志夹具启动真实 Runtime。假后端经 launchd 写入逾 1 MiB 的多字节 stdout 单行及单独的 stderr 行。首卷在写满前分卷，保留原始哨兵；从首卷新记录和 `.001.log` 按流重组，stdout 与 stderr 均逐字节还原。NDJSON 的 stdout 只有一条合法 UTF-8 截断事件，接近且不超过 1 MiB，带截断标记；stderr 完整出现一次，监督正常关闭。
+- macOS 15.7.7 上，ARM64 原生和 Intel Rosetta 在默认与大小写敏感 APFS 各通过三轮 race，进程退出码均为 0，四组各有三条明确子测试 PASS。全仓格式、vet、build 与普通测试通过。

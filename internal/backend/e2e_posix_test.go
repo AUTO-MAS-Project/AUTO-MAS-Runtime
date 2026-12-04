@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	git "github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
@@ -28,6 +29,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/object"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/health"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
@@ -51,6 +53,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 		broken         bool
 		mismatch       bool
 		wrongArch      bool
+		logRotation    bool
 	}{
 		{name: "stdin EOF"},
 		{name: "shutdown control", explicit: true},
@@ -66,9 +69,10 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 		{name: "reuse managed environment", reuse: true, explicit: true},
 		{name: "reuse wrong interpreter architecture", reuse: true, wrongArch: true},
 		{name: "broken stdout and stdin EOF", broken: true},
+		{name: "Darwin log rotation and stream truncation", logRotation: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if (tc.exhaustRestart || tc.wrongArch) && runtime.GOOS != "darwin" {
+			if (tc.exhaustRestart || tc.wrongArch || tc.logRotation) && runtime.GOOS != "darwin" {
 				t.Skip("requires native launchd")
 			}
 			root, err := filepath.EvalSymlinks(t.TempDir())
@@ -152,6 +156,16 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			grandchildPIDFile := filepath.Join(root, "grandchild.pid")
 			uvRecord := filepath.Join(root, "uv.ndjson")
 			backendConfig := map[string]any{"shutdownFile": shutdown, "spawnGrandchild": true, "grandchildLifetimeMs": 60000, "health": []any{map[string]any{"ready": true, "backgroundStatus": "ready", "protocol": 1}}}
+			var logPath, longLine string
+			const stderrLine = "后端标准错误"
+			if tc.logRotation {
+				logPath = seedPOSIXRuntimeLogNearCapacity(t, layout)
+				longLine = strings.Repeat("日志🧪", 110_000) + "长行末尾"
+				backendConfig["events"] = []map[string]string{
+					{"stream": "stdout", "line": longLine},
+					{"stream": "stderr", "line": stderrLine},
+				}
+			}
 			if tc.force {
 				backendConfig["shutdownDelayMs"] = 10000
 			}
@@ -209,6 +223,9 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			events := make(chan map[string]any, 128)
 			go func() {
 				scanner := bufio.NewScanner(stdout)
+				if tc.logRotation {
+					scanner.Buffer(make([]byte, 64<<10), 2<<20)
+				}
 				for scanner.Scan() {
 					var event map[string]any
 					if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
@@ -228,6 +245,7 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 			var grandchildren []uint32
 			results := 0
 			forced := false
+			protocolLogs := map[string][]string{}
 			for {
 				select {
 				case event, ok := <-events:
@@ -278,6 +296,9 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 								t.Fatalf("uv invocation file stat = %v, want not found", err)
 							}
 						}
+						if tc.logRotation {
+							assertPOSIXRotatedLogs(t, logPath, longLine, stderrLine, protocolLogs)
+						}
 						if tc.reuse {
 							if _, err := os.Lstat(filepath.Join(repo, ".venv")); !os.IsNotExist(err) {
 								t.Fatalf("source .venv stat = %v, want no local environment", err)
@@ -287,6 +308,11 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 					}
 					if event["type"] == "invalid" {
 						t.Fatal("non-NDJSON stdout")
+					}
+					if tc.logRotation && event["type"] == "log" && event["source"] == "backend" {
+						stream, _ := event["stream"].(string)
+						message, _ := event["message"].(string)
+						protocolLogs[stream] = append(protocolLogs[stream], message)
 					}
 					if event["type"] == "state" && event["status"] == "running" {
 						running = true
@@ -357,6 +383,102 @@ func TestPOSIXBackend_RealRuntimeLifecycle(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+const posixSeedLogSize = filesystem.MaxRuntimeLogBytes - (256 << 10)
+const posixSeedLogPrefix = "old segment sentinel\n"
+
+func seedPOSIXRuntimeLogNearCapacity(t *testing.T, layout *config.Layout) string {
+	t.Helper()
+	path, err := layout.RuntimeLogSegmentFile("backend supervise", time.Now(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(posixSeedLogPrefix), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, posixSeedLogSize); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func assertPOSIXRotatedLogs(t *testing.T, oldPath, longLine, stderrLine string, events map[string][]string) {
+	t.Helper()
+	stdout := events["stdout"]
+	if len(stdout) != 1 {
+		t.Fatalf("stdout protocol event count = %d, want 1", len(stdout))
+	}
+	const truncation = "...[truncated]"
+	prefix, ok := strings.CutSuffix(stdout[0], truncation)
+	const protocolLimit = 1 << 20
+	if !ok || len(stdout[0]) > protocolLimit || len(stdout[0]) < protocolLimit-3 ||
+		!utf8.ValidString(stdout[0]) || !strings.HasPrefix(longLine, prefix) {
+		t.Fatalf("stdout protocol event size = %d, want bounded UTF-8 and truncation marker", len(stdout[0]))
+	}
+	if stderr := events["stderr"]; len(stderr) != 1 || stderr[0] != stderrLine {
+		t.Fatalf("stderr protocol events = %q, want %q once", stderr, stderrLine)
+	}
+
+	old, err := os.Open(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := old.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	info, err := old.Stat()
+	if err != nil || info.Size() <= posixSeedLogSize || info.Size() > filesystem.MaxRuntimeLogBytes {
+		t.Fatalf("old log = %v, %v, want append before reaching capacity", info, err)
+	}
+	sentinel := make([]byte, len(posixSeedLogPrefix))
+	if _, err := io.ReadFull(old, sentinel); err != nil || string(sentinel) != posixSeedLogPrefix {
+		t.Fatalf("old log prefix = %q, %v, want original sentinel", sentinel, err)
+	}
+	if _, err := old.Seek(posixSeedLogSize, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	nextPath := strings.TrimSuffix(oldPath, ".log") + ".001.log"
+	next, err := os.Open(nextPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := next.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var fileStdout, fileStderr strings.Builder
+	for _, segment := range []*os.File{old, next} {
+		decoder := json.NewDecoder(segment)
+		for {
+			var entry struct {
+				Message string `json:"message"`
+				Details struct {
+					Stream string `json:"stream"`
+				} `json:"details"`
+			}
+			if err := decoder.Decode(&entry); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				t.Fatalf("decode %s: %v", segment.Name(), err)
+			}
+			switch entry.Details.Stream {
+			case "stdout":
+				fileStdout.WriteString(entry.Message)
+			case "stderr":
+				fileStderr.WriteString(entry.Message)
+			}
+		}
+	}
+	if fileStdout.String() != longLine || fileStderr.String() != stderrLine {
+		t.Fatalf("full file output bytes = stdout %d / stderr %d, want %d / %d", fileStdout.Len(), fileStderr.Len(), len(longLine), len(stderrLine))
 	}
 }
 
