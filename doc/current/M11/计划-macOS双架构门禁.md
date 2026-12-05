@@ -259,3 +259,9 @@
 | C24 | AUTO-MAS 的 `dev` 提交 `aa920f7b8fc052c094aaf4e5438d84f49d5813bd` 中，发布脚本仍用 `--win`，Electron 仍用 `auto-mas-runtime.exe` 定位捆绑资产。 | 桌面仓接入 macOS 资产选择和用户可写路径后，用两款实际安装包验收 Gatekeeper、升级及运行握手。 |
 
 C24 的上游证据见 [桌面发布配置](https://github.com/AUTO-MAS-Project/AUTO-MAS/blob/aa920f7b8fc052c094aaf4e5438d84f49d5813bd/frontend/package.json)和 [Electron 启动路径](https://github.com/AUTO-MAS-Project/AUTO-MAS/blob/aa920f7b8fc052c094aaf4e5438d84f49d5813bd/frontend/electron/services/runtime/launchConfig.ts#L19)。
+
+## 2026-12-05 同候选 CI 的 Windows 测试修正
+
+- 候选 `b511102` 的 [Windows CI](https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/actions/runs/47501057868/job/145614954147) 在两处门禁断言失败。`TestVerifyPOSIXScript_VerifiesOfficialUVBeforeFullTests` 将 CRLF 误判为缺少命令。`TestCleanup_NoTransactionDoesNotCreateRuntimeState` 把缺失缓存的既有 `not_found` 审计误判为无事务仓库清理的副作用。
+- 提交 `test: 修正 macOS 门禁用例的 Windows 兼容性 (T11.8)` 涉及 `internal/release/posix_verification_test.go`、`internal/cleanup/cleanup_test.go` 和本计划。检查脚本前统一行尾。无事务清理测试继续验证目标和根目录不变、无仓库删除尝试，Darwin 仍要求无审计。Windows 复验交由 CI。
+- macOS 上将脚本临时改用 CRLF 后，执行顺序用例通过，随后恢复脚本原始字节。Darwin 无事务清理定向用例、全仓格式、vet、build、普通测试及 `git diff --check` 均通过。

@@ -994,8 +994,14 @@ func TestCleanup_NoTransactionDoesNotCreateRuntimeState(t *testing.T) {
 	if item := findItem(t, report, "repo-update-"+testOperationID); item.Status != ItemFailed {
 		t.Fatalf("repo.update status = %q, want failed", item.Status)
 	}
-	if records := auditor.recordsCopy(); len(records) != 0 {
-		t.Fatalf("deletion records = %v, want none", records)
+	records := auditor.recordsCopy()
+	if runtime.GOOS == "darwin" && len(records) != 0 {
+		t.Fatalf("Darwin deletion records = %v, want none", records)
+	}
+	for _, record := range records {
+		if record.Kind == filesystem.DeleteRepositoryUpdate || record.Target == updateDir || record.Removed || record.Partial {
+			t.Errorf("deletion audit = %+v, want no update removal attempt or mutation", record)
+		}
 	}
 	if !dirExists(updateDir) {
 		t.Error("repo.update directory was removed without state match")

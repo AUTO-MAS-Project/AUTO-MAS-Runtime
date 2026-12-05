@@ -13,7 +13,7 @@ func TestVerifyPOSIXScript_VerifiesOfficialUVBeforeFullTests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := string(data)
+	source := strings.ReplaceAll(string(data), "\r\n", "\n")
 	official, ordinary, race := strings.Index(source, "-run '^TestIntegration_OfficialUVArtifact$'"),
 		strings.Index(source, "\ngo test ./... -count=1\n"), strings.Index(source, "\ngo test -race ./... -count=1\n")
 	if official < 0 || ordinary <= official || race <= ordinary {
