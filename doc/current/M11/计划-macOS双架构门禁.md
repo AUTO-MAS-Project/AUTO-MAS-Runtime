@@ -248,3 +248,14 @@
 - 提交 `ci: 在 macOS 发行打包前校验原生环境 (T11.9)` 涉及 `.github/workflows/release.yml`、`internal/release/platform_test.go` 和本计划。先用 `TestReleaseAssets_MacOSPackagingRequiresNativeRunner` 确认打包步骤缺少 macOS 下限及 Rosetta 检查，再复用普通 CI 和下载验收的原生检查脚本。
 - 用 `go test ./internal/release -run '^TestReleaseAssets_MacOSPackagingRequiresNativeRunner$' -count=1 -v` 和 `actionlint .github/workflows/release.yml` 验证接线。在本机执行从工作流提取的步骤，检查 ARM64 继续进入测试、Rosetta 和错误系统大版本在测试前退出。
 - macOS 15.7.7 ARM64 的原生路径到达测试入口标记。Intel Rosetta 和 macOS 大版本要求为 26 的路径均退出 1，未到达标记。工作流契约先红后绿，`actionlint`、全仓格式、vet、build、普通测试及 `git diff --check` 全部通过。实际打包和双端公开下载仍待发行流程。
+
+## 2026-12-05 待验条件复核
+
+| 门禁 | 已有证据 | 待验条件 |
+| --- | --- | --- |
+| C06 | 默认与大小写敏感 APFS 上的逐阶段进程强杀覆盖中间状态及重开恢复。 | 整机断电后读取权威状态的证据需要独立的断电测试环境。 |
+| C20–C22 | 候选 `3511c32` 的 ARM64 原生与 Intel Rosetta 完整本机结果如上。GitHub Actions 对 `544b458` 的 push 和 PR 查询均返回空。 | 推送候选后取得 macOS 15 Intel、macOS 15/26 ARM64、双 APFS 故障矩阵及 Windows/Linux 的同提交结果。 |
+| C23/C25 | Runtime 已接入打包和两端下载校验，候选 `544b458` 通过本地打包门禁。 | 经授权发行后取得实际 Mach-O、NDJSON、GitHub/CNB 摘要及 Windows 签名结果。 |
+| C24 | AUTO-MAS 的 `dev` 提交 `aa920f7b8fc052c094aaf4e5438d84f49d5813bd` 中，发布脚本仍用 `--win`，Electron 仍用 `auto-mas-runtime.exe` 定位捆绑资产。 | 桌面仓接入 macOS 资产选择和用户可写路径后，用两款实际安装包验收 Gatekeeper、升级及运行握手。 |
+
+C24 的上游证据见 [桌面发布配置](https://github.com/AUTO-MAS-Project/AUTO-MAS/blob/aa920f7b8fc052c094aaf4e5438d84f49d5813bd/frontend/package.json)和 [Electron 启动路径](https://github.com/AUTO-MAS-Project/AUTO-MAS/blob/aa920f7b8fc052c094aaf4e5438d84f49d5813bd/frontend/electron/services/runtime/launchConfig.ts#L19)。
