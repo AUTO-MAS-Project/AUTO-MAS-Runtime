@@ -78,15 +78,20 @@ func newCnbTestServer(t *testing.T) *cnbTestServer {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", c.route)
-	c.server = httptest.NewServer(mux)
+	c.server = httptest.NewUnstartedServer(mux)
 	publicMux := http.NewServeMux()
 	publicMux.HandleFunc("/", c.routePublic)
-	c.public = httptest.NewServer(publicMux)
+	c.public = httptest.NewUnstartedServer(publicMux)
 	t.Cleanup(func() {
 		c.server.Close()
 		c.public.Close()
 	})
 	return c
+}
+
+func (c *cnbTestServer) start() {
+	c.server.Start()
+	c.public.Start()
 }
 
 func (c *cnbTestServer) log(method, path string) {
@@ -376,7 +381,8 @@ func newFakeGitHub(t *testing.T, exeContent []byte) *fakeGitHub {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", g.route)
-	g.server = httptest.NewServer(mux)
+	g.server = httptest.NewUnstartedServer(mux)
+	g.server.Start()
 	t.Cleanup(g.server.Close)
 	return g
 }
@@ -564,6 +570,7 @@ func TestPublishCnbScript_MacOSAssetNames(t *testing.T) {
 			t.Cleanup(gh.Close)
 			cnb := newCnbTestServer(t)
 			cnb.tags["v0.1.0"] = cnbTestTag{Target: testCommit, TargetType: "commit"}
+			cnb.start()
 			output, err := runPublisher(t, gh.URL, cnb.server.URL, cnb.public.URL, t.TempDir())
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(output, tc.wantError) || cnb.sawPath("/-/") {
@@ -678,6 +685,7 @@ func TestPublishCnbScript_EndToEnd(t *testing.T) {
 			if testCase.setup != nil {
 				testCase.setup(cnb, github)
 			}
+			cnb.start()
 			assetsDir := prepareAssets(t, github)
 			output, err := runPublisher(t, github.server.URL, cnb.server.URL, cnb.public.URL, assetsDir)
 

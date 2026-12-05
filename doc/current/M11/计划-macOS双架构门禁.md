@@ -235,3 +235,4 @@
 - 提交 `fix: 按原始名称校验 CNB 多平台制品 (T11.9)` 涉及 `scripts/publish-cnb-release.ps1` 和 `internal/release/publishcnb_test.go`。先用 `TestPublishCnbScript_MacOSAssetNames` 复现 macOS 文件名或摘要项大小写错误仍通过校验，再让发布与回填共用的脚本逐项按大小写核对发行矩阵和摘要清单。历史 Windows-only 版本沿用原校验。
 - 验证使用 `go test ./internal/release -run '^TestPublishCnbScript_MacOSAssetNames$' -count=1 -v`。格式正确的制品通过本地 CNB 上传及公开下载校验，大小写错配、重复制品和额外摘要项均须在访问 CNB 前拒绝。
 - macOS ARM64 和 PowerShell 7.5.4 上，旧脚本接受了四种异常输入。修复后五个子用例全部通过，两个本地 HTTP 服务验证了六份正确资产的往返摘要以及四种异常输入在 CNB 请求发出前被拒绝。全仓格式、vet、build、普通测试和 `git diff --check` 均通过。这里使用模拟制品，真实发行仍待两端下载取证。
+- 对候选 `ddaa6c4` 执行带官方 uv 归档的 macOS ARM64 全仓门时，普通测试通过，race 在 `TestPublishCnbScript_MacOSAssetNames/exact_names` 报告模拟 CNB 读取配置与主测试初始化的竞态，脚本退出 1。修正两个模拟服务的启动顺序后，ARM64 原生和 Intel Rosetta 的发布定向 race 各连续三轮通过，覆盖全部五个子用例。ARM64 全仓格式、vet、build、普通测试和 `git diff --check` 通过。
