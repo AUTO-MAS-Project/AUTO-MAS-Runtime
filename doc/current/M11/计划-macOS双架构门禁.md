@@ -40,7 +40,7 @@
 | C20 CI | 三个 macOS 原生 runner 的全仓格式、vet、build、test、race、并发 100 轮。 |
 | C21 原生故障 | ARM64 两系统双 APFS 100 轮，launchd 与实际崩溃恢复。状态强杀、Git 交换恢复、锁竞争、cleanup 和生产 launchd 的指定顶层用例必须各有 100 条 PASS。 |
 | C22 全命令 | 同候选 Windows/Linux/macOS CI、协议矩阵及 Windows Electron 复用环境。 |
-| C23 发布 | 最终 Mach-O 架构/部署目标、五资产清单、Windows 签名、下载后的 NDJSON。GitHub 的同一 ARM64 发行制品在 macOS 15 和 26 上验收。 |
+| C23 发布 | 最终 Mach-O 架构/部署目标、五资产清单、Windows 签名、下载后的 NDJSON。发布前比对 macOS 打包冒烟后保存的摘要，GitHub 的同一 ARM64 制品在 macOS 15 和 26 上验收。 |
 | C24 桌面 | 两架构安装包、固定资产和 SHA-256、用户可写位置、Gatekeeper 及升级。 |
 | C25 回写 | 授权后的 GitHub/CNB 下载、冒烟与双端摘要，同候选逐项登记。CNB 对应覆盖 macOS 15 Intel、macOS 15 ARM64 和 macOS 26 ARM64。 |
 
@@ -223,3 +223,9 @@
 - C14：ARM64 Runtime 原先将同版本 Intel uv 报为可用。生产探针现在在启动 uv 之前检查 Mach-O，受管 Python 和 venv 的检查也复核解释器架构。官方 uv 返回的次版本目录别名经解析及受管根核对后可正常使用。架构不符只影响相关检查项，返回 `error` 和 `architecture-mismatch`，九项诊断仍完整输出。
 - macOS 15.7.7 ARM64 原生与 Intel Rosetta 均使用官方 uv 0.12.3 和真实 CPython 3.12.13 验证三组 `--offline doctor`：正常工具与 venv、错架构 uv、错架构 venv。每次退出 0 且给出唯一末行结果，目录清单、文件 SHA-256 和链接清单前后一致。架构错配的受管 Python 路径另由生产诊断夹具复核。
 - macOS 全仓格式、vet、build 和普通测试通过。ARM64 原生与 Intel Rosetta 的架构、目录别名和零持久副作用三个用例，各执行三轮 race。
+
+## 2026-12-04 macOS 发布前制品交接
+
+- C23：在两架构原生打包任务通过 Mach-O 和 NDJSON 冒烟后写出 SHA-256，随各自制品上传。组装脚本对每份 macOS 二进制重新计算 SHA-256，并与冒烟后记录的值比对，缺摘要、摘要格式错误或二进制变化均停止组装并保留原清单。摘要凭据位于独立子目录，发布清单仍为五个二进制。
+- 本机使用候选 `a7d0cf5` 构建两款 Mach-O，均通过架构、部署目标、源码提交和 NDJSON 冒烟。PowerShell 7.5.4 对两个真实 macOS 二进制与三个其他平台占位文件完成组装，清单五项与收到文件一致。修改 ARM64 冒烟后副本，再次组装失败，旧清单逐字节一致。实际 GitHub artifact 下载交接待发行流程取证。
+- macOS 全仓格式、vet、build、普通测试、发布定向 race 和 `actionlint` 通过。发布定向 race 实际执行了 PowerShell 组装与工作流 AST 验证。

@@ -28,6 +28,12 @@ func TestReleaseAssets_CompleteMatrix(t *testing.T) {
 			t.Errorf("missing version and source-commit smoke for %s", directory)
 		}
 	}
+	packaged := strings.Index(source, `go run ./scripts/release-smoke "$PWD/dist/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"`)
+	handoff := strings.Index(source, `> "dist/darwin-hashes/$name.sha256"`)
+	upload := strings.Index(source, "dist/darwin-hashes/*.sha256")
+	if packaged < 0 || handoff <= packaged || upload <= handoff {
+		t.Error("macOS build digest must be recorded after smoke and uploaded with the binary")
+	}
 	script, err := os.ReadFile(filepath.Join(repositoryRoot(t), "scripts", "assemble-runtime-release.ps1"))
 	if err != nil {
 		t.Fatal(err)

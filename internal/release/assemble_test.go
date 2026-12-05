@@ -29,6 +29,7 @@ func TestAssembleRuntimeRelease_AssetMatrix(t *testing.T) {
 		lastAsset string
 		extra     string
 		empty     bool
+		handoff   string
 		wantError string
 	}{
 		{name: "complete", lastAsset: names[4]},
@@ -36,6 +37,9 @@ func TestAssembleRuntimeRelease_AssetMatrix(t *testing.T) {
 		{name: "missing", wantError: matrixError},
 		{name: "extra", lastAsset: names[4], extra: "auto-mas-runtime-extra", wantError: matrixError},
 		{name: "empty", lastAsset: names[4], empty: true, wantError: "empty release asset: " + names[4]},
+		{name: "missing macOS handoff", lastAsset: names[4], handoff: "missing", wantError: "missing macOS build checksum: " + names[4]},
+		{name: "malformed macOS handoff", lastAsset: names[4], handoff: "malformed", wantError: "invalid macOS build checksum: " + names[4]},
+		{name: "changed macOS bytes after smoke", lastAsset: names[4], handoff: "changed", wantError: "macOS release asset differs from smoke-verified build"},
 	}
 	script := filepath.Join(repositoryRoot(t), "scripts", "assemble-runtime-release.ps1")
 	for _, tc := range tests {
@@ -56,6 +60,27 @@ func TestAssembleRuntimeRelease_AssetMatrix(t *testing.T) {
 					t.Fatal(err)
 				}
 				hashes[name] = fmt.Sprintf("%x", sha256.Sum256(payload))
+			}
+			handoffDir := filepath.Join(dir, "darwin-hashes")
+			if err := os.Mkdir(handoffDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range names[3:] {
+				if name == names[4] && tc.handoff == "missing" {
+					continue
+				}
+				hash := hashes[name]
+				if name == names[4] && tc.handoff == "malformed" {
+					hash = "not-a-digest"
+				}
+				if err := os.WriteFile(filepath.Join(handoffDir, name+".sha256"), []byte(hash+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.handoff == "changed" {
+				if err := os.WriteFile(filepath.Join(dir, names[4]), []byte("changed after smoke"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			manifest := filepath.Join(dir, checksumName)
 			const stale = "old checksum manifest\n"
