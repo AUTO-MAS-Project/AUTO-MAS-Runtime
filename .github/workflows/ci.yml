@@ -109,14 +109,13 @@ jobs:
           set -euo pipefail
           test "$(go env GOOS)" = "$EXPECTED_OS"
           test "$(go env GOARCH)" = "$EXPECTED_ARCH"
-          case "$(uname -m)/$EXPECTED_ARCH" in
-            x86_64/amd64|aarch64/arm64|arm64/arm64) ;;
-            *) exit 1 ;;
-          esac
           if [[ "$EXPECTED_OS" == darwin ]]; then
-            system_version="$(sw_vers -productVersion)"
-            printf 'macOS %s (%s)\n' "$system_version" "$(uname -m)"
-            test "${system_version%%.*}" = "$EXPECTED_OS_MAJOR"
+            bash scripts/check-macos-runner.sh "$EXPECTED_ARCH" "$EXPECTED_OS_MAJOR"
+          else
+            case "$(uname -m)/$EXPECTED_ARCH" in
+              x86_64/amd64|aarch64/arm64|arm64/arm64) ;;
+              *) exit 1 ;;
+            esac
           fi
       - name: Download official uv verification fixture
         env:

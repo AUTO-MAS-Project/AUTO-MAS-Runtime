@@ -7,6 +7,27 @@ import (
 	"testing"
 )
 
+func TestCIWorkflow_MacOSRequiresNativeRunner(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(repositoryRoot(t), ".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, step, found := strings.Cut(string(data), "- name: Verify native architecture\n")
+	if !found {
+		t.Fatal("missing CI architecture check")
+	}
+	step, _, _ = strings.Cut(step, "\n      - name:")
+	for _, gate := range []string{
+		"EXPECTED_OS_MAJOR: ${{ matrix.os_major }}",
+		"test \"$(go env GOARCH)\" = \"$EXPECTED_ARCH\"",
+		"if [[ \"$EXPECTED_OS\" == darwin ]]; then\n            bash scripts/check-macos-runner.sh \"$EXPECTED_ARCH\" \"$EXPECTED_OS_MAJOR\"",
+	} {
+		if !strings.Contains(step, gate) {
+			t.Errorf("missing CI architecture check %q", gate)
+		}
+	}
+}
+
 func TestReleaseAssets_CompleteMatrix(t *testing.T) {
 	source := releaseWorkflowSource(t)
 	for _, runner := range []string{"ubuntu-24.04", "ubuntu-24.04-arm", "macos-15-intel", "macos-15"} {
