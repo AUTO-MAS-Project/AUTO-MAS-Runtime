@@ -157,6 +157,21 @@ if ([string]::IsNullOrWhiteSpace($releaseName)) {
 }
 Write-Host ("GitHub release resolved: {0} asset(s), prerelease={1}" -f $githubAssets.Count, $prerelease)
 
+$sumsName = "SHA256SUMS.txt"
+$assetNames = @($githubAssets | ForEach-Object { [string]$_.name })
+# 使用 API 返回的原始文件名，避免 PowerShell 哈希表和文件系统折叠大小写。
+$isMultiPlatform = @($assetNames | Where-Object { $_ -match '^auto-mas-runtime_.+_(linux|darwin)_(amd64|arm64)$' }).Count -gt 0
+if ($isMultiPlatform) {
+    $expectedBinaries = @("auto-mas-runtime-$Tag.exe")
+    foreach ($os in @('linux','darwin')) {
+        foreach ($arch in @('amd64','arm64')) { $expectedBinaries += "auto-mas-runtime_${Tag}_${os}_${arch}" }
+    }
+    $expectedAssets = $expectedBinaries + $sumsName
+    if ($assetNames.Count -ne $expectedAssets.Count -or @(Compare-Object -ReferenceObject $expectedAssets -DifferenceObject $assetNames -CaseSensitive).Count -ne 0) {
+        throw 'multi-platform release asset matrix is incomplete'
+    }
+}
+
 # ---------------------------------------------------------------------------
 # 第 2 步：下载全部 GitHub 资产并校验 GitHub digest。
 # ---------------------------------------------------------------------------
@@ -208,19 +223,8 @@ foreach ($asset in $githubAssets) {
 # 第 3 步：校验 SHA256SUMS.txt 覆盖目录内每个资产。
 # ---------------------------------------------------------------------------
 
-$sumsName = "SHA256SUMS.txt"
 if (-not $localFiles.ContainsKey($sumsName)) {
     throw "GitHub release $Tag does not contain $sumsName"
-}
-$posixAssets = @($localFiles.Keys | Where-Object { $_ -cmatch '^auto-mas-runtime_.+_(linux|darwin)_(amd64|arm64)$' })
-if ($posixAssets.Count -gt 0) {
-    $expectedAssets = @("auto-mas-runtime-$Tag.exe", $sumsName)
-    foreach ($os in @('linux','darwin')) {
-        foreach ($arch in @('amd64','arm64')) { $expectedAssets += "auto-mas-runtime_${Tag}_${os}_${arch}" }
-    }
-    if ($localFiles.Count -ne 6 -or @(Compare-Object ($expectedAssets | Sort-Object) (@($localFiles.Keys) | Sort-Object)).Count -ne 0) {
-        throw 'multi-platform release asset matrix is incomplete'
-    }
 }
 # dry-run 不落盘，改用 API 侧已知值；真实运行从文件读取。
 $sumsLines = if ($DryRun) {
@@ -241,8 +245,11 @@ foreach ($line in $sumsLines) {
     if ($sumsMap.ContainsKey($entryName)) { throw "duplicate checksum entry: $entryName" }
     $sumsMap[$entryName] = $parts[0]
 }
-# dry-run 下校验和文件的内容与 GitHub digest 一致才继续（用 API 的 size 佐证弱校验）。
+# 实际发布时才下载摘要清单并核对其内容。
 if (-not $DryRun) {
+    if ($isMultiPlatform -and ($sumsMap.Count -ne $expectedBinaries.Count -or @(Compare-Object -ReferenceObject $expectedBinaries -DifferenceObject @($sumsMap.Keys) -CaseSensitive).Count -ne 0)) {
+        throw 'multi-platform release checksum matrix does not match'
+    }
     foreach ($name in $localFiles.Keys) {
         if ($name -eq $sumsName) { continue }
         if (-not $sumsMap.ContainsKey($name)) {

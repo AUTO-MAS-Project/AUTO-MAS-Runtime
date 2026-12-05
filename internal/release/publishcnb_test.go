@@ -493,6 +493,96 @@ func runPublisher(t *testing.T, githubURL, cnbURL, cnbPublicURL, assetsDir strin
 	return string(output), err
 }
 
+func TestPublishCnbScript_MacOSAssetNames(t *testing.T) {
+	if _, err := exec.LookPath("pwsh"); err != nil {
+		t.Skip("pwsh is required")
+	}
+	t.Setenv("TEMP", t.TempDir())
+	const arm64 = "auto-mas-runtime_v0.1.0_darwin_arm64"
+	for _, tc := range []struct {
+		name         string
+		assetCase    bool
+		checksumCase bool
+		extraSum     bool
+		duplicate    bool
+		wantError    string
+	}{
+		{name: "exact_names"},
+		{name: "asset_wrong_case", assetCase: true, wantError: "multi-platform release asset matrix is incomplete"},
+		{name: "checksum_wrong_case", checksumCase: true, wantError: "multi-platform release checksum matrix does not match"},
+		{name: "extra_checksum", extraSum: true, wantError: "multi-platform release checksum matrix does not match"},
+		{name: "duplicate_asset", duplicate: true, wantError: "multi-platform release asset matrix is incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			names := []string{
+				"auto-mas-runtime-v0.1.0.exe",
+				"auto-mas-runtime_v0.1.0_linux_amd64",
+				"auto-mas-runtime_v0.1.0_linux_arm64",
+				"auto-mas-runtime_v0.1.0_darwin_amd64",
+				arm64,
+			}
+			files := make(map[string][]byte, len(names)+1)
+			var sums strings.Builder
+			for i, name := range names {
+				checksumName := name
+				if name == arm64 && (tc.assetCase || tc.checksumCase) {
+					checksumName = strings.Replace(name, "_arm64", "_ARM64", 1)
+					if tc.assetCase {
+						names[i] = checksumName
+					}
+				}
+				files[names[i]] = []byte(name)
+				fmt.Fprintf(&sums, "%s  %s\n", sha256Hex([]byte(name)), checksumName)
+			}
+			if tc.extraSum {
+				fmt.Fprintf(&sums, "%s  unexpected\n", sha256Hex(nil))
+			}
+			files["SHA256SUMS.txt"] = []byte(sums.String())
+			names = append(names, "SHA256SUMS.txt")
+			if tc.duplicate {
+				names = append(names, arm64)
+			}
+
+			gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/releases/tags/v0.1.0") {
+					assets := make([]map[string]any, 0, len(names))
+					for _, name := range names {
+						assets = append(assets, map[string]any{
+							"name": name, "size": len(files[name]), "digest": "sha256:" + sha256Hex(files[name]),
+							"url": "http://" + r.Host + "/assets/" + name,
+						})
+					}
+					writeJSONRaw(w, map[string]any{"name": "v0.1.0", "draft": false, "prerelease": false, "body": "Release", "assets": assets})
+					return
+				}
+				if data, ok := files[strings.TrimPrefix(r.URL.Path, "/assets/")]; ok {
+					_, _ = w.Write(data) // 测试客户端退出时允许写入中断。
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(gh.Close)
+			cnb := newCnbTestServer(t)
+			cnb.tags["v0.1.0"] = cnbTestTag{Target: testCommit, TargetType: "commit"}
+			output, err := runPublisher(t, gh.URL, cnb.server.URL, cnb.public.URL, t.TempDir())
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(output, tc.wantError) || cnb.sawPath("/-/") {
+					t.Fatalf("publisher error = %v, want %q before CNB access\n%s", err, tc.wantError, output)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("publisher error = %v, want nil\n%s", err, output)
+			}
+			for _, name := range names {
+				if !cnb.sawPath("/-/releases/download/v0.1.0/" + name) {
+					t.Errorf("missing CNB public download for %s", name)
+				}
+			}
+		})
+	}
+}
+
 func TestPublishCnbScript_EndToEnd(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("publisher integration test requires pwsh, which this suite only provisions on Windows")

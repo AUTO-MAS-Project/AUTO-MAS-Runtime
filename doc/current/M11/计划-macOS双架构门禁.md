@@ -229,3 +229,9 @@
 - C23：在两架构原生打包任务通过 Mach-O 和 NDJSON 冒烟后写出 SHA-256，随各自制品上传。组装脚本对每份 macOS 二进制重新计算 SHA-256，并与冒烟后记录的值比对，缺摘要、摘要格式错误或二进制变化均停止组装并保留原清单。摘要凭据位于独立子目录，发布清单仍为五个二进制。
 - 本机使用候选 `a7d0cf5` 构建两款 Mach-O，均通过架构、部署目标、源码提交和 NDJSON 冒烟。PowerShell 7.5.4 对两个真实 macOS 二进制与三个其他平台占位文件完成组装，清单五项与收到文件一致。修改 ARM64 冒烟后副本，再次组装失败，旧清单逐字节一致。实际 GitHub artifact 下载交接待发行流程取证。
 - macOS 全仓格式、vet、build、普通测试、发布定向 race 和 `actionlint` 通过。发布定向 race 实际执行了 PowerShell 组装与工作流 AST 验证。
+
+## C25 CNB 发布与回填的制品名称
+
+- 提交 `fix: 按原始名称校验 CNB 多平台制品 (T11.9)` 涉及 `scripts/publish-cnb-release.ps1` 和 `internal/release/publishcnb_test.go`。先用 `TestPublishCnbScript_MacOSAssetNames` 复现 macOS 文件名或摘要项大小写错误仍通过校验，再让发布与回填共用的脚本逐项按大小写核对发行矩阵和摘要清单。历史 Windows-only 版本沿用原校验。
+- 验证使用 `go test ./internal/release -run '^TestPublishCnbScript_MacOSAssetNames$' -count=1 -v`。格式正确的制品通过本地 CNB 上传及公开下载校验，大小写错配、重复制品和额外摘要项均须在访问 CNB 前拒绝。
+- macOS ARM64 和 PowerShell 7.5.4 上，旧脚本接受了四种异常输入。修复后五个子用例全部通过，两个本地 HTTP 服务验证了六份正确资产的往返摘要以及四种异常输入在 CNB 请求发出前被拒绝。全仓格式、vet、build、普通测试和 `git diff --check` 均通过。这里使用模拟制品，真实发行仍待两端下载取证。
