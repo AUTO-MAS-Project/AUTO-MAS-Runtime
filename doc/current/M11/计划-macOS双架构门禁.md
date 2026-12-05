@@ -242,3 +242,9 @@
 - 候选 `3511c32174a812d9e4f5a003baa05890c96f4635` 在 macOS 15.7.7 ARM64 上执行两轮 `bash scripts/verify-posix.sh`，分别设置 `GOARCH=arm64` 和 `GOARCH=amd64`（Rosetta），并提供各自的官方 uv 0.12.3 归档。两轮均退出 0，官方制品用例明确 PASS，全仓普通测试和 race、四包 100 轮并发、构建及 NDJSON 冒烟均通过。
 - 普通 CI 的原生检查原本接受 Rosetta 下报告的 `x86_64`。按 `TestCIWorkflow_MacOSRequiresNativeRunner` 先确认缺少 Rosetta 检查，再让 macOS job 复用发行阶段的 `scripts/check-macos-runner.sh`。提交涉及 `.github/workflows/ci.yml`、`internal/release/platform_test.go` 与本计划。验收包括工作流契约、`actionlint`、本机 ARM64 通过和 Rosetta 被拒。
 - 工作流契约测试先红后绿。提取实际 CI 检查步骤在本机执行，ARM64 路径返回 0，Intel Rosetta 路径报告 `translated=1` 并退出 1。全仓格式、vet、build、普通测试、`actionlint` 和 `git diff --check` 均通过。GitHub 上候选提交的原生架构矩阵仍待运行。
+
+## C23 打包阶段原生 macOS 门禁
+
+- 提交 `ci: 在 macOS 发行打包前校验原生环境 (T11.9)` 涉及 `.github/workflows/release.yml`、`internal/release/platform_test.go` 和本计划。先用 `TestReleaseAssets_MacOSPackagingRequiresNativeRunner` 确认打包步骤缺少 macOS 下限及 Rosetta 检查，再复用普通 CI 和下载验收的原生检查脚本。
+- 用 `go test ./internal/release -run '^TestReleaseAssets_MacOSPackagingRequiresNativeRunner$' -count=1 -v` 和 `actionlint .github/workflows/release.yml` 验证接线。在本机执行从工作流提取的步骤，检查 ARM64 继续进入测试、Rosetta 和错误系统大版本在测试前退出。
+- macOS 15.7.7 ARM64 的原生路径到达测试入口标记。Intel Rosetta 和 macOS 大版本要求为 26 的路径均退出 1，未到达标记。工作流契约先红后绿，`actionlint`、全仓格式、vet、build、普通测试及 `git diff --check` 全部通过。实际打包和双端公开下载仍待发行流程。

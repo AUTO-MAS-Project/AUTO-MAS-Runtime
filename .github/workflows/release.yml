@@ -555,10 +555,12 @@ jobs:
           - runner: macos-15-intel
             os: darwin
             arch: amd64
+            os_major: '15'
             uv_asset: uv-x86_64-apple-darwin.tar.gz
           - runner: macos-15
             os: darwin
             arch: arm64
+            os_major: '15'
             uv_asset: uv-aarch64-apple-darwin.tar.gz
     env:
       RELEASE_TAG: ${{ needs.package.outputs.tag }}
@@ -582,15 +584,20 @@ jobs:
         env:
           EXPECTED_OS: ${{ matrix.os }}
           EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_OS_MAJOR: ${{ matrix.os_major }}
           AUTO_MAS_UV_INTEGRATION_ARCHIVE: ${{ runner.temp }}/${{ matrix.uv_asset }}
         run: |
           set -euo pipefail
           test "$(go env GOOS)" = "$EXPECTED_OS"
           test "$(go env GOARCH)" = "$EXPECTED_ARCH"
-          case "$(uname -m)/$EXPECTED_ARCH" in
-            x86_64/amd64|aarch64/arm64|arm64/arm64) ;;
-            *) exit 1 ;;
-          esac
+          if [[ "$EXPECTED_OS" == darwin ]]; then
+            bash scripts/check-macos-runner.sh "$EXPECTED_ARCH" "$EXPECTED_OS_MAJOR"
+          else
+            case "$(uname -m)/$EXPECTED_ARCH" in
+              x86_64/amd64|aarch64/arm64|arm64/arm64) ;;
+              *) exit 1 ;;
+            esac
+          fi
           bash scripts/verify-posix.sh
       - name: Build versioned binary
         env:

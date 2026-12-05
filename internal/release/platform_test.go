@@ -28,6 +28,28 @@ func TestCIWorkflow_MacOSRequiresNativeRunner(t *testing.T) {
 	}
 }
 
+func TestReleaseAssets_MacOSPackagingRequiresNativeRunner(t *testing.T) {
+	_, packaging, ok := strings.Cut(releaseWorkflowSource(t), "\n  package-posix:\n")
+	if !ok {
+		t.Fatal("missing POSIX packaging job")
+	}
+	packaging, _, _ = strings.Cut(packaging, "\n  smoke-posix:\n")
+	for _, entry := range []string{
+		"runner: macos-15-intel\n            os: darwin\n            arch: amd64\n            os_major: '15'",
+		"runner: macos-15\n            os: darwin\n            arch: arm64\n            os_major: '15'",
+		"EXPECTED_OS_MAJOR: ${{ matrix.os_major }}",
+	} {
+		if !strings.Contains(packaging, entry+"\n") {
+			t.Errorf("missing packaging configuration %q", entry)
+		}
+	}
+	nativeCheck := strings.Index(packaging, `bash scripts/check-macos-runner.sh "$EXPECTED_ARCH" "$EXPECTED_OS_MAJOR"`)
+	verify := strings.Index(packaging, "bash scripts/verify-posix.sh")
+	if nativeCheck < 0 || verify <= nativeCheck {
+		t.Error("macOS packaging must verify the native runner before POSIX tests and build")
+	}
+}
+
 func TestReleaseAssets_CompleteMatrix(t *testing.T) {
 	source := releaseWorkflowSource(t)
 	for _, runner := range []string{"ubuntu-24.04", "ubuntu-24.04-arm", "macos-15-intel", "macos-15"} {
