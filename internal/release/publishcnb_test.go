@@ -511,6 +511,8 @@ func TestPublishCnbScript_MacOSAssetNames(t *testing.T) {
 		checksumCase bool
 		extraSum     bool
 		duplicate    bool
+		withoutMacOS bool
+		requireMacOS bool
 		wantError    string
 	}{
 		{name: "exact_names"},
@@ -518,14 +520,17 @@ func TestPublishCnbScript_MacOSAssetNames(t *testing.T) {
 		{name: "checksum_wrong_case", checksumCase: true, wantError: "multi-platform release checksum matrix does not match"},
 		{name: "extra_checksum", extraSum: true, wantError: "multi-platform release checksum matrix does not match"},
 		{name: "duplicate_asset", duplicate: true, wantError: "multi-platform release asset matrix is incomplete"},
+		{name: "historical_linux_release", withoutMacOS: true},
+		{name: "new_release_requires_macos", withoutMacOS: true, requireMacOS: true, wantError: "multi-platform release asset matrix is incomplete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			names := []string{
 				"auto-mas-runtime-v0.1.0.exe",
 				"auto-mas-runtime_v0.1.0_linux_amd64",
 				"auto-mas-runtime_v0.1.0_linux_arm64",
-				"auto-mas-runtime_v0.1.0_darwin_amd64",
-				arm64,
+			}
+			if !tc.withoutMacOS {
+				names = append(names, "auto-mas-runtime_v0.1.0_darwin_amd64", arm64)
 			}
 			files := make(map[string][]byte, len(names)+1)
 			var sums strings.Builder
@@ -571,7 +576,11 @@ func TestPublishCnbScript_MacOSAssetNames(t *testing.T) {
 			cnb := newCnbTestServer(t)
 			cnb.tags["v0.1.0"] = cnbTestTag{Target: testCommit, TargetType: "commit"}
 			cnb.start()
-			output, err := runPublisher(t, gh.URL, cnb.server.URL, cnb.public.URL, t.TempDir())
+			var options []string
+			if tc.requireMacOS {
+				options = append(options, "-RequireMacOSAssets")
+			}
+			output, err := runPublisher(t, gh.URL, cnb.server.URL, cnb.public.URL, t.TempDir(), options...)
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(output, tc.wantError) || cnb.sawPath("/-/") {
 					t.Fatalf("publisher error = %v, want %q before CNB access\n%s", err, tc.wantError, output)

@@ -150,9 +150,39 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  package-linux:
+    needs: package
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      AUTO_MAS_TELEMETRY: disabled
+      RELEASE_TAG: ${{ needs.package.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.package.outputs.source_commit }}
+      BUILD_DATE: ${{ needs.package.outputs.build_date }}
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.26.11"
+      - run: bash scripts/build-linux-release.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-release-assets-linux-${{ matrix.arch }}
+          path: dist/auto-mas-runtime_*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub release
-    needs: [package, package-posix]
+    needs: [package, package-linux, package-posix]
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
@@ -174,11 +204,6 @@ jobs:
           merge-multiple: true
           path: release-assets
 
-      - name: Verify complete asset matrix and assemble checksums
-        env:
-          RELEASE_TAG: ${{ needs.package.outputs.tag }}
-        run: ./scripts/assemble-runtime-release.ps1 -Tag $env:RELEASE_TAG -AssetsDirectory release-assets
-
       - name: Verify signed release assets before publication
         env:
           RELEASE_TAG: ${{ needs.package.outputs.tag }}
@@ -191,6 +216,11 @@ jobs:
           & ./scripts/verify-runtime-release.ps1 -BinaryPath (Join-Path 'release-assets' $env:BINARY_NAME) `
             -Tag $env:RELEASE_TAG -SourceCommit $env:SOURCE_COMMIT -BuildDate $env:BUILD_DATE `
             -RequireSignature -CertificateThumbprint $env:CERTIFICATE_THUMBPRINT -ChecksumsPath 'release-assets/SHA256SUMS.txt'
+
+      - name: Verify complete asset matrix and assemble checksums
+        env:
+          RELEASE_TAG: ${{ needs.package.outputs.tag }}
+        run: ./scripts/assemble-runtime-release.ps1 -Tag $env:RELEASE_TAG -AssetsDirectory release-assets
 
       - name: Reject forced or duplicate release
         env:
@@ -286,7 +316,11 @@ jobs:
           tag_name: ${{ needs.package.outputs.tag }}
           name: AUTO-MAS Runtime ${{ needs.package.outputs.tag }}
           files: |
-            release-assets/auto-mas-runtime*
+            release-assets/${{ needs.package.outputs.binary_name }}
+            release-assets/auto-mas-runtime_${{ needs.package.outputs.tag }}_linux_amd64
+            release-assets/auto-mas-runtime_${{ needs.package.outputs.tag }}_linux_arm64
+            release-assets/auto-mas-runtime_${{ needs.package.outputs.tag }}_darwin_amd64
+            release-assets/auto-mas-runtime_${{ needs.package.outputs.tag }}_darwin_arm64
             release-assets/SHA256SUMS.txt
           fail_on_unmatched_files: true
           prerelease: ${{ needs.package.outputs.prerelease }}
@@ -472,12 +506,39 @@ jobs:
             throw "doctor smoke result was not successful"
           }
 
+  smoke-linux:
+    needs: [package, publish]
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      AUTO_MAS_TELEMETRY: disabled
+      RELEASE_TAG: ${{ needs.package.outputs.tag }}
+      SOURCE_COMMIT: ${{ needs.package.outputs.source_commit }}
+      BUILD_DATE: ${{ needs.package.outputs.build_date }}
+      TARGET_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.26.11"
+      - run: bash scripts/smoke-linux-release.sh
+
   publish-cnb:
     name: Publish CNB release
     needs:
       - package
       - publish
       - smoke
+      - smoke-linux
       - smoke-posix
     runs-on: windows-latest
     timeout-minutes: 20
@@ -495,24 +556,6 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
-      - name: Download published release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.package.outputs.tag }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $assetsDir = Join-Path $env:RUNNER_TEMP "cnb-release-assets"
-          New-Item -ItemType Directory -Path $assetsDir -Force | Out-Null
-          & gh release download $env:RELEASE_TAG --repo $env:REPOSITORY --dir $assetsDir --clobber
-          if ($LASTEXITCODE -ne 0) {
-            throw "unable to download published release assets for CNB"
-          }
-          $assets = @(Get-ChildItem -LiteralPath $assetsDir -File)
-          if ($assets.Count -lt 2) {
-            throw "published release assets are incomplete for CNB publishing"
-          }
-
       - name: Publish to CNB
         env:
           GH_TOKEN: ${{ github.token }}
@@ -529,7 +572,7 @@ jobs:
             -CnbToken $env:CNB_TOKEN `
             -CnbRepository "AUTO-MAS-Project/AUTO-MAS-Runtime" `
             -Tag $env:RELEASE_TAG `
-            -ExpectedCommit $env:SOURCE_COMMIT `
+            -ExpectedCommit $env:SOURCE_COMMIT -RequireMacOSAssets `
             -AssetsDir (Join-Path $env:RUNNER_TEMP "cnb-release-assets")
           if ($LASTEXITCODE -ne 0) {
             throw "CNB release publishing failed (exit $LASTEXITCODE)"
@@ -544,14 +587,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            os: linux
-            arch: amd64
-            uv_asset: uv-x86_64-unknown-linux-gnu.tar.gz
-          - runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            uv_asset: uv-aarch64-unknown-linux-gnu.tar.gz
           - runner: macos-15-intel
             os: darwin
             arch: amd64
@@ -590,14 +625,7 @@ jobs:
           set -euo pipefail
           test "$(go env GOOS)" = "$EXPECTED_OS"
           test "$(go env GOARCH)" = "$EXPECTED_ARCH"
-          if [[ "$EXPECTED_OS" == darwin ]]; then
-            bash scripts/check-macos-runner.sh "$EXPECTED_ARCH" "$EXPECTED_OS_MAJOR"
-          else
-            case "$(uname -m)/$EXPECTED_ARCH" in
-              x86_64/amd64|aarch64/arm64|arm64/arm64) ;;
-              *) exit 1 ;;
-            esac
-          fi
+          bash scripts/check-macos-runner.sh "$EXPECTED_ARCH" "$EXPECTED_OS_MAJOR"
           bash scripts/verify-posix.sh
       - name: Build versioned binary
         env:
@@ -605,6 +633,7 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           mkdir -p dist
           name="auto-mas-runtime_${RELEASE_TAG}_${TARGET_OS}_${TARGET_ARCH}"
           flags="-s -w -X github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version.Version=$RELEASE_TAG -X github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version.Commit=$SOURCE_COMMIT -X github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version.BuildDate=$BUILD_DATE"
@@ -615,7 +644,7 @@ jobs:
           if [[ "$TARGET_OS" == darwin ]]; then
             bash scripts/verify-macos-binary.sh "dist/$name" "$TARGET_ARCH"
           fi
-          go run ./scripts/release-smoke "$PWD/dist/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"
+          go run ./scripts/release-smoke "$PWD/dist/$name" "$RELEASE_TAG" "$SOURCE_COMMIT" "$BUILD_DATE"
           if [[ "$TARGET_OS" == darwin ]]; then
             mkdir -p dist/darwin-hashes
             shasum -a 256 "dist/$name" | awk '{print $1}' > "dist/darwin-hashes/$name.sha256"
@@ -638,14 +667,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            os: linux
-            arch: amd64
-            uv_asset: uv-x86_64-unknown-linux-gnu.tar.gz
-          - runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            uv_asset: uv-aarch64-unknown-linux-gnu.tar.gz
           - runner: macos-15-intel
             os: darwin
             arch: amd64
@@ -662,6 +683,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.package.outputs.tag }}
       SOURCE_COMMIT: ${{ needs.package.outputs.source_commit }}
+      BUILD_DATE: ${{ needs.package.outputs.build_date }}
       REPOSITORY: ${{ github.repository }}
       TARGET_OS: ${{ matrix.os }}
       TARGET_ARCH: ${{ matrix.arch }}
@@ -693,7 +715,7 @@ jobs:
           if [[ "$TARGET_OS" == darwin ]]; then
             bash scripts/verify-macos-binary.sh "downloaded/$name" "$TARGET_ARCH"
           fi
-          go run ./scripts/release-smoke "$PWD/downloaded/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"
+          go run ./scripts/release-smoke "$PWD/downloaded/$name" "$RELEASE_TAG" "$SOURCE_COMMIT" "$BUILD_DATE"
 
   smoke-cnb-macos:
     name: Smoke CNB macOS/${{ matrix.arch }} on ${{ matrix.runner }}
@@ -717,6 +739,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.package.outputs.tag }}
       SOURCE_COMMIT: ${{ needs.package.outputs.source_commit }}
+      BUILD_DATE: ${{ needs.package.outputs.build_date }}
       REPOSITORY: ${{ github.repository }}
       TARGET_ARCH: ${{ matrix.arch }}
       EXPECTED_MACOS_MAJOR: ${{ matrix.os_major }}
@@ -747,4 +770,4 @@ jobs:
           (cd cnb && shasum -a 256 -c selected.sha256)
           bash scripts/verify-macos-binary.sh "cnb/$name" "$TARGET_ARCH"
           chmod +x "cnb/$name"
-          go run ./scripts/release-smoke "$PWD/cnb/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"
+          go run ./scripts/release-smoke "$PWD/cnb/$name" "$RELEASE_TAG" "$SOURCE_COMMIT" "$BUILD_DATE"

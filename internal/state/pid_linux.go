@@ -1,29 +1,51 @@
 package state
 
 import (
+	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 )
 
-func linuxStartTicks(pid uint32) (int64, error) {
+func linuxProcessFields(pid uint32) ([]string, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	// comm 可含空格和括号，字段只能从最后一个右括号之后切分。
 	end := strings.LastIndexByte(string(data), ')')
 	if end < 0 {
-		return 0, ErrInvalidPID
+		return nil, ErrInvalidPID
 	}
 	fields := strings.Fields(string(data[end+1:]))
 	if len(fields) < 20 {
-		return 0, ErrInvalidPID
+		return nil, ErrInvalidPID
+	}
+	return fields, nil
+}
+
+func linuxStartTicks(pid uint32) (int64, error) {
+	fields, err := linuxProcessFields(pid)
+	if err != nil {
+		return 0, err
 	}
 	return strconv.ParseInt(fields[19], 10, 64)
 }
+
+func posixRunning(pid uint32) (bool, error) {
+	fields, err := linuxProcessFields(pid)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return fields[0] != "Z" && fields[0] != "X", nil
+}
+
 func posixCreatedAt(pid uint32) (time.Time, error) {
 	ticks, err := linuxStartTicks(pid)
 	if err != nil {

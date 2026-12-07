@@ -144,6 +144,7 @@ func TestBootstrap_ForwardsDownloadProgress(t *testing.T) {
 		// 轮换回调把本次尝试的源 key 填进 Source（增补 2 C18 第 5 条），目录首位是 agentsmirror。
 		expected := want[index]
 		expected.Source = "agentsmirror"
+		expected.FileName = artifact.Name
 		if got[index] != expected {
 			t.Errorf("progress[%d] = %#v, want %#v", index, got[index], expected)
 		}
@@ -268,6 +269,7 @@ func TestBootstrap_RepairForwardsDownloadProgress(t *testing.T) {
 		t.Fatalf("RepairWithProgress() error = %v", err)
 	}
 	want.Source = "agentsmirror"
+	want.FileName = artifact.Name
 	if got != want {
 		t.Fatalf("repair progress = %#v, want %#v", got, want)
 	}

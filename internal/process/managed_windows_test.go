@@ -868,3 +868,52 @@ func TestManagedProcess_WaitEmptyClosesInheritedReaders(t *testing.T) {
 		t.Fatalf("got %v, %v, want surviving breakaway", result, err)
 	}
 }
+
+func TestJob_SnapshotSkipsReapedRootAndChecksRemainingMembers(t *testing.T) {
+	const root, child = 100, 101
+	original := processImagePathFn
+	t.Cleanup(func() { processImagePathFn = original })
+	processImagePathFn = func(pid uint32) (string, error) {
+		if pid == root {
+			t.Error("snapshot queried the image of a reaped root")
+			return "", windows.ERROR_ACCESS_DENIED
+		}
+		return `C:\runtime\child.exe`, nil
+	}
+	job := &windowsJob{}
+	job.reapedRoot.Store(root)
+	members, err := job.snapshotMembers([]uint32{root, child}, map[uint32]windows.ProcessEntry32{
+		root: {}, child: {ParentProcessID: root},
+	})
+	if err != nil || len(members) != 1 || members[0].PID != child {
+		t.Fatalf("snapshot = %#v, %v, want only the live child", members, err)
+	}
+}
+
+func TestJob_ConfirmMemberLeftRechecksAccessDeniedAfterRootExit(t *testing.T) {
+	managed, signal, _ := startTestManaged(t.Context(), t, managedChildRootRole)
+	defer cleanupTestManaged(t, managed)
+	_ = waitTestSignal(t, signal)
+
+	job := managed.job.(*windowsJob)
+	pid := managed.PID()
+	// 夹具进程充当仍在初始成员列表中的子进程；另一个 PID 表示已回收的根。
+	job.reapedRoot.Store(pid + 1)
+	original := processExitedFn
+	t.Cleanup(func() { processExitedFn = original })
+	probes := 0
+	processExitedFn = func(uint32) (bool, error) {
+		probes++
+		return probes >= 2, nil
+	}
+	left, err := job.confirmMemberLeft(pid, windows.ERROR_ACCESS_DENIED)
+	if err != nil || !left || probes < 2 {
+		t.Fatalf("member left = %v, err = %v, probes = %d, want confirmed exit after retry", left, err, probes)
+	}
+
+	processExitedFn = func(uint32) (bool, error) { return false, windows.ERROR_ACCESS_DENIED }
+	left, err = job.confirmMemberLeft(pid, windows.ERROR_ACCESS_DENIED)
+	if err != nil || left {
+		t.Fatalf("member left = %v, err = %v, want unconfirmed exit after timeout", left, err)
+	}
+}

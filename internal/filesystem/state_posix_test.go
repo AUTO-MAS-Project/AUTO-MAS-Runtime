@@ -5,6 +5,7 @@ package filesystem_test
 import (
 	"bytes"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
@@ -50,5 +51,37 @@ func TestPOSIXState_AtomicRoundTrip(t *testing.T) {
 	}
 	if _, err = files.Read(t.Context(), filesystem.StateMutation, 1024); !errors.Is(err, filesystem.ErrStateFileNotFound) {
 		t.Fatalf("got %v, want missing", err)
+	}
+}
+
+func TestLinuxState_SourceCheck(t *testing.T) {
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := filesystem.NewStateFiles(t.Context(), layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := files.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	payload := []byte(`{"commit":"current"}`)
+	if _, err := files.WriteAtomic(t.Context(), filesystem.StateSourceCheck, payload); err != nil {
+		t.Fatal(err)
+	}
+	actual, err := os.ReadFile(layout.SourceCheckFile())
+	if err != nil || !bytes.Equal(actual, payload) {
+		t.Fatalf("got %q, %v, want source-check payload", actual, err)
+	}
+	snapshot, err := files.Read(t.Context(), filesystem.StateSourceCheck, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.RemoveTransactionIfUnchanged(t.Context(), snapshot); err != nil {
+		t.Fatal(err)
 	}
 }

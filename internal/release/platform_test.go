@@ -50,14 +50,14 @@ func TestReleaseAssets_MacOSPackagingRequiresNativeRunner(t *testing.T) {
 	}
 }
 
-func TestReleaseAssets_CompleteMatrix(t *testing.T) {
+func TestReleaseWorkflow_CompleteMatrix(t *testing.T) {
 	source := releaseWorkflowSource(t)
 	for _, runner := range []string{"ubuntu-24.04", "ubuntu-24.04-arm", "macos-15-intel", "macos-15"} {
 		if !strings.Contains(source, "runner: "+runner+"\n") {
 			t.Errorf("missing native runner %s", runner)
 		}
 	}
-	for _, gate := range []string{"needs: [package, package-posix]", "scripts/assemble-runtime-release.ps1", "merge-multiple: true", "go run ./scripts/release-smoke", "      - smoke-posix"} {
+	for _, gate := range []string{"needs: [package, package-linux, package-posix]", "scripts/assemble-runtime-release.ps1", "merge-multiple: true", "go run ./scripts/release-smoke", "      - smoke-posix"} {
 		if !strings.Contains(source, gate) {
 			t.Errorf("missing release gate %s", gate)
 		}
@@ -66,12 +66,12 @@ func TestReleaseAssets_CompleteMatrix(t *testing.T) {
 		t.Errorf("Mach-O verification steps = %d, want package, GitHub and CNB gates", count)
 	}
 	for _, directory := range []string{"dist", "downloaded", "cnb"} {
-		gate := `go run ./scripts/release-smoke "$PWD/` + directory + `/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"`
+		gate := `go run ./scripts/release-smoke "$PWD/` + directory + `/$name" "$RELEASE_TAG" "$SOURCE_COMMIT" "$BUILD_DATE"`
 		if !strings.Contains(source, gate) {
 			t.Errorf("missing version and source-commit smoke for %s", directory)
 		}
 	}
-	packaged := strings.Index(source, `go run ./scripts/release-smoke "$PWD/dist/$name" "$RELEASE_TAG" "$SOURCE_COMMIT"`)
+	packaged := strings.Index(source, `go run ./scripts/release-smoke "$PWD/dist/$name" "$RELEASE_TAG" "$SOURCE_COMMIT" "$BUILD_DATE"`)
 	handoff := strings.Index(source, `> "dist/darwin-hashes/$name.sha256"`)
 	upload := strings.Index(source, "dist/darwin-hashes/*.sha256")
 	if packaged < 0 || handoff <= packaged || upload <= handoff {

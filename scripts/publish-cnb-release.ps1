@@ -18,6 +18,7 @@ param(
     [string]$ExpectedCommit = "",
     [Parameter(Mandatory = $true)][string]$AssetsDir,
     [switch]$DryRun,
+    [switch]$RequireMacOSAssets,
     [int]$TagWaitSeconds = 600,
     [int]$TagPollIntervalSeconds = 10
 )
@@ -160,10 +161,13 @@ Write-Host ("GitHub release resolved: {0} asset(s), prerelease={1}" -f $githubAs
 $sumsName = "SHA256SUMS.txt"
 $assetNames = @($githubAssets | ForEach-Object { [string]$_.name })
 # 使用 API 返回的原始文件名，避免 PowerShell 哈希表和文件系统折叠大小写。
-$isMultiPlatform = @($assetNames | Where-Object { $_ -match '^auto-mas-runtime_.+_(linux|darwin)_(amd64|arm64)$' }).Count -gt 0
+$hasMacOS = $RequireMacOSAssets -or @($assetNames | Where-Object { $_ -match '^auto-mas-runtime_.+_darwin_(amd64|arm64)$' }).Count -gt 0
+$isMultiPlatform = $hasMacOS -or @($assetNames | Where-Object { $_ -match '^auto-mas-runtime_.+_linux_(amd64|arm64)$' }).Count -gt 0
 if ($isMultiPlatform) {
     $expectedBinaries = @("auto-mas-runtime-$Tag.exe")
-    foreach ($os in @('linux','darwin')) {
+    $platforms = @('linux')
+    if ($hasMacOS) { $platforms += 'darwin' }
+    foreach ($os in $platforms) {
         foreach ($arch in @('amd64','arm64')) { $expectedBinaries += "auto-mas-runtime_${Tag}_${os}_${arch}" }
     }
     $expectedAssets = $expectedBinaries + $sumsName
@@ -446,6 +450,12 @@ if ($null -ne $existing.assets) {
     }
 }
 
+foreach ($name in $existingAssets.Keys) {
+    if (-not $localFiles.ContainsKey($name)) {
+        throw "unexpected existing CNB asset $name"
+    }
+}
+
 foreach ($name in ($localFiles.Keys | Sort-Object)) {
     $local = $localFiles[$name]
     if ($existingAssets.ContainsKey($name)) {
@@ -516,6 +526,12 @@ if ($DryRun) {
     Write-Host "DRY-RUN: skipping public download verification"
     Write-Host "==> Dry-run complete: no changes were made to CNB"
     exit 0
+}
+
+foreach ($name in $existingAssets.Keys) {
+    if (-not $localFiles.ContainsKey($name)) {
+        throw "unexpected existing CNB asset $name"
+    }
 }
 
 foreach ($name in ($localFiles.Keys | Sort-Object)) {

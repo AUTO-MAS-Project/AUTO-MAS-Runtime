@@ -613,12 +613,13 @@ func (b *Bootstrapper) download(
 		attempt mirror.Attempt,
 	) mirror.AttemptOutcome {
 		statuses = append(statuses, 0)
-		url := strings.TrimRight(attempt.Source.BaseURL(), "/") + "/" + spec.Version + "/" + spec.Name
+		url := strings.TrimRight(attempt.Source.BaseURL(), "/") + "/" + spec.ReleasePath()
 		var attemptProgress mirror.ProgressFunc
 		if progress != nil {
 			sourceKey := attempt.Source.Key()
 			attemptProgress = func(update mirror.DownloadProgress) error {
 				update.Source = sourceKey
+				update.FileName = spec.Name
 				return progress(update)
 			}
 		}

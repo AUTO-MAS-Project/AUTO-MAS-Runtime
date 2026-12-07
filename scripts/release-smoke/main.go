@@ -13,11 +13,11 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 3 && len(os.Args) != 4 {
-		panic("expected binary, version, and optional release source commit")
+	if len(os.Args) != 3 && len(os.Args) != 4 && len(os.Args) != 5 {
+		panic("expected binary, version, and optional release source commit and build date")
 	}
 	expectedCommit := ""
-	if len(os.Args) == 4 {
+	if len(os.Args) >= 4 {
 		expectedCommit = os.Args[3]
 		if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(expectedCommit) {
 			panic("invalid release source commit")
@@ -50,7 +50,8 @@ func main() {
 				RuntimeVersion string `json:"runtimeVersion"`
 				Success        bool   `json:"success"`
 				Details        struct {
-					Commit string `json:"commit"`
+					Commit    string `json:"commit"`
+					BuildDate string `json:"buildDate"`
 				} `json:"details"`
 			}
 			check(json.Unmarshal(line, &event))
@@ -62,6 +63,9 @@ func main() {
 			}
 			if event.Type == "result" {
 				terminal++
+				if args[0] == "version" && len(os.Args) == 5 && event.Details.BuildDate != os.Args[4] {
+					panic(fmt.Sprintf("version result build date = %q, want %q", event.Details.BuildDate, os.Args[4]))
+				}
 				if i != len(lines)-1 || !event.Success {
 					panic("invalid terminal result")
 				}

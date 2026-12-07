@@ -21,3 +21,5 @@ func posixIdentityToken(pid uint32) (string, error) {
 	}
 	return created.Format(time.RFC3339Nano), nil
 }
+
+func posixRunning(uint32) (bool, error) { return true, nil }

@@ -66,6 +66,15 @@ func NewSet(ctx context.Context, layout *config.Layout) (*Set, error) {
 	if err != nil {
 		return nil, err
 	}
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(int(root.Fd()), &fs); err != nil {
+		return nil, errors.Join(err, root.Close())
+	}
+	switch fs.Type {
+	case unix.EXT4_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC:
+	default:
+		return nil, errors.Join(&OperationError{Operation: "filesystem-capability", Cause: unix.ENOTSUP}, root.Close())
+	}
 	info, err := root.Stat()
 	if err != nil {
 		return nil, errors.Join(err, root.Close())

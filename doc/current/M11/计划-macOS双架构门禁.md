@@ -265,3 +265,9 @@ C24 的上游证据见 [桌面发布配置](https://github.com/AUTO-MAS-Project/
 - 候选 `b511102` 的 [Windows CI](https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/actions/runs/47501057868/job/145614954147) 在两处门禁断言失败。`TestVerifyPOSIXScript_VerifiesOfficialUVBeforeFullTests` 将 CRLF 误判为缺少命令。`TestCleanup_NoTransactionDoesNotCreateRuntimeState` 把缺失缓存的既有 `not_found` 审计误判为无事务仓库清理的副作用。
 - 提交 `test: 修正 macOS 门禁用例的 Windows 兼容性 (T11.8)` 涉及 `internal/release/posix_verification_test.go`、`internal/cleanup/cleanup_test.go` 和本计划。检查脚本前统一行尾。无事务清理测试继续验证目标和根目录不变、无仓库删除尝试，Darwin 仍要求无审计。Windows 复验交由 CI。
 - macOS 上将脚本临时改用 CRLF 后，执行顺序用例通过，随后恢复脚本原始字节。Darwin 无事务清理定向用例、全仓格式、vet、build、普通测试及 `git diff --check` 均通过。
+
+## 2026-12-07 合入 Linux 主线
+
+- 合并前候选 `2351f7a` 已通过 Windows、Linux 双架构、macOS 15 Intel、macOS 15/26 ARM64 的常规 CI，以及两档 ARM64 的双 APFS 故障矩阵。[常规 CI](https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/actions/runs/47598914413) · [双 APFS 故障矩阵](https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/actions/runs/47598914397)
+- 合入 `origin/main` 的 `73f9380` 时，Linux 保留主线 guardian/session、状态与 glibc wheel 规则，Darwin 保留 launchd、APFS 和 Mach-O 校验。Windows 签名与原始摘要在扩展成五资产清单之前校验。新发版要求 macOS 双架构，CNB 仍可回填只有 Windows/Linux 制品的历史版本。
+- 合并候选本机通过 ARM64 `scripts/verify-posix.sh`、Intel Rosetta 官方 uv 与真实监督生命周期、工作流 `actionlint` 以及 Windows/Linux amd64 编译检查。合并提交的原生 CI 和实际发行仍待独立验收。
