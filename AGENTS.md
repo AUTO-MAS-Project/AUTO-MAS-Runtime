@@ -227,11 +227,11 @@ if ($unformatted) { $unformatted; throw "gofmt found unformatted files" }
 
 **先改文档 + 登记变更记录，再写代码。** 不允许用代码“事实上”推翻已冻结的契约。
 
-### 6.6 分支与 worktree
+### 6.6 提交前检查分支
 
-特性开发在 `.worktrees/<name>` 下的 worktree 里进行（`.worktrees/` 已被 `.gitignore` 忽略），
-完成后回 AUTO-MAS Runtime 主 worktree 根目录执行 `git merge --ff-only <branch>`，
-并确认 `git rev-list --left-right --count main...<branch>` 为 `0 0`。
+提交代码前，先用 `git branch --show-current` 检查当前分支。
+如果当前在 `main`，先询问用户是基于 `main` 新建分支后提交，还是明确授权直接在 `main` 提交。等待用户确认后再执行。
+如果当前在其他分支，可按正常流程在当前分支提交。
 
 ### 6.7 🚩 推送与外发需要明确授权
 
