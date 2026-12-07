@@ -291,10 +291,12 @@ type handoffFailureFixture struct {
 }
 
 type handoffSourceAttempt struct {
-	Source          string `json:"source"`
-	ExitCode        int    `json:"exitCode"`
-	QueryIncomplete bool   `json:"queryIncomplete"`
-	Status          string `json:"status"`
+	Tool            string  `json:"tool"`
+	Source          string  `json:"source"`
+	ExitCode        int     `json:"exitCode"`
+	T02JSONStatus   *string `json:"t02JsonStatus"`
+	QueryIncomplete bool    `json:"queryIncomplete"`
+	Status          string  `json:"status"`
 }
 
 type handoffRevokedPackage struct {
@@ -326,6 +328,9 @@ type interruptedHandoffCaseFixture struct {
 
 type handoffObservedAtRestart struct {
 	OperationLockAcquired                   bool                            `json:"operationLockAcquired"`
+	InstallerHandoffState                   string                          `json:"installerHandoffState"`
+	InstallerIdentityRecorded               *bool                           `json:"installerIdentityRecorded"`
+	WithinGraceWindow                       *bool                           `json:"withinGraceWindow"`
 	InstallerLockHeld                       *bool                           `json:"installerLockHeld"`
 	InstallerProcessAlive                   *bool                           `json:"installerProcessAlive"`
 	InstallerReceiptPresent                 *bool                           `json:"installerReceiptPresent"`
@@ -347,34 +352,38 @@ type handoffObservedAtRestart struct {
 }
 
 type handoffExpectedDecision struct {
-	Classification                      string   `json:"classification"`
-	OwnerIdentityStatus                 string   `json:"ownerIdentityStatus"`
-	StageFamily                         string   `json:"stageFamily"`
-	BaselineMatched                     bool     `json:"baselineMatched"`
-	ExpectedAppVersionSwitched          bool     `json:"expectedAppVersionSwitched"`
-	PreSwapEnvironmentMatched           bool     `json:"preSwapEnvironmentMatched"`
-	InstallerTakeoverSynthesized        *bool    `json:"installerTakeoverSynthesized"`
-	PostSwapIdentityMatched             bool     `json:"postSwapIdentityMatched"`
-	DriftedFields                       []string `json:"driftedFields"`
-	RejectedStaleAttemptSeq             int      `json:"rejectedStaleAttemptSeq"`
-	ConsumedAttemptSeq                  int      `json:"consumedAttemptSeq"`
-	ReconciledStage                     string   `json:"reconciledStage"`
-	ReexecuteSwap                       *bool    `json:"reexecuteSwap"`
-	AllowDirectRestart                  *bool    `json:"allowDirectRestart"`
-	AllowReuseOnlineBackup              *bool    `json:"allowReuseOnlineBackup"`
-	RequiredVerifiedAtStop              string   `json:"requiredVerifiedAtStop"`
-	MigrationReentrancyProven           *bool    `json:"migrationReentrancyProven"`
-	Action                              string   `json:"action"`
-	RetryStage                          *string  `json:"retryStage"`
-	PreserveExistingEnvironmentOnCancel bool     `json:"preserveExistingEnvironmentOnCancel"`
-	PreserveExistingEnvironment         *bool    `json:"preserveExistingEnvironment"`
-	MutateOrDeleteRecord                *bool    `json:"mutateOrDeleteRecord"`
-	MutateOrDeleteCandidate             *bool    `json:"mutateOrDeleteCandidate"`
-	RequiresFreshUserConfirmation       bool     `json:"requiresFreshUserConfirmation"`
-	MappedOutcome                       string   `json:"mappedOutcome"`
-	ForbidUnsolvableClassification      *bool    `json:"forbidUnsolvableClassification"`
-	ForbidQueryIncompleteClassification *bool    `json:"forbidQueryIncompleteClassification"`
-	RestoreReadOrder                    []string `json:"restoreReadOrder"`
+	Classification                        string   `json:"classification"`
+	OwnerIdentityStatus                   string   `json:"ownerIdentityStatus"`
+	StageFamily                           string   `json:"stageFamily"`
+	BaselineMatched                       bool     `json:"baselineMatched"`
+	ExpectedAppVersionSwitched            bool     `json:"expectedAppVersionSwitched"`
+	PreSwapEnvironmentMatched             bool     `json:"preSwapEnvironmentMatched"`
+	InstallerTakeoverSynthesized          *bool    `json:"installerTakeoverSynthesized"`
+	TakeoverRecordTarget                  string   `json:"takeoverRecordTarget"`
+	ForbidElectronWritingInstallerReceipt *bool    `json:"forbidElectronWritingInstallerReceipt"`
+	AllowConcurrentRetryOrCancel          *bool    `json:"allowConcurrentRetryOrCancel"`
+	AllowStartBackend                     *bool    `json:"allowStartBackend"`
+	PostSwapIdentityMatched               bool     `json:"postSwapIdentityMatched"`
+	DriftedFields                         []string `json:"driftedFields"`
+	RejectedStaleAttemptSeq               int      `json:"rejectedStaleAttemptSeq"`
+	ConsumedAttemptSeq                    int      `json:"consumedAttemptSeq"`
+	ReconciledStage                       string   `json:"reconciledStage"`
+	ReexecuteSwap                         *bool    `json:"reexecuteSwap"`
+	AllowDirectRestart                    *bool    `json:"allowDirectRestart"`
+	AllowReuseOnlineBackup                *bool    `json:"allowReuseOnlineBackup"`
+	RequiredVerifiedAtStop                string   `json:"requiredVerifiedAtStop"`
+	MigrationReentrancyProven             *bool    `json:"migrationReentrancyProven"`
+	Action                                string   `json:"action"`
+	RetryStage                            *string  `json:"retryStage"`
+	PreserveExistingEnvironmentOnCancel   bool     `json:"preserveExistingEnvironmentOnCancel"`
+	PreserveExistingEnvironment           *bool    `json:"preserveExistingEnvironment"`
+	MutateOrDeleteRecord                  *bool    `json:"mutateOrDeleteRecord"`
+	MutateOrDeleteCandidate               *bool    `json:"mutateOrDeleteCandidate"`
+	RequiresFreshUserConfirmation         bool     `json:"requiresFreshUserConfirmation"`
+	MappedOutcome                         string   `json:"mappedOutcome"`
+	ForbidUnsolvableClassification        *bool    `json:"forbidUnsolvableClassification"`
+	ForbidQueryIncompleteClassification   *bool    `json:"forbidQueryIncompleteClassification"`
+	RestoreReadOrder                      []string `json:"restoreReadOrder"`
 }
 
 // TestValidOperationID 校验 ValidOperationID 对规范 ULID 与各类非法输入的边界判定。
@@ -459,7 +468,7 @@ func TestHandoffFixtures_Manifest(t *testing.T) {
 	}
 }
 
-// TestHandoffFixtures_OperationIDAndNativeLock 校验全部 21 条记录（4 独立样例 + 17 中断/边界用例）的
+// TestHandoffFixtures_OperationIDAndNativeLock 校验全部 22 条记录（4 独立样例 + 18 中断/边界用例）的
 // ULID 全局唯一性与合法性、冻结枚举、版本与 Commit 格式一致性、隔离候选路径以及固定 uv 0.12.3 原生锁逐字节校验。
 func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 	t.Parallel()
@@ -487,7 +496,7 @@ func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 	}
 
 	suite := parseInterruptedHandoffSuite(t, "interrupted-handoff.json")
-	if got, want := len(suite.Cases), 17; got != want {
+	if got, want := len(suite.Cases), 18; got != want {
 		t.Fatalf("len(interrupted-handoff.json cases) got %d, want %d", got, want)
 	}
 
@@ -542,6 +551,7 @@ func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 		{key: "baselineDriftedRecord", wantLock: true, wantCandidate: true, wantSchemaVersion: 1, wantHandoffProto: 1},
 		{key: "fullUpgradeInstalledBeforeSwap", wantLock: true, wantCandidate: true, wantSchemaVersion: 1, wantHandoffProto: 1},
 		{key: "installerOverwrittenWithoutReceipt", wantLock: true, wantCandidate: true, wantSchemaVersion: 1, wantHandoffProto: 1},
+		{key: "crashAfterInstallerSpawnBeforeIdentityWrite", wantLock: true, wantCandidate: true, wantSchemaVersion: 1, wantHandoffProto: 1},
 		{key: "fullUpgradeSwappedBeforeSettle", wantLock: true, wantCandidate: true, wantSchemaVersion: 1, wantHandoffProto: 1},
 		{key: "crashAfterSwapBeforeReceipt", wantLock: true, wantCandidate: true, wantSchemaVersion: 1, wantHandoffProto: 1},
 		{key: "staleRuntimeReceiptRejected", wantLock: true, wantCandidate: true, wantSchemaVersion: 1, wantHandoffProto: 1},
@@ -569,7 +579,7 @@ func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 		})
 	}
 
-	if got, want := len(expectations), 21; got != want {
+	if got, want := len(expectations), 22; got != want {
 		t.Fatalf("total validated records got %d, want %d", got, want)
 	}
 
@@ -1114,11 +1124,61 @@ func TestHandoffFixtures_InterruptedCases(t *testing.T) {
 				if d.InstallerTakeoverSynthesized == nil || !*d.InstallerTakeoverSynthesized {
 					t.Errorf("expectedDecision.installerTakeoverSynthesized got %v, want true", d.InstallerTakeoverSynthesized)
 				}
-				if got, want := d.Action, "synthesize_receipt_and_resume"; got != want {
+				if got, want := d.TakeoverRecordTarget, "active.json#processHandoff.installer"; got != want {
+					t.Errorf("expectedDecision.takeoverRecordTarget got %q, want %q", got, want)
+				}
+				if d.ForbidElectronWritingInstallerReceipt == nil || !*d.ForbidElectronWritingInstallerReceipt {
+					t.Errorf("expectedDecision.forbidElectronWritingInstallerReceipt got %v, want true", d.ForbidElectronWritingInstallerReceipt)
+				}
+				if got, want := d.Action, "record_takeover_in_active_and_resume"; got != want {
 					t.Errorf("expectedDecision.action got %q, want %q", got, want)
 				}
 				if d.RetryStage == nil || *d.RetryStage != "verifying_handoff" {
 					t.Errorf("expectedDecision.retryStage got %v, want %q", d.RetryStage, "verifying_handoff")
+				}
+			},
+		},
+		{
+			name: "crashAfterInstallerSpawnBeforeIdentityWrite",
+			key:  "crashAfterInstallerSpawnBeforeIdentityWrite",
+			check: func(t *testing.T, entry interruptedHandoffCaseFixture) {
+				obs := entry.ObservedAtRestart
+				if obs == nil {
+					t.Fatal("crashAfterInstallerSpawnBeforeIdentityWrite observedAtRestart got nil, want non-nil")
+				}
+				if !obs.OperationLockAcquired {
+					t.Error("observedAtRestart.operationLockAcquired got false, want true")
+				}
+				if got, want := obs.InstallerHandoffState, "spawning"; got != want {
+					t.Errorf("observedAtRestart.installerHandoffState got %q, want %q", got, want)
+				}
+				if obs.InstallerIdentityRecorded == nil || *obs.InstallerIdentityRecorded {
+					t.Errorf("observedAtRestart.installerIdentityRecorded got %v, want false", obs.InstallerIdentityRecorded)
+				}
+				if obs.WithinGraceWindow == nil || !*obs.WithinGraceWindow {
+					t.Errorf("observedAtRestart.withinGraceWindow got %v, want true", obs.WithinGraceWindow)
+				}
+				if obs.InstallerLockHeld == nil || !*obs.InstallerLockHeld {
+					t.Errorf("observedAtRestart.installerLockHeld got %v, want true", obs.InstallerLockHeld)
+				}
+				if obs.InstallerReceiptPresent == nil || *obs.InstallerReceiptPresent {
+					t.Errorf("observedAtRestart.installerReceiptPresent got %v, want false", obs.InstallerReceiptPresent)
+				}
+				d := entry.ExpectedDecision
+				if got, want := d.Classification, "installer_spawn_in_progress_preemption_blocked"; got != want {
+					t.Errorf("expectedDecision.classification got %q, want %q", got, want)
+				}
+				if d.AllowConcurrentRetryOrCancel == nil || *d.AllowConcurrentRetryOrCancel {
+					t.Errorf("expectedDecision.allowConcurrentRetryOrCancel got %v, want false", d.AllowConcurrentRetryOrCancel)
+				}
+				if d.AllowStartBackend == nil || *d.AllowStartBackend {
+					t.Errorf("expectedDecision.allowStartBackend got %v, want false", d.AllowStartBackend)
+				}
+				if got, want := d.Action, "bounded_wait_or_exit_until_installer_finishes"; got != want {
+					t.Errorf("expectedDecision.action got %q, want %q", got, want)
+				}
+				if d.RetryStage != nil {
+					t.Errorf("expectedDecision.retryStage got %q, want nil", *d.RetryStage)
 				}
 			},
 		},
@@ -1643,6 +1703,37 @@ func assertRecordFrozenEnums(t *testing.T, label string, record handoffRecordFix
 		}
 		if !slices.Contains(validRecoveryResults, record.FailureEvidence.RecoveryResult) {
 			t.Errorf("%s failureEvidence.recoveryResult got %q, want one of %v", label, record.FailureEvidence.RecoveryResult, validRecoveryResults)
+		}
+		for i, attempt := range record.FailureEvidence.SourceAttempts {
+			switch attempt.Tool {
+			case "t02_cli":
+				if attempt.T02JSONStatus == nil {
+					t.Errorf("%s sourceAttempts[%d] (t02_cli) t02JsonStatus got nil, want non-nil", label, i)
+					continue
+				}
+				status := *attempt.T02JSONStatus
+				if !slices.Contains([]string{"ok", "yanked", "missing", "incomplete"}, status) {
+					t.Errorf("%s sourceAttempts[%d] t02JsonStatus got %q, want one of [ok yanked missing incomplete]", label, i, status)
+				}
+				wantExit := 1
+				if status == "ok" {
+					wantExit = 0
+				}
+				if attempt.ExitCode != wantExit {
+					t.Errorf("%s sourceAttempts[%d] (t02_cli status=%q) exitCode got %d, want %d (release_query.py:55)", label, i, status, attempt.ExitCode, wantExit)
+				}
+			case "uv":
+				if attempt.Status == "unsolvable" {
+					if attempt.ExitCode != 1 {
+						t.Errorf("%s sourceAttempts[%d] (uv unsolvable) exitCode got %d, want 1", label, i, attempt.ExitCode)
+					}
+					if attempt.QueryIncomplete {
+						t.Errorf("%s sourceAttempts[%d] (uv unsolvable) queryIncomplete got true, want false", label, i)
+					}
+				}
+			default:
+				t.Errorf("%s sourceAttempts[%d].tool got %q, want \"t02_cli\" or \"uv\"", label, i, attempt.Tool)
+			}
 		}
 	}
 	for i, step := range record.WalkthroughSteps {
