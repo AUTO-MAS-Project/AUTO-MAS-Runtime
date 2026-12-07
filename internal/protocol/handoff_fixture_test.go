@@ -100,11 +100,17 @@ type handoffRecord struct {
 
 type interruptedSuite struct {
 	Cases map[string]struct {
-		Record           handoffRecord `json:"record"`
+		Record            handoffRecord `json:"record"`
+		ObservedAtRestart *struct {
+			InstallerActive       *bool `json:"installerActive"`
+			TargetInstallComplete *bool `json:"targetInstallComplete"`
+		} `json:"observedAtRestart"`
 		ExpectedDecision struct {
 			CheckedBeforeActiveProtocolGuard *bool   `json:"checkedBeforeActiveProtocolGuard"`
 			MutateOrDeleteRecord             *bool   `json:"mutateOrDeleteRecord"`
 			ForbidUnsolvableClassification   *bool   `json:"forbidUnsolvableClassification"`
+			AllowBackupOrSwap                *bool   `json:"allowBackupOrSwap"`
+			AllowStartBackend                *bool   `json:"allowStartBackend"`
 			RetryStage                       *string `json:"retryStage"`
 			RecordSkippedCommit              string  `json:"recordSkippedCommit"`
 		} `json:"expectedDecision"`
@@ -171,7 +177,7 @@ func TestHandoffFixtures_ManifestULIDAndContractInvariants(t *testing.T) {
 	for k, c := range suite.Cases {
 		records["interrupted/"+k] = c.Record
 	}
-	if got, want := len(records), 11; got != want {
+	if got, want := len(records), 12; got != want {
 		t.Fatalf("total fixture records got %d, want %d", got, want)
 	}
 
@@ -274,7 +280,8 @@ func TestHandoffFixtures_WalkthroughsAndInterruptedCases(t *testing.T) {
 	wantCases := []string{
 		"downgradeBlocked", "unknownProtocol", "baselineDrifted",
 		"interruptedHandoffResume", "fullUpgradeInstalledTakeover",
-		"failedSwapRollback", "uvExitOneArtifactReadFailed",
+		"installerIncompleteBlocksTakeover", "failedSwapRollback",
+		"uvExitOneArtifactReadFailed",
 	}
 	if len(suite.Cases) != len(wantCases) {
 		t.Fatalf("len(cases) got %d, want %d", len(suite.Cases), len(wantCases))
@@ -296,8 +303,19 @@ func TestHandoffFixtures_WalkthroughsAndInterruptedCases(t *testing.T) {
 	if got := *suite.Cases["interruptedHandoffResume"].ExpectedDecision.RetryStage; got != "swapping" {
 		t.Errorf("interruptedHandoffResume retryStage got %q, want swapping", got)
 	}
-	if got := *suite.Cases["fullUpgradeInstalledTakeover"].ExpectedDecision.RetryStage; got != "backing_up" {
-		t.Errorf("fullUpgradeInstalledTakeover retryStage got %q, want backing_up", got)
+	if c := suite.Cases["fullUpgradeInstalledTakeover"]; c.ObservedAtRestart == nil ||
+		c.ObservedAtRestart.InstallerActive == nil || *c.ObservedAtRestart.InstallerActive ||
+		c.ObservedAtRestart.TargetInstallComplete == nil || !*c.ObservedAtRestart.TargetInstallComplete ||
+		c.ExpectedDecision.RetryStage == nil || *c.ExpectedDecision.RetryStage != "backing_up" {
+		t.Error("fullUpgradeInstalledTakeover requires installerActive=false, targetInstallComplete=true -> backing_up")
+	}
+	if c := suite.Cases["installerIncompleteBlocksTakeover"]; c.ObservedAtRestart == nil ||
+		c.ObservedAtRestart.InstallerActive == nil || !*c.ObservedAtRestart.InstallerActive ||
+		c.ObservedAtRestart.TargetInstallComplete == nil || *c.ObservedAtRestart.TargetInstallComplete ||
+		c.ExpectedDecision.AllowBackupOrSwap == nil || *c.ExpectedDecision.AllowBackupOrSwap ||
+		c.ExpectedDecision.AllowStartBackend == nil || *c.ExpectedDecision.AllowStartBackend ||
+		c.ExpectedDecision.RetryStage != nil {
+		t.Error("installerIncompleteBlocksTakeover must forbid backup/swap and backend start when install incomplete")
 	}
 	if d := suite.Cases["failedSwapRollback"].ExpectedDecision; d.RetryStage == nil || *d.RetryStage != "rolling_back" || d.RecordSkippedCommit == "" {
 		t.Errorf("failedSwapRollback invariants failed: %+v", d)
