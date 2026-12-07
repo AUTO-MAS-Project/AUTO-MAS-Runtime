@@ -7,3 +7,8 @@ go.sum text eol=lf
 *.md text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+*.json text eol=lf
+
+# T01 跨仓共享契约夹具：原生锁保留原始字节（禁换行转换），JSON 固定 LF
+testdata/handoff/*.lock -text -eol
+testdata/handoff/*.json text eol=lf
