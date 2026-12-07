@@ -27,7 +27,7 @@ type StateFiles struct {
 	identity DirectoryIdentity
 	owner    *stateFileOwner
 	closed   bool
-	trace    func(string) // 仅供同包测试采集单次操作的锁时间线，由 mu 保护。
+	trace    func(string) // 仅供同包测试观测单次操作的锁与持久化阶段，由 mu 保护。
 }
 
 // NewStateFiles 准备 state 目录并固定其物理身份，不跟随任何目录链接。
@@ -269,7 +269,7 @@ func (f *StateFiles) WriteAtomic(ctx context.Context, kind StateFileKind, data [
 	if err != nil {
 		return WriteAtomicResult{}, err
 	}
-	applied, writeErr := replaceDarwin(ctx, directory, name, data)
+	applied, writeErr := replaceDarwin(ctx, directory, name, data, f.traceState)
 	f.traceState("write-finished")
 	closeErr := closeDarwinStateDirectory(directory)
 	f.traceState("released")
@@ -309,7 +309,11 @@ func (f *StateFiles) RemoveTransactionIfUnchanged(ctx context.Context, snapshot 
 	}
 	applied := err == nil
 	if applied {
+		f.traceState("unlinked")
 		err = directory.file.Sync()
+		if err == nil {
+			f.traceState("remove-synced")
+		}
 	}
 	err = errors.Join(err, closeDarwinStateDirectory(directory))
 	return StateRemoveResult{MutationApplied: applied, RecoveryRequired: applied && err != nil}, err

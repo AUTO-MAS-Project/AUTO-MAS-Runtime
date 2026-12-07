@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -60,18 +61,40 @@ type lockArtifactEntry struct {
 	Size int64  `toml:"size"`
 }
 
+type wheelTarget struct {
+	goos, goarch                 string
+	macOS                        macOSVersion
+	kernelRelease, kernelVersion string
+}
+
+type macOSVersion struct {
+	major, minor uint16
+}
+
 // PlanLock 解析锁文本，从根项目（source 为 virtual / editable "."）的 dependencies 出发，
 // 按 marker 求值收集可达包，并为每个包选出本平台制品。
 func PlanLock(lock string, pythonVersion PythonVersion) (LockPlan, error) {
-	return planLockFor(lock, pythonVersion, runtime.GOOS, runtime.GOARCH)
+	target := wheelTarget{goos: runtime.GOOS, goarch: runtime.GOARCH}
+	if target.goos == "darwin" {
+		native, err := hostMacOSWheelTarget()
+		if err != nil {
+			return LockPlan{}, fmt.Errorf("%w: read macos target: %w", errLockPlan, err)
+		}
+		target = native
+	}
+	return planLockFor(lock, pythonVersion, target)
 }
 
-func planLockFor(lock string, pythonVersion PythonVersion, goos, goarch string) (LockPlan, error) {
+func planLockFor(lock string, pythonVersion PythonVersion, target wheelTarget) (LockPlan, error) {
+	if target.goos == "darwin" && target.macOS.major == 0 {
+		return LockPlan{}, fmt.Errorf("%w: macos version is unavailable", errLockPlan)
+	}
 	var document lockDocument
 	if _, err := toml.Decode(lock, &document); err != nil {
 		return LockPlan{}, fmt.Errorf("%w: %w", errLockPlan, err)
 	}
 	packages := make(map[string]*lockPackage, len(document.Packages))
+	duplicateNames := make(map[string]struct{})
 	var root *lockPackage
 	for index := range document.Packages {
 		entry := &document.Packages[index]
@@ -85,18 +108,28 @@ func planLockFor(lock string, pythonVersion PythonVersion, goos, goarch string) 
 			root = entry
 			continue
 		}
-		// 同名多版本（不同分叉）在本平台锁里不会出现；出现时保留第一个，方向仍是高估。
 		if _, exists := packages[entry.Name]; !exists {
 			packages[entry.Name] = entry
+		} else if target.goos == "darwin" {
+			duplicateNames[entry.Name] = struct{}{}
 		}
 	}
 	if root == nil {
 		return LockPlan{}, fmt.Errorf("%w: root package is missing", errLockPlan)
 	}
 
-	env := targetMarkerEnvironment(pythonVersion, goos, goarch)
+	env := targetMarkerEnvironment(pythonVersion, target.goos, target.goarch)
+	if target.kernelRelease != "" {
+		env.values["platform_release"] = target.kernelRelease
+	}
+	if target.kernelVersion != "" {
+		env.values["platform_version"] = target.kernelVersion
+	}
 	walker := &lockWalker{packages: packages, env: env, visited: make(map[string]map[string]struct{})}
 	walker.visit(root, "", root.Dependencies)
+	if target.goos == "darwin" && walker.skipped > 0 {
+		return LockPlan{}, fmt.Errorf("%w: unresolved macos dependency markers", errLockPlan)
+	}
 
 	plan := LockPlan{Skipped: walker.skipped}
 	names := make([]string, 0, len(walker.reached))
@@ -105,12 +138,18 @@ func planLockFor(lock string, pythonVersion PythonVersion, goos, goarch string) 
 	}
 	sort.Strings(names)
 	for _, name := range names {
+		if _, duplicate := duplicateNames[name]; duplicate {
+			return LockPlan{}, fmt.Errorf("%w: unresolved macos package revision for %s", errLockPlan, name)
+		}
 		entry := packages[name]
-		artifact, ok, err := selectArtifactFor(entry, pythonVersion, goos, goarch)
+		artifact, ok, err := selectArtifactFor(entry, pythonVersion, target)
 		if err != nil {
 			return LockPlan{}, err
 		}
 		if !ok {
+			if target.goos == "darwin" && len(entry.Wheels) != 0 {
+				return LockPlan{}, fmt.Errorf("%w: no compatible macos artifact for %s", errLockPlan, name)
+			}
 			continue
 		}
 		plan.Items = append(plan.Items, artifact)
@@ -184,20 +223,23 @@ func (w *lockWalker) visit(from *lockPackage, extra string, edges []lockDependen
 	}
 }
 
-// selectArtifact 按增补 2 C18 第 3 条选制品：cp312 > abi3 > py3 的 win_amd64 wheel，其次 none-any，都没有取 sdist。
-func selectArtifact(entry *lockPackage, pythonVersion PythonVersion) (LockArtifact, bool, error) {
-	return selectArtifactFor(entry, pythonVersion, runtime.GOOS, runtime.GOARCH)
-}
-func selectArtifactFor(entry *lockPackage, pythonVersion PythonVersion, goos, goarch string) (LockArtifact, bool, error) {
+func selectArtifactFor(entry *lockPackage, pythonVersion PythonVersion, target wheelTarget) (LockArtifact, bool, error) {
 	bestScore := 0
 	var best *lockArtifactEntry
+	tied := false
 	for index := range entry.Wheels {
 		wheel := &entry.Wheels[index]
-		score := wheelScoreFor(artifactFileName(wheel.URL), pythonVersion, goos, goarch)
+		score := wheelScoreFor(artifactFileName(wheel.URL), pythonVersion, target)
 		if score > bestScore {
 			bestScore = score
 			best = wheel
+			tied = false
+		} else if score == bestScore && score > 0 && *wheel != *best {
+			tied = true
 		}
+	}
+	if target.goos == "darwin" && tied {
+		return LockArtifact{}, false, fmt.Errorf("%w: ambiguous macos wheel for %s", errLockPlan, entry.Name)
 	}
 	if best == nil {
 		if entry.Sdist == nil || entry.Sdist.URL == "" {
@@ -219,11 +261,7 @@ func artifactFileName(rawURL string) string {
 	return rawURL
 }
 
-// wheelScore 给 wheel 文件名打分，0 表示与 Windows x64 CPython 不兼容。
-func wheelScore(fileName string, pythonVersion PythonVersion) int {
-	return wheelScoreFor(fileName, pythonVersion, runtime.GOOS, runtime.GOARCH)
-}
-func wheelScoreFor(fileName string, pythonVersion PythonVersion, goos, goarch string) int {
+func wheelScoreFor(fileName string, pythonVersion PythonVersion, target wheelTarget) int {
 	if !strings.HasSuffix(fileName, ".whl") {
 		return 0
 	}
@@ -239,11 +277,13 @@ func wheelScoreFor(fileName string, pythonVersion PythonVersion, goos, goarch st
 	for _, tag := range platformTags {
 		switch tag {
 		case "win_amd64":
-			if goos == "windows" && goarch == "amd64" {
+			if target.goos == "windows" && target.goarch == "amd64" {
 				platformScore = max(platformScore, 2)
 			}
 		default:
-			if targetWheelPlatform(tag, goos, goarch) {
+			if target.goos == "linux" {
+				platformScore = max(platformScore, linuxWheelPlatformScore(tag, target.goarch))
+			} else if target.goos == "darwin" && matchesMacOSWheel(tag, target) {
 				platformScore = max(platformScore, 2)
 			}
 		case "any":
@@ -285,6 +325,9 @@ func wheelScoreFor(fileName string, pythonVersion PythonVersion, goos, goarch st
 	if pythonScore == 0 {
 		return 0
 	}
+	if target.goos == "linux" {
+		return abiScore*10000 + pythonScore*1000 + platformScore
+	}
 	return platformScore*100 + abiScore*10 + pythonScore
 }
 
@@ -323,20 +366,81 @@ func toLockArtifact(name string, entry *lockArtifactEntry) (LockArtifact, error)
 	}, nil
 }
 
-func targetWheelPlatform(tag, goos, goarch string) bool {
+// linuxWheelPlatformScore 使用本轮唯一支持的 Ubuntu 24.04 glibc 2.39 基线。
+// 兼容标签按 glibc 下限从高到低排序，原生 linux 标签排在 manylinux 之后。
+func linuxWheelPlatformScore(tag, goarch string) int {
 	arch := "x86_64"
+	minimum := 5
 	if goarch == "arm64" {
 		arch = "aarch64"
+		minimum = 17
+	} else if goarch != "amd64" {
+		return 0
 	}
-	if goos == "linux" {
-		return strings.HasPrefix(tag, "manylinux_") && strings.HasSuffix(tag, "_"+arch) || tag == "linux_"+arch || strings.HasPrefix(tag, "manylinux2014_") && strings.HasSuffix(tag, "_"+arch) || goarch == "amd64" && (tag == "manylinux1_x86_64" || tag == "manylinux2010_x86_64")
+	if tag == "linux_"+arch {
+		return 2
 	}
-	if goos == "darwin" {
-		arch = "x86_64"
-		if goarch == "arm64" {
-			arch = "arm64"
+	if !strings.HasSuffix(tag, "_"+arch) {
+		return 0
+	}
+	base := strings.TrimSuffix(tag, "_"+arch)
+	minor := 0
+	switch base {
+	case "manylinux1":
+		if goarch == "amd64" {
+			minor = 5
 		}
-		return strings.HasPrefix(tag, "macosx_") && (strings.HasSuffix(tag, "_"+arch) || strings.HasSuffix(tag, "_universal2"))
+	case "manylinux2010":
+		if goarch == "amd64" {
+			minor = 12
+		}
+	case "manylinux2014":
+		minor = 17
+	default:
+		parts := strings.Split(strings.TrimPrefix(base, "manylinux_"), "_")
+		if !strings.HasPrefix(base, "manylinux_") || len(parts) != 2 || parts[0] != "2" {
+			return 0
+		}
+		parsed, err := strconv.Atoi(parts[1])
+		if err != nil {
+			return 0
+		}
+		minor = parsed
+	}
+	if minor < minimum || minor > 39 {
+		return 0
+	}
+	return 100 + minor
+}
+
+func matchesMacOSWheel(tag string, target wheelTarget) bool {
+	parts := strings.SplitN(tag, "_", 4)
+	if len(parts) != 4 || parts[0] != "macosx" {
+		return false
+	}
+	minimum := parseMacOSVersion(parts[1], parts[2])
+	if minimum.major < 10 || minimum.major > target.macOS.major ||
+		minimum.major >= 11 && minimum.minor != 0 ||
+		minimum.major == target.macOS.major && minimum.minor > target.macOS.minor {
+		return false
+	}
+	switch target.goarch {
+	case "arm64":
+		return parts[3] == "universal2" || minimum.major >= 11 && parts[3] == "arm64"
+	case "amd64":
+		switch parts[3] {
+		case "x86_64", "universal2", "intel", "universal", "fat3", "fat64":
+			return true
+		}
 	}
 	return false
+}
+
+func parseMacOSVersion(majorPart, minorPart string) macOSVersion {
+	major, majorErr := strconv.ParseUint(majorPart, 10, 16)
+	minor, minorErr := strconv.ParseUint(minorPart, 10, 16)
+	if majorErr != nil || minorErr != nil {
+		return macOSVersion{}
+	}
+	return macOSVersion{major: uint16(major), minor: uint16(minor)}
 }

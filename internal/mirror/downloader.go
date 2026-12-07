@@ -71,6 +71,8 @@ type DownloadProgress struct {
 	Percent  float64
 	// Source 是本次尝试的源 key，由轮换调用方在转发前填入；下载器自身不知道源。
 	Source string
+	// FileName 是轮换调用方转发进度时附带的制品文件名。
+	FileName string
 }
 
 // ProgressFunc 同步接收单调下载进度。

@@ -24,6 +24,11 @@ type Artifact struct {
 	SHA256  string
 }
 
+// ReleasePath 返回镜像根地址下用于测速和下载的制品路径。
+func (a Artifact) ReleasePath() string {
+	return a.Version + "/" + a.Name
+}
+
 // WindowsX64ArtifactSpec 返回 Windows x64 的防御性制品描述。
 func WindowsX64ArtifactSpec() Artifact {
 	return Artifact{

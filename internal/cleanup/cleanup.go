@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -125,6 +126,7 @@ type resolvedItem struct {
 	status  ItemStatus
 	message string
 	details map[string]any
+	outcome repoUpdateOutcome
 }
 
 // newDeleteItem 构造一条待删除目标。
@@ -174,7 +176,7 @@ func newFailedItem(id, message string) planItem {
 // cleanupReason 是本命令写入删除审计的固定原因标识。
 const cleanupReason = "cleanup"
 
-// Run 获取 mutation 锁后执行清理计划。
+// Run 在 mutation 锁内执行删除；Darwin 可只读报告没有可删除目标的无事务遗留目录。
 // 任一条目失败时命令返回 GIT_REPO_CLEANUP_FAILED，details 保留完整副作用报告。
 func (s *Service) Run(ctx context.Context, emitter *protocol.Emitter) (report Report, err error) {
 	if err := ctx.Err(); err != nil {
@@ -182,6 +184,11 @@ func (s *Service) Run(ctx context.Context, emitter *protocol.Emitter) (report Re
 	}
 	if err := s.requireAppRoot(); err != nil {
 		return Report{}, err
+	}
+	if runtime.GOOS == "darwin" {
+		if plan := s.readOnlyOrphanPlan(ctx, emitter.OperationID()); plan != nil {
+			return s.executePlan(ctx, emitter, nil, plan)
+		}
 	}
 	set, err := lock.NewSet(ctx, s.layout)
 	if err != nil {
@@ -208,11 +215,15 @@ func (s *Service) Run(ctx context.Context, emitter *protocol.Emitter) (report Re
 	if err != nil {
 		return Report{}, mapOperationError(err, protocol.CodeGitRepoCleanupFailed, "无法初始化安全删除能力")
 	}
-	plan, err := s.buildPlan(ctx, emitter.OperationID())
+	plan, err := s.buildPlan(ctx, emitter.OperationID(), true)
 	if err != nil {
 		return Report{}, mapOperationError(err, protocol.CodeGitRepoCleanupFailed, "无法生成清理计划")
 	}
-	report = Report{Items: make([]Item, 0, len(plan))}
+	return s.executePlan(ctx, emitter, operator, plan)
+}
+
+func (s *Service) executePlan(ctx context.Context, emitter *protocol.Emitter, operator *filesystem.Operator, plan []planItem) (Report, error) {
+	report := Report{Items: make([]Item, 0, len(plan))}
 	for _, entry := range plan {
 		if err := ctx.Err(); err != nil {
 			report.Summary = summarize(report.Items)
@@ -275,7 +286,43 @@ func newInvalidAppRootError(message string, cause error) error {
 	)
 }
 
-func (s *Service) buildPlan(ctx context.Context, cleanupOperationID string) ([]planItem, error) {
+// readOnlyOrphanPlan 仅产生 skipped/failed 条目。首次获取 Darwin 锁会创建状态目录，
+// 因此在确认只有无事务的遗留目录时可直接报告；任何不确定的现场交由持锁路径复查。
+func (s *Service) readOnlyOrphanPlan(ctx context.Context, operationID string) []planItem {
+	stateDirectory, err := filesystem.InspectManagedDirectory(ctx, s.layout, s.layout.StateDir())
+	if err != nil || stateDirectory.Exists {
+		return nil
+	}
+	plan, err := s.buildPlan(ctx, operationID, false)
+	if err != nil {
+		return nil
+	}
+	hasOrphan := false
+	for i, entry := range plan {
+		if entry.resolved != nil {
+			hasOrphan = hasOrphan || entry.resolved.outcome == outcomeNoTransaction
+			continue
+		}
+		inspection, err := filesystem.InspectManagedDirectory(ctx, s.layout, entry.target)
+		if err != nil || inspection.Exists {
+			return nil
+		}
+		plan[i] = newResolvedItem(entry.id, ItemSkipped, "目标不存在", map[string]any{})
+	}
+	if !hasOrphan {
+		return nil
+	}
+	if _, err := filesystem.New(ctx, s.layout, s.auditor); err != nil {
+		return nil
+	}
+	stateDirectory, err = filesystem.InspectManagedDirectory(ctx, s.layout, s.layout.StateDir())
+	if err != nil || stateDirectory.Exists {
+		return nil
+	}
+	return plan
+}
+
+func (s *Service) buildPlan(ctx context.Context, cleanupOperationID string, inspectTransactions bool) ([]planItem, error) {
 	items := []planItem{
 		newDeleteItem("uv-cache", filesystem.DeleteUVCache, s.layout.UVCacheDir(), cleanupOperationID),
 		newDeleteItem("download-temp", filesystem.DeleteDownloadTemporary, s.layout.DownloadCacheDir(), cleanupOperationID),
@@ -286,7 +333,7 @@ func (s *Service) buildPlan(ctx context.Context, cleanupOperationID string) ([]p
 		return nil, err
 	}
 	items = append(items, pythonItems...)
-	updateItems, err := s.enumerateRepoUpdates(ctx)
+	updateItems, err := s.enumerateRepoUpdates(ctx, inspectTransactions)
 	if err != nil {
 		return nil, err
 	}
@@ -467,7 +514,7 @@ func (s *Service) enumeratePythonCaches(ctx context.Context, cleanupOperationID 
 }
 
 // enumerateRepoUpdates 枚举 app-root 下的 repo.update-* 目录并做状态身份匹配。
-func (s *Service) enumerateRepoUpdates(ctx context.Context) ([]planItem, error) {
+func (s *Service) enumerateRepoUpdates(ctx context.Context, inspectTransactions bool) ([]planItem, error) {
 	entries, err := os.ReadDir(s.layout.AppRoot())
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -526,9 +573,14 @@ func (s *Service) enumerateRepoUpdates(ctx context.Context) ([]planItem, error) 
 			continue
 		}
 		id := "repo-update-" + operationID
-		cleanable, outcome, err := s.classifyRepoUpdate(ctx, operationID)
+		var cleanable bool
+		var classifyErr error
+		outcome := outcomeNoTransaction
+		if inspectTransactions {
+			cleanable, outcome, classifyErr = s.classifyRepoUpdate(ctx, operationID)
+		}
 		switch {
-		case err != nil:
+		case classifyErr != nil:
 			items = append(items, newFailedItem(id, "状态校验失败"))
 		case cleanable:
 			items = append(items, newDeleteItemWithIdentity(
@@ -541,7 +593,9 @@ func (s *Service) enumerateRepoUpdates(ctx context.Context) ([]planItem, error) 
 		case outcome == outcomeActive:
 			items = append(items, newResolvedItem(id, ItemSkipped, "更新仍在进行", nil))
 		default:
-			items = append(items, newFailedItem(id, messageForRepoUpdateOutcome(outcome)))
+			item := newFailedItem(id, messageForRepoUpdateOutcome(outcome))
+			item.resolved.outcome = outcome
+			items = append(items, item)
 		}
 	}
 	return items, nil

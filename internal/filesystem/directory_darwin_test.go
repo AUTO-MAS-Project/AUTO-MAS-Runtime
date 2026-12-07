@@ -178,6 +178,47 @@ func TestDarwinDirectory_RejectsCrossDeviceBeforeCreate(t *testing.T) {
 	}
 }
 
+func TestDarwinDirectory_RejectsMountedVolumeBeforeCreate(t *testing.T) {
+	mountPath := os.Getenv("AUTO_MAS_TEST_APFS_MOUNT")
+	if mountPath == "" {
+		t.Skip("dedicated APFS fixture is not mounted")
+	}
+	if !filepath.IsAbs(mountPath) {
+		t.Fatalf("fixture mount path = %q, want absolute path", mountPath)
+	}
+	root := filepath.Dir(mountPath)
+	var parentFS, mountedFS unix.Statfs_t
+	if err := unix.Statfs(root, &parentFS); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Statfs(mountPath, &mountedFS); err != nil {
+		t.Fatal(err)
+	}
+	if parentFS.Fsid == mountedFS.Fsid {
+		t.Fatal("fixture and parent are on the same filesystem")
+	}
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(mountPath, "尚未创建", "café")
+	if _, err := os.Lstat(filepath.Dir(target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture destination before prepare = %v, want absent", err)
+	}
+	lease, err := PrepareManagedDirectory(t.Context(), layout, target)
+	if lease != nil {
+		if closeErr := lease.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}
+	if !errors.Is(err, ErrIdentityChanged) || lease != nil {
+		t.Fatalf("PrepareManagedDirectory(cross-volume) = %v, %v, want ErrIdentityChanged", lease, err)
+	}
+	if _, err := os.Lstat(filepath.Dir(target)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture destination after prepare = %v, want absent", err)
+	}
+}
+
 func TestDarwinDirectory_CancellationAndIdentity(t *testing.T) {
 	layout := darwinTestLayout(t)
 	path := filepath.Join(layout.AppRoot(), "managed")

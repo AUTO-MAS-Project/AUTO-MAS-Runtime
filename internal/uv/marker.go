@@ -7,10 +7,7 @@ import (
 	"strings"
 )
 
-// markerEnvironment 是求值 PEP 508 marker 时的固定环境。
-//
-// 规划器只服务 Windows x64 CPython 的进度总量估算（增补 2 C18 第 3 条），
-// 因此环境写死，不从宿主机读取任何值。
+// markerEnvironment 保存目标 CPython 的 PEP 508 marker 值。
 type markerEnvironment struct {
 	values map[string]string
 }
@@ -34,7 +31,7 @@ func windowsMarkerEnvironment(version PythonVersion) markerEnvironment {
 	}}
 }
 
-// nativeMarkerEnvironment 使用当前原生平台规划受管 CPython 制品。
+// targetMarkerEnvironment 提供目标平台的已知 marker 值。
 func targetMarkerEnvironment(version PythonVersion, goos, goarch string) markerEnvironment {
 	e := windowsMarkerEnvironment(version)
 	if goos == "windows" {

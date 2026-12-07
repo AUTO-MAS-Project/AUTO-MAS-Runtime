@@ -90,7 +90,7 @@ func (o *Operator) RemoveTree(ctx context.Context, r DeleteRequest) (DeleteResul
 			filepath.Base(r.Target),
 			id,
 			c.ids[len(c.ids)-1].volumeSerial,
-			r.Kind == DeleteUVCache,
+			r.Kind == DeleteUVCache || r.Kind == DeleteManagedVenv || r.Kind == DeleteManagedPython,
 			func() error { return c.verify(ctx) },
 		)
 	}
@@ -142,13 +142,13 @@ func removePOSIXTree(
 	}
 	mode := id.attributes & unix.S_IFMT
 	if mode == unix.S_IFREG {
-		if id.numberOfLinks != 1 {
+		if id.numberOfLinks != 1 && !removeLeafLinks {
 			return ErrUnsafeHardLink
 		}
 		return unix.Unlinkat(int(parent.Fd()), name, 0)
 	}
 	if mode == unix.S_IFLNK && removeLeafLinks {
-		// uv 缓存用链接引用 archive；只删除已核验链接本身，目标永不进入遍历。
+		// 工具缓存与受管环境含共享链接；只删除条目本身，目标永不进入遍历。
 		return unix.Unlinkat(int(parent.Fd()), name, 0)
 	}
 	if mode != unix.S_IFDIR {

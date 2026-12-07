@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 
 	"golang.org/x/sys/unix"
@@ -17,10 +18,11 @@ const (
 )
 
 type darwinTreeProof struct {
-	name      string
-	identity  DirectoryIdentity
-	directory bool
-	children  []darwinTreeProof
+	name       string
+	identity   DirectoryIdentity
+	directory  bool
+	linkTarget string
+	children   []darwinTreeProof
 }
 
 type darwinRemoval struct {
@@ -28,7 +30,9 @@ type darwinRemoval struct {
 	rootRemoved bool
 }
 
-func scanDarwinTree(ctx context.Context, directory *darwinDirectory, depth int, count *int) (proof darwinTreeProof, resultErr error) {
+type darwinLinkAuthorizer func(context.Context, *darwinDirectory, string, string) error
+
+func scanDarwinTree(ctx context.Context, directory *darwinDirectory, depth int, count *int, authorizeLink darwinLinkAuthorizer) (proof darwinTreeProof, resultErr error) {
 	if depth > maxDarwinTreeDepth || *count > maxDarwinTreeEntries {
 		return darwinTreeProof{}, fmt.Errorf("%w: directory scan exceeds validated limits", ErrIdentityChanged)
 	}
@@ -52,7 +56,7 @@ func scanDarwinTree(ctx context.Context, directory *darwinDirectory, depth int, 
 			if *count > maxDarwinTreeEntries {
 				return darwinTreeProof{}, fmt.Errorf("%w: directory scan exceeds validated limits", ErrIdentityChanged)
 			}
-			childProof, err := scanDarwinEntry(ctx, directory, entry.Name(), depth, count)
+			childProof, err := scanDarwinEntry(ctx, directory, entry.Name(), depth, count, authorizeLink)
 			if err != nil {
 				return darwinTreeProof{}, err
 			}
@@ -66,7 +70,7 @@ func scanDarwinTree(ctx context.Context, directory *darwinDirectory, depth int, 
 	return proof, nil
 }
 
-func scanDarwinEntry(ctx context.Context, directory *darwinDirectory, name string, depth int, count *int) (darwinTreeProof, error) {
+func scanDarwinEntry(ctx context.Context, directory *darwinDirectory, name string, depth int, count *int, authorizeLink darwinLinkAuthorizer) (darwinTreeProof, error) {
 	if err := ctx.Err(); err != nil {
 		return darwinTreeProof{}, err
 	}
@@ -77,6 +81,16 @@ func scanDarwinEntry(ctx context.Context, directory *darwinDirectory, name strin
 	identity := darwinIdentity(stat)
 	if identity.volumeSerial != directory.identity.volumeSerial {
 		return darwinTreeProof{}, ErrIdentityChanged
+	}
+	if stat.Mode&unix.S_IFMT == unix.S_IFLNK && authorizeLink != nil && stat.Nlink == 1 {
+		target, err := readDarwinLink(directory, name)
+		if err != nil {
+			return darwinTreeProof{}, err
+		}
+		if err := authorizeLink(ctx, directory, name, target); err != nil {
+			return darwinTreeProof{}, err
+		}
+		return darwinTreeProof{name: name, identity: identity, linkTarget: target}, nil
 	}
 	if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
 		if err := validateDarwinOrdinaryFile(stat); err != nil {
@@ -91,7 +105,7 @@ func scanDarwinEntry(ctx context.Context, directory *darwinDirectory, name strin
 	if !identity.Equal(&child.identity) {
 		return darwinTreeProof{}, errors.Join(ErrIdentityChanged, child.file.Close())
 	}
-	proof, scanErr := scanDarwinTree(ctx, child, depth+1, count)
+	proof, scanErr := scanDarwinTree(ctx, child, depth+1, count, authorizeLink)
 	proof.name = name
 	return proof, joinOperationCleanup(scanErr, child.file.Close())
 }
@@ -133,6 +147,13 @@ func removeDarwinChildren(ctx context.Context, directory *darwinDirectory, proof
 			}
 			continue
 		}
+		if childProof.linkTarget != "" {
+			if err := removeDarwinLink(directory, childProof); err != nil {
+				return err
+			}
+			state.count++
+			continue
+		}
 		file, identity, err := directory.openFile(ctx, childProof.name, os.O_RDONLY, 0)
 		if err != nil {
 			return err
@@ -155,4 +176,35 @@ func removeDarwinChildren(ctx context.Context, directory *darwinDirectory, proof
 		}
 	}
 	return nil
+}
+
+func readDarwinLink(directory *darwinDirectory, name string) (string, error) {
+	var buffer [unix.PathMax]byte
+	length, err := unix.Readlinkat(int(directory.file.Fd()), name, buffer[:])
+	if err != nil {
+		return "", err
+	}
+	if length == 0 || length >= len(buffer) {
+		return "", unsafeDarwinLink(filepath.Join(directory.path, name))
+	}
+	return string(buffer[:length]), nil
+}
+
+func removeDarwinLink(directory *darwinDirectory, proof darwinTreeProof) error {
+	var stat unix.Stat_t
+	if err := unix.Fstatat(int(directory.file.Fd()), proof.name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	actual := darwinIdentity(stat)
+	if stat.Mode&unix.S_IFMT != unix.S_IFLNK || !proof.identity.Equal(&actual) {
+		return ErrIdentityChanged
+	}
+	target, err := readDarwinLink(directory, proof.name)
+	if err != nil {
+		return err
+	}
+	if target != proof.linkTarget {
+		return ErrIdentityChanged
+	}
+	return unix.Unlinkat(int(directory.file.Fd()), proof.name, 0)
 }

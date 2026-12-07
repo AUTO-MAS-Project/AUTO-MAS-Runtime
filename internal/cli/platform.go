@@ -2,19 +2,19 @@ package cli
 
 import "github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 
-// platformCommandError 在原生安全机制通过前关闭未实现的命令，必须先于业务工厂运行。
+// platformCommandError 在调用业务工厂前检查平台与该命令的能力边界。
 func platformCommandError(goos, goarch, command string, stage protocol.Stage) error {
 	if goos == "windows" || goos == "linux" || command == "version" {
 		return nil
 	}
-	if goos == "darwin" {
+	if goos == "darwin" && (goarch == "arm64" || goarch == "amd64") {
 		switch command {
 		case "workspace check":
 			return nil
-		case "environment ensure", "backend supervise development":
-			if goarch == "arm64" {
-				return nil
-			}
+		case "doctor", "workspace check --remote", "workspace stage", "workspace sync",
+			"environment check", "environment ensure", "environment repair", "backend supervise", "backend supervise development",
+			"dependencies check", "dependencies sync", "dependencies rebuild", "bootstrap", "repair", "cleanup":
+			return nil
 		}
 	}
 	return &commandError{

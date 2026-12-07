@@ -17,10 +17,16 @@ import (
 
 func TestPOSIXBootstrap_RoundTrip(t *testing.T) {
 	layout := newUVTestLayout(t)
+	fixture := t.TempDir()
+	executableFixture := buildFakeUV(t, fixture)
+	t.Setenv("FAKE_UV_CONFIG", writeFakeUVConfig(t, fixture, map[string]any{"stdout": []string{"uv " + FixedVersion}}))
+	payload, err := os.ReadFile(executableFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var buffer bytes.Buffer
 	compressed := gzip.NewWriter(&buffer)
 	archive := tar.NewWriter(compressed)
-	payload := []byte("#!/bin/sh\nprintf 'uv " + FixedVersion + "\\n'\n")
 	if err := archive.WriteHeader(&tar.Header{Name: "uv-fixture/uv", Mode: 0700, Size: int64(len(payload)), Typeflag: tar.TypeReg}); err != nil {
 		t.Fatal(err)
 	}

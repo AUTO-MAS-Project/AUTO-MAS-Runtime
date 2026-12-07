@@ -19,6 +19,9 @@ func TestMacOSWorkflow_PrototypeBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if !strings.Contains(source, "on:\n  push:\n    branches: [codex/macos-arm64, fix/macos-arm64-native-followup]") {
+		t.Error("both existing macOS branches must run the native APFS workflow on push")
+	}
 	for _, required := range []string{"permissions:\n  contents: read", "runner: macos-15", "runner: macos-26", "MACOSX_DEPLOYMENT_TARGET: \"15.0\"", "shell: pwsh", "AUTO_MAS_TELEMETRY: disabled", "persist-credentials: false", "MACOSX_DEPLOYMENT_TARGET", "uname -m", "sw_vers -productVersion", "go build -buildvcs=false", "go test -race", "-count=100", "TestExecute_PlatformBoundary", "TestLayout_POSIXIdentity", "TestPOSIXState_", "TestSystemPIDProbe_POSIX", "-fs 'Case-sensitive APFS'", "hdiutil detach", "if ($LASTEXITCODE -ne 0)", "if: always()", "if: ${{ !cancelled() && steps.platform.outcome == 'success' }}"} {
 		if !strings.Contains(source, required) {
 			t.Errorf("missing workflow boundary %q", required)
@@ -34,6 +37,15 @@ func TestMacOSWorkflow_PrototypeBoundary(t *testing.T) {
 	launchdStep := strings.Index(source, "name: Run launchd mechanism probes")
 	if directoryStep < 0 || sensitiveStep <= directoryStep || launchdStep <= sensitiveStep {
 		t.Fatal("filesystem evidence must run before launchd probes")
+	}
+	for _, required := range []string{
+		"TestRecovery_(AlphaStaged|StagedSameVersion)SwapWindows",
+		"TestCleanup_(NoTransactionDoesNotCreateRuntimeState|PartialFailureReportsSideEffects|RemovesUVCacheArchiveLinksWithoutFollowingTargets|BackendRunningConflict|MutationLockConflict)",
+		"TestPOSIXProcess_(HostDeath|GuardianDeathFailsClosed)",
+	} {
+		if count := strings.Count(source, required); count != 2 {
+			t.Errorf("workflow occurrences of %q = %d, want one per APFS variant", required, count)
+		}
 	}
 }
 
@@ -72,5 +84,27 @@ func TestMacOSWorkflow_MatchesWindowsToolchain(t *testing.T) {
 	}
 	if macOSVersion[1] != windowsVersion[1] {
 		t.Fatalf("go-version = %q, want %q to match Windows CI", macOSVersion[1], windowsVersion[1])
+	}
+}
+
+func TestMacOSWorkflow_RequiresFaultPassCounts(t *testing.T) {
+	path := filepath.Join(repositoryRoot(t), ".github", "workflows", "macos-prototype.yml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.ReplaceAll(string(data), "\r\n", "\n")
+	for _, artifact := range []string{
+		"filesystem-capabilities", "rooted-git", "lock-capabilities", "cleanup-capabilities", "launchd-production",
+		"apfs-sensitive-capabilities", "apfs-sensitive-rooted-git", "apfs-sensitive-locks",
+		"apfs-sensitive-cleanup", "apfs-sensitive-launchd-production",
+	} {
+		gate := "bash scripts/check-go-test-passes.sh artifacts/" + artifact + ".txt 100 Test"
+		_, after, ok := strings.Cut(source, gate)
+		_, after, hasNewline := strings.Cut(after, "\n")
+		want := "if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in " + artifact + ".txt' }"
+		if !ok || !hasNewline || !strings.HasPrefix(strings.TrimLeft(after, " "), want+"\n") {
+			t.Errorf("missing enforced per-test pass count gate for %s", artifact)
+		}
 	}
 }

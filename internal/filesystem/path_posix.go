@@ -102,6 +102,10 @@ type posixChain struct {
 }
 
 func openPOSIXDirectory(ctx context.Context, path string, create bool) (*posixChain, error) {
+	return openPOSIXDirectoryWithin(ctx, path, create, "")
+}
+
+func openPOSIXDirectoryWithin(ctx context.Context, path string, create bool, managedRoot string) (*posixChain, error) {
 	if ctx == nil {
 		return nil, ErrInvalidArgument
 	}
@@ -144,6 +148,12 @@ func openPOSIXDirectory(ctx context.Context, path string, create bool) (*posixCh
 		if err != nil {
 			return nil, errors.Join(err, f.Close(), c.close())
 		}
+		if managedRoot != "" {
+			depth := len(strings.Split(strings.Trim(managedRoot, "/"), "/"))
+			if len(c.names) >= depth && id.volumeSerial != c.ids[depth].volumeSerial {
+				return nil, errors.Join(&Error{code: protocol.CodePathOutsideManagedRoot, Operation: "open-managed-directory", Path: path, Err: unix.EXDEV}, f.Close(), c.close())
+			}
+		}
 		c.files = append(c.files, f)
 		c.ids = append(c.ids, id)
 		c.names = append(c.names, name)
@@ -178,7 +188,7 @@ func managedPOSIX(ctx context.Context, layout *config.Layout, path string, creat
 	if ctx == nil || layout == nil || !filepath.IsAbs(path) || !within(layout.AppRoot(), filepath.Clean(path)) {
 		return nil, ErrInvalidArgument
 	}
-	return openPOSIXDirectory(ctx, path, create)
+	return openPOSIXDirectoryWithin(ctx, path, create, layout.AppRoot())
 }
 
 // InspectManagedDirectory 拒绝目录链符号链接，并返回设备与 inode 身份。

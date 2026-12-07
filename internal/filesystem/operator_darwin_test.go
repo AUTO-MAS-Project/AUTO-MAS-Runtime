@@ -2,9 +2,12 @@ package filesystem
 
 import (
 	"context"
+	"debug/macho"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -166,6 +169,89 @@ func TestDarwinOperator_UnsafeTreeIsPreserved(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
+	for _, scenario := range []string{"uv layout", "other architecture", "outside target", "unexpected link", "dangling target"} {
+		t.Run(scenario, func(t *testing.T) {
+			layout := darwinTestLayout(t)
+			base := filepath.Join(layout.PythonDir(), "cpython-3.12.13-macos-aarch64-none", "bin", "python3.12")
+			bin := filepath.Join(layout.VenvDir(), "bin")
+			for _, directory := range []string{filepath.Dir(base), bin} {
+				if err := os.MkdirAll(directory, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			content := darwinInterpreterFixture(scenario == "other architecture")
+			if err := os.WriteFile(base, content, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			target := base
+			if scenario == "outside target" {
+				target = filepath.Join(t.TempDir(), "foreign")
+				if err := os.WriteFile(target, []byte("foreign"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "dangling target" {
+				target = filepath.Join(layout.PythonDir(), "cpython-3.12.13-macos-aarch64-missing", "bin", "python3.12")
+			}
+			for name, destination := range map[string]string{"python": target, "python3": "python", "python3.12": "python"} {
+				if err := os.Symlink(destination, filepath.Join(bin, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "unexpected link" {
+				if err := os.Symlink(base, filepath.Join(bin, "arbitrary")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			probeErr := ValidateManagedVenvPython(t.Context(), layout, filepath.Join(bin, "python"))
+			wantProbeError := scenario == "outside target" || scenario == "dangling target" || scenario == "other architecture"
+			if (probeErr != nil) != wantProbeError {
+				t.Fatalf("ValidateManagedVenvPython() = %v, want error %v", probeErr, wantProbeError)
+			}
+			operator, err := New(t.Context(), layout, &darwinAudit{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := operator.RemoveTree(t.Context(), DeleteRequest{
+				Kind: DeleteManagedVenv, Target: layout.VenvDir(), OperationID: "operation", Reason: "test",
+			})
+			if scenario == "uv layout" || scenario == "other architecture" {
+				if err != nil || !result.Removed || result.Partial {
+					t.Fatalf("RemoveTree(venv) = %+v, %v, want removal of the uv layout", result, err)
+				}
+			} else {
+				if err == nil || result.Removed || result.Partial {
+					t.Fatalf("RemoveTree(venv) = %+v, %v, want refusal before mutation", result, err)
+				}
+				if _, err := os.Lstat(filepath.Join(bin, "python")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if actual, err := os.ReadFile(base); err != nil || string(actual) != string(content) {
+				t.Fatalf("base interpreter = %q, %v, want unchanged", actual, err)
+			}
+			if scenario == "outside target" {
+				if content, err := os.ReadFile(target); err != nil || string(content) != "foreign" {
+					t.Fatalf("foreign interpreter = %q, %v, want unchanged", content, err)
+				}
+			}
+		})
+	}
+}
+
+func darwinInterpreterFixture(otherArchitecture bool) []byte {
+	cpu := macho.CpuAmd64
+	if (runtime.GOARCH == "arm64") != otherArchitecture {
+		cpu = macho.CpuArm64
+	}
+	header := make([]byte, 32)
+	binary.LittleEndian.PutUint32(header[0:4], macho.Magic64)
+	binary.LittleEndian.PutUint32(header[4:8], uint32(cpu))
+	binary.LittleEndian.PutUint32(header[12:16], uint32(macho.TypeExec))
+	return header
 }
 
 func TestDarwinOperator_IdentityAndAudit(t *testing.T) {

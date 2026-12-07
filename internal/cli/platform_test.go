@@ -1,18 +1,53 @@
 package cli
 
 import (
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 )
 
+func platformCommands() []string {
+	return []string{
+		"backend supervise", "bootstrap", "cleanup",
+		"dependencies check", "dependencies rebuild", "dependencies sync",
+		"doctor", "environment check", "environment ensure", "environment repair",
+		"repair", "version", "workspace check", "workspace stage", "workspace sync",
+	}
+}
+
+func TestPlatformCommandRegistry(t *testing.T) {
+	var registered []string
+	var visit func(*cobra.Command)
+	visit = func(parent *cobra.Command) {
+		for _, child := range parent.Commands() {
+			if child.Hidden {
+				continue
+			}
+			if child.Runnable() {
+				_, path, _ := strings.Cut(child.CommandPath(), " ")
+				registered = append(registered, path)
+			}
+			visit(child)
+		}
+	}
+	visit(newRoot(&deps{}))
+	slices.Sort(registered)
+	if want := platformCommands(); !slices.Equal(registered, want) {
+		t.Fatalf("registered platform commands = %v, want %v", registered, want)
+	}
+}
+
 func TestPlatformCommandError(t *testing.T) {
-	for _, goos := range []string{"windows", "darwin", "linux"} {
-		for _, arch := range []string{"arm64", "amd64"} {
-			for _, command := range []string{"version", "doctor", "bootstrap", "workspace check", "workspace sync", "workspace stage", "environment ensure", "backend supervise development", "environment check", "environment prepare", "dependencies check", "dependencies sync", "dependencies rebuild", "backend supervise", "repair", "cleanup"} {
+	for _, goos := range []string{"windows", "darwin", "linux", "freebsd"} {
+		for _, arch := range []string{"arm64", "amd64", "386"} {
+			for _, command := range append(platformCommands(), "workspace check --remote", "backend supervise development") {
 				t.Run(goos+"/"+arch+"/"+command, func(t *testing.T) {
 					err := platformCommandError(goos, arch, command, protocol.StageBootstrap)
-					if goos == "windows" || goos == "linux" || command == "version" || (goos == "darwin" && (command == "workspace check" || arch == "arm64" && (command == "environment ensure" || command == "backend supervise development"))) {
+					if goos == "windows" || goos == "linux" || command == "version" || goos == "darwin" && (arch == "arm64" || arch == "amd64") {
 						if err != nil {
 							t.Fatalf("got %v, want nil", err)
 						}
