@@ -468,7 +468,7 @@ func TestHandoffFixtures_Manifest(t *testing.T) {
 	}
 }
 
-// TestHandoffFixtures_OperationIDAndNativeLock 校验全部 22 条记录（4 独立样例 + 18 中断/边界用例）的
+// TestHandoffFixtures_OperationIDAndNativeLock 校验全部 23 条记录（4 独立样例 + 19 中断/边界用例）的
 // ULID 全局唯一性与合法性、冻结枚举、版本与 Commit 格式一致性、隔离候选路径以及固定 uv 0.12.3 原生锁逐字节校验。
 func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 	t.Parallel()
@@ -496,7 +496,7 @@ func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 	}
 
 	suite := parseInterruptedHandoffSuite(t, "interrupted-handoff.json")
-	if got, want := len(suite.Cases), 18; got != want {
+	if got, want := len(suite.Cases), 19; got != want {
 		t.Fatalf("len(interrupted-handoff.json cases) got %d, want %d", got, want)
 	}
 
@@ -561,6 +561,7 @@ func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 		{key: "failedSwapRollbackReadOrder", wantLock: false, wantCandidate: false, wantSchemaVersion: 1, wantHandoffProto: 1},
 		{key: "catalogReleaseManifestMissing", wantLock: false, wantCandidate: false, wantSchemaVersion: 1, wantHandoffProto: 1},
 		{key: "yankedCompleteUnsolvable", wantLock: false, wantCandidate: false, wantSchemaVersion: 1, wantHandoffProto: 1},
+		{key: "uvExitOneArtifactReadFailed", wantLock: false, wantCandidate: false, wantSchemaVersion: 1, wantHandoffProto: 1},
 	}
 
 	for _, spec := range interruptedSpecs {
@@ -579,7 +580,7 @@ func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 		})
 	}
 
-	if got, want := len(expectations), 22; got != want {
+	if got, want := len(expectations), 23; got != want {
 		t.Fatalf("total validated records got %d, want %d", got, want)
 	}
 
@@ -1572,6 +1573,69 @@ func TestHandoffFixtures_InterruptedCases(t *testing.T) {
 				}
 				if !d.RequiresFreshUserConfirmation {
 					t.Error("expectedDecision.requiresFreshUserConfirmation got false, want true")
+				}
+			},
+		},
+		{
+			name: "uv-exit-one-artifact-read-failed",
+			key:  "uvExitOneArtifactReadFailed",
+			check: func(t *testing.T, tc interruptedHandoffCaseFixture) {
+				if got, want := tc.Record.Stage, "solving"; got != want {
+					t.Errorf("stage got %q, want %q", got, want)
+				}
+				if got, want := tc.Record.Status, "needs_repair"; got != want {
+					t.Errorf("status got %q, want %q", got, want)
+				}
+				ev := tc.Record.FailureEvidence
+				if ev == nil {
+					t.Fatal("failureEvidence got nil, want non-nil")
+				}
+				if ev.T02CatalogStatus == nil || *ev.T02CatalogStatus != "ok" {
+					t.Errorf("failureEvidence.t02CatalogStatus got %v, want %q", ev.T02CatalogStatus, "ok")
+				}
+				if ev.T02YanksStatus == nil || *ev.T02YanksStatus != "ok" {
+					t.Errorf("failureEvidence.t02YanksStatus got %v, want %q", ev.T02YanksStatus, "ok")
+				}
+				uvAttempts := 0
+				for i, attempt := range ev.SourceAttempts {
+					if attempt.Tool != "uv" {
+						continue
+					}
+					uvAttempts++
+					if got, want := attempt.ExitCode, 1; got != want {
+						t.Errorf("sourceAttempts[%d] (uv) exitCode got %d, want %d", i, got, want)
+					}
+					if !attempt.QueryIncomplete {
+						t.Errorf("sourceAttempts[%d] (uv) queryIncomplete got false, want true", i)
+					}
+					if got, want := attempt.Status, "artifact_read_failed"; got != want {
+						t.Errorf("sourceAttempts[%d] (uv) status got %q, want %q", i, got, want)
+					}
+				}
+				if got, want := uvAttempts, 1; got != want {
+					t.Errorf("uv sourceAttempts count got %d, want %d", got, want)
+				}
+				if got, want := ev.Outcome, "query_incomplete"; got != want {
+					t.Errorf("failureEvidence.outcome got %q, want %q (exit 1 alone must not prove unsolvable)", got, want)
+				}
+				if !ev.Retryable {
+					t.Error("failureEvidence.retryable got false, want true")
+				}
+				d := tc.ExpectedDecision
+				if got, want := d.Classification, "uv_exit_one_not_unsolvable_proof"; got != want {
+					t.Errorf("expectedDecision.classification got %q, want %q", got, want)
+				}
+				if got, want := d.MappedOutcome, "query_incomplete"; got != want {
+					t.Errorf("expectedDecision.mappedOutcome got %q, want %q", got, want)
+				}
+				if d.ForbidUnsolvableClassification == nil || !*d.ForbidUnsolvableClassification {
+					t.Errorf("expectedDecision.forbidUnsolvableClassification got %v, want true", d.ForbidUnsolvableClassification)
+				}
+				if d.RetryStage == nil || *d.RetryStage != "solving" {
+					t.Errorf("expectedDecision.retryStage got %v, want %q", d.RetryStage, "solving")
+				}
+				if d.PreserveExistingEnvironment == nil || !*d.PreserveExistingEnvironment {
+					t.Errorf("expectedDecision.preserveExistingEnvironment got %v, want true", d.PreserveExistingEnvironment)
 				}
 			},
 		},
