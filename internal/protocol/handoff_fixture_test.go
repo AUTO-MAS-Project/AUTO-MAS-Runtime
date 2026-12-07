@@ -803,6 +803,13 @@ func TestHandoffFixtures_FailureEvidence(t *testing.T) {
 			if attempt.QueryIncomplete {
 				t.Errorf("sourceAttempts[%d] (%s) queryIncomplete got true, want false", i, attempt.Source)
 			}
+			// uv 0.12.3 对依赖求解无解返回 ExitStatus::Failure = 1（2 为工具/CLI 错误，不可混作确定无解）
+			if got, want := attempt.ExitCode, 1; got != want {
+				t.Errorf("sourceAttempts[%d] (%s) exitCode got %d, want %d (uv Failure, not Error=2)", i, attempt.Source, got, want)
+			}
+			if got, want := attempt.Status, "unsolvable"; got != want {
+				t.Errorf("sourceAttempts[%d] (%s) status got %q, want %q", i, attempt.Source, got, want)
+			}
 		}
 		if got := len(record.UserDecisions.ConfirmedUninstalls); got != 0 {
 			t.Errorf("len(userDecisions.confirmedUninstalls) got %d, want 0", got)
@@ -1456,10 +1463,24 @@ func TestHandoffFixtures_InterruptedCases(t *testing.T) {
 				if len(ev.SourceAttempts) == 0 {
 					t.Error("failureEvidence.sourceAttempts got empty, want non-empty")
 				}
+				foundSolveAttempt := false
 				for i, attempt := range ev.SourceAttempts {
 					if attempt.QueryIncomplete {
 						t.Errorf("sourceAttempts[%d].queryIncomplete got true, want false", i)
 					}
+					if attempt.Source == "pypi" {
+						foundSolveAttempt = true
+						// uv 0.12.3 对依赖无解走 ExitStatus::Failure = 1，严禁误写为工具错误 ExitStatus::Error = 2
+						if got, want := attempt.ExitCode, 1; got != want {
+							t.Errorf("sourceAttempts[%d] (pypi) exitCode got %d, want %d (uv Failure, not Error=2)", i, got, want)
+						}
+						if got, want := attempt.Status, "unsolvable"; got != want {
+							t.Errorf("sourceAttempts[%d] (pypi) status got %q, want %q", i, got, want)
+						}
+					}
+				}
+				if !foundSolveAttempt {
+					t.Error("failureEvidence.sourceAttempts missing pypi solve attempt")
 				}
 				if len(ev.RevokedPackages) == 0 {
 					t.Error("failureEvidence.revokedPackages got empty, want non-empty")
