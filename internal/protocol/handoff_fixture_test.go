@@ -373,6 +373,7 @@ type handoffExpectedDecision struct {
 	RequiresFreshUserConfirmation       bool     `json:"requiresFreshUserConfirmation"`
 	MappedOutcome                       string   `json:"mappedOutcome"`
 	ForbidUnsolvableClassification      *bool    `json:"forbidUnsolvableClassification"`
+	ForbidQueryIncompleteClassification *bool    `json:"forbidQueryIncompleteClassification"`
 	RestoreReadOrder                    []string `json:"restoreReadOrder"`
 }
 
@@ -458,7 +459,7 @@ func TestHandoffFixtures_Manifest(t *testing.T) {
 	}
 }
 
-// TestHandoffFixtures_OperationIDAndNativeLock 校验全部 20 条记录（4 独立样例 + 16 中断/边界用例）的
+// TestHandoffFixtures_OperationIDAndNativeLock 校验全部 21 条记录（4 独立样例 + 17 中断/边界用例）的
 // ULID 全局唯一性与合法性、冻结枚举、版本与 Commit 格式一致性、隔离候选路径以及固定 uv 0.12.3 原生锁逐字节校验。
 func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 	t.Parallel()
@@ -486,7 +487,7 @@ func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 	}
 
 	suite := parseInterruptedHandoffSuite(t, "interrupted-handoff.json")
-	if got, want := len(suite.Cases), 16; got != want {
+	if got, want := len(suite.Cases), 17; got != want {
 		t.Fatalf("len(interrupted-handoff.json cases) got %d, want %d", got, want)
 	}
 
@@ -549,6 +550,7 @@ func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 		{key: "onlineBackupMutatedBeforeWatermark", wantLock: true, wantCandidate: true, wantSchemaVersion: 1, wantHandoffProto: 1},
 		{key: "failedSwapRollbackReadOrder", wantLock: false, wantCandidate: false, wantSchemaVersion: 1, wantHandoffProto: 1},
 		{key: "catalogReleaseManifestMissing", wantLock: false, wantCandidate: false, wantSchemaVersion: 1, wantHandoffProto: 1},
+		{key: "yankedCompleteUnsolvable", wantLock: false, wantCandidate: false, wantSchemaVersion: 1, wantHandoffProto: 1},
 	}
 
 	for _, spec := range interruptedSpecs {
@@ -567,7 +569,7 @@ func TestHandoffFixtures_OperationIDAndNativeLock(t *testing.T) {
 		})
 	}
 
-	if got, want := len(expectations), 20; got != want {
+	if got, want := len(expectations), 21; got != want {
 		t.Fatalf("total validated records got %d, want %d", got, want)
 	}
 
@@ -1425,6 +1427,70 @@ func TestHandoffFixtures_InterruptedCases(t *testing.T) {
 				}
 				if d.RetryStage == nil || *d.RetryStage != "metadata_checking" {
 					t.Errorf("expectedDecision.retryStage got %v, want %q", d.RetryStage, "metadata_checking")
+				}
+			},
+		},
+		{
+			name: "yanked-complete-unsolvable",
+			key:  "yankedCompleteUnsolvable",
+			check: func(t *testing.T, tc interruptedHandoffCaseFixture) {
+				if got, want := tc.Record.Stage, "solving"; got != want {
+					t.Errorf("stage got %q, want %q", got, want)
+				}
+				if got, want := tc.Record.Status, "needs_repair"; got != want {
+					t.Errorf("status got %q, want %q", got, want)
+				}
+				if tc.Record.UserDecisions == nil || len(tc.Record.UserDecisions.ConfirmedUninstalls) != 0 {
+					t.Errorf("userDecisions.confirmedUninstalls got %+v, want empty", tc.Record.UserDecisions)
+				}
+				ev := tc.Record.FailureEvidence
+				if ev == nil {
+					t.Fatalf("failureEvidence got nil, want non-nil")
+				}
+				if ev.T02CatalogStatus == nil || *ev.T02CatalogStatus != "ok" {
+					t.Errorf("failureEvidence.t02CatalogStatus got %v, want %q", ev.T02CatalogStatus, "ok")
+				}
+				if ev.T02YanksStatus == nil || *ev.T02YanksStatus != "yanked" {
+					t.Errorf("failureEvidence.t02YanksStatus got %v, want %q", ev.T02YanksStatus, "yanked")
+				}
+				if len(ev.SourceAttempts) == 0 {
+					t.Error("failureEvidence.sourceAttempts got empty, want non-empty")
+				}
+				for i, attempt := range ev.SourceAttempts {
+					if attempt.QueryIncomplete {
+						t.Errorf("sourceAttempts[%d].queryIncomplete got true, want false", i)
+					}
+				}
+				if len(ev.RevokedPackages) == 0 {
+					t.Error("failureEvidence.revokedPackages got empty, want non-empty")
+				}
+				if got, want := ev.ExcludedVersions["auto-mas-plugin-mumu"], []string{"0.1.3"}; !slices.Equal(got, want) {
+					t.Errorf("failureEvidence.excludedVersions[auto-mas-plugin-mumu] got %v, want %v", got, want)
+				}
+				if len(ev.Conflicts) == 0 {
+					t.Error("failureEvidence.conflicts got empty, want non-empty")
+				}
+				if got, want := ev.Outcome, "unsolvable"; got != want {
+					t.Errorf("failureEvidence.outcome got %q, want %q", got, want)
+				}
+				if ev.Retryable {
+					t.Error("failureEvidence.retryable got true, want false")
+				}
+				d := tc.ExpectedDecision
+				if got, want := d.MappedOutcome, "unsolvable"; got != want {
+					t.Errorf("expectedDecision.mappedOutcome got %q, want %q", got, want)
+				}
+				if d.ForbidQueryIncompleteClassification == nil || !*d.ForbidQueryIncompleteClassification {
+					t.Errorf("expectedDecision.forbidQueryIncompleteClassification got %v, want true", d.ForbidQueryIncompleteClassification)
+				}
+				if d.RetryStage != nil {
+					t.Errorf("expectedDecision.retryStage got %q, want nil", *d.RetryStage)
+				}
+				if d.PreserveExistingEnvironment == nil || !*d.PreserveExistingEnvironment {
+					t.Errorf("expectedDecision.preserveExistingEnvironment got %v, want true", d.PreserveExistingEnvironment)
+				}
+				if !d.RequiresFreshUserConfirmation {
+					t.Error("expectedDecision.requiresFreshUserConfirmation got false, want true")
 				}
 			},
 		},
