@@ -19,6 +19,7 @@ func TestExecute_HelpListsArchitectureCommandTree(t *testing.T) {
 		"workspace",
 		"environment",
 		"dependencies",
+		"candidate",
 		"backend",
 		"repair",
 		"cleanup",
@@ -197,6 +198,7 @@ func TestExecute_GroupBareInvocationStillHelp(t *testing.T) {
 		"workspace",
 		"environment",
 		"dependencies",
+		"candidate",
 		"backend",
 	} {
 		group := group
