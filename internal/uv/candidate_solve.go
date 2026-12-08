@@ -146,29 +146,28 @@ func (s *CandidateService) Solve(
 
 	attempts := make([]SourceAttempt, 0, len(sources))
 	inputDigest := input.Digest()
-	saveEvidence := func(outcome, srcKey, srcURL, lockRel, lockSHA string, lockSize int64) error {
-		return writeJSONFile(evidencePath, SolveEvidence{
-			SchemaVersion:      candidateSchemaVersion,
-			OperationID:        request.OperationID,
-			GeneratedAt:        s.clock().UTC().Format(time.RFC3339),
-			UVVersion:          FixedVersion,
-			Outcome:            outcome,
-			SolverInputDigest:  inputDigest,
-			SelectedSource:     srcKey,
-			SelectedIndexURL:   srcURL,
-			LockPath:           lockRel,
-			LockSHA256:         lockSHA,
-			LockSizeBytes:      lockSize,
-			TargetSourceCommit: input.Target.TargetSourceCommit,
-			SDKVersion:         input.Target.SDKVersion,
-			Platform:           input.Target.Platform,
-			BaselineDigest:     input.Baseline.Digest(),
-			SourceAttempts:     attempts,
+	saveEvidence := func(writeCtx context.Context, outcome, srcKey, srcURL, lockSHA string) error {
+		return s.writeJSONFile(writeCtx, evidencePath, SolveEvidence{
+			SchemaVersion:     candidateSchemaVersion,
+			OperationID:       request.OperationID,
+			GeneratedAt:       s.clock().UTC().Format(time.RFC3339),
+			UVVersion:         FixedVersion,
+			Outcome:           outcome,
+			SolverInputDigest: inputDigest,
+			SelectedSource:    srcKey,
+			SelectedIndexURL:  srcURL,
+			LockSHA256:        lockSHA,
+			SourceAttempts:    attempts,
 		})
+	}
+	saveEvidenceOnCancel := func() {
+		writeCtx, cancel := stagingCleanupContext(ctx)
+		defer cancel()
+		_ = saveEvidence(writeCtx, "query_incomplete", "", "", "")
 	}
 	for index, source := range sources {
 		if err := ctx.Err(); err != nil {
-			_ = saveEvidence("query_incomplete", "", "", "", "", 0)
+			saveEvidenceOnCancel()
 			return CandidateSolveResult{}, err
 		}
 		if request.Attempt != nil {
@@ -216,7 +215,7 @@ func (s *CandidateService) Solve(
 		}
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 			attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: uvRes.ExitCode, QueryIncomplete: true, Status: "cancelled", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr)})
-			_ = saveEvidence("query_incomplete", "", "", "", "", 0)
+			saveEvidenceOnCancel()
 			return CandidateSolveResult{}, runErr
 		}
 
@@ -235,7 +234,7 @@ func (s *CandidateService) Solve(
 				attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: 0, QueryIncomplete: true, Status: "lock_rejected", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: verifyErr.Error()})
 				continue
 			}
-			if err := writeAtomicFile(lockPath, lockBytes); err != nil {
+			if err := filesystem.WriteManagedFile(ctx, s.layout, lockPath, lockBytes); err != nil {
 				return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "写入原生锁文件失败", map[string]any{"operationId": request.OperationID}, err)
 			}
 			lockSHA := sha256Hex(lockBytes)
@@ -243,7 +242,7 @@ func (s *CandidateService) Solve(
 			attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: 0, QueryIncomplete: false, Status: "succeeded", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr)})
 			lockRel := relativeToAppRoot(s.layout, lockPath)
 			evidenceRel := relativeToAppRoot(s.layout, evidencePath)
-			if err := saveEvidence("solved", source.Key, source.SimpleURL, lockRel, lockSHA, lockSize); err != nil {
+			if err := saveEvidence(ctx, "solved", source.Key, source.SimpleURL, lockSHA); err != nil {
 				return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "写入求解尝试证据失败", map[string]any{"operationId": request.OperationID}, err)
 			}
 			return CandidateSolveResult{
@@ -269,7 +268,7 @@ func (s *CandidateService) Solve(
 	if allSourcesProvenUnsolvable(attempts) {
 		outcome = "unsolvable"
 	}
-	if err := saveEvidence(outcome, "", "", "", "", 0); err != nil {
+	if err := saveEvidence(ctx, outcome, "", "", ""); err != nil {
 		return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "写入求解尝试证据失败", map[string]any{"operationId": request.OperationID}, err)
 	}
 	details := map[string]any{
@@ -297,37 +296,9 @@ func (s *CandidateService) Prepare(
 	if err := s.validateOp(ctx, request.OperationID, protocol.StageCandidatePrepare); err != nil {
 		return CandidatePrepareResult{}, err
 	}
-	input, target, err := s.loadSolverInput(request.OperationID, protocol.StageCandidatePrepare)
+	plan, _, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidatePrepare, request.MirrorPolicy.Offline(), true)
 	if err != nil {
 		return CandidatePrepareResult{}, err
-	}
-	if input.StagedSourceDir != "" {
-		if err := verifyStagedSource(s.layout, input.StagedSourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
-			return CandidatePrepareResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidatePrepare, "暂存源码提交或 SDK 与目标不一致，拒绝准备候选", map[string]any{"operationId": request.OperationID}, err)
-		}
-	}
-	lockPath, err := s.layout.OperationNativeLockFile(request.OperationID)
-	if err != nil {
-		return CandidatePrepareResult{}, err
-	}
-	lockBytes, err := readManagedRegularFile(lockPath, maxUVLockFileBytes)
-	if err != nil {
-		return CandidatePrepareResult{}, newError(protocol.CodeLockfileMissing, protocol.StageCandidatePrepare, "原生锁文件缺失或不可读取", map[string]any{"operationId": request.OperationID}, err)
-	}
-	lockSHA := sha256Hex(lockBytes)
-
-	evidence, err := s.readEvidence(request.OperationID)
-	if err != nil {
-		return CandidatePrepareResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidatePrepare, "求解尝试证据缺失或损坏，需要重新求解后再准备候选", map[string]any{"operationId": request.OperationID, "mismatchReasons": []string{err.Error()}}, err)
-	}
-	if mismatches := validateEvidenceForInput(evidence, input, lockSHA, request.MirrorPolicy.Offline()); len(mismatches) > 0 {
-		return CandidatePrepareResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidatePrepare, "求解输入、锁或基线已相对求解证据变化，需要重新求解", map[string]any{"operationId": request.OperationID, "mismatchReasons": mismatches}, errors.New(strings.Join(mismatches, "; ")))
-	}
-	selectedSource := SolverSource{Key: evidence.SelectedSource, SimpleURL: evidence.SelectedIndexURL}
-	allowedSources := allowedSourcesForLock(selectedSource, request.MirrorPolicy.Offline())
-	lockedWheels, err := verifyLockForInput(lockBytes, input, target, allowedSources)
-	if err != nil {
-		return CandidatePrepareResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidatePrepare, "原生锁前置校验未通过，拒绝准备候选", map[string]any{"operationId": request.OperationID}, err)
 	}
 
 	candidateVenvDir, err := s.layout.CandidateVenvDir(request.OperationID)
@@ -356,31 +327,31 @@ func (s *CandidateService) Prepare(
 	}()
 
 	prepareProjectDir := filepath.Join(stagingRoot, "prepare")
-	if err := writeSolveProject(prepareProjectDir, input, target); err != nil {
+	if err := writeSolveProject(prepareProjectDir, plan.input, plan.target); err != nil {
 		return CandidatePrepareResult{}, newError(protocol.CodeDependencySyncFailed, protocol.StageCandidatePrepare, "无法构造候选同步项目", map[string]any{"operationId": request.OperationID}, err)
 	}
-	if err := os.WriteFile(filepath.Join(prepareProjectDir, "uv.lock"), lockBytes, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(prepareProjectDir, "uv.lock"), plan.lockBytes, 0o600); err != nil {
 		return CandidatePrepareResult{}, newError(protocol.CodeDependencySyncFailed, protocol.StageCandidatePrepare, "无法复制原生锁至暂存目录", map[string]any{"operationId": request.OperationID}, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(candidateVenvDir), 0o700); err != nil {
 		return CandidatePrepareResult{}, err
 	}
 
-	args := []string{"sync", "--project", prepareProjectDir, "--python", input.Target.PythonVersion, "--frozen", "--no-default-groups", "--no-install-workspace"}
+	args := []string{"sync", "--project", prepareProjectDir, "--python", plan.input.Target.PythonVersion, "--frozen", "--no-default-groups", "--no-install-workspace"}
 	runOpts := RunOptions{
 		Stage:            protocol.StageCandidatePrepare,
 		ProjectDir:       prepareProjectDir,
 		ProjectEnvDir:    candidateVenvDir,
 		PythonInstallDir: s.layout.PythonDir(),
 		CacheDir:         s.layout.UVCacheDir(),
-		PythonVersion:    input.Target.PythonVersion,
-		Commit:           input.Target.TargetSourceCommit,
+		PythonVersion:    plan.input.Target.PythonVersion,
+		Commit:           plan.input.Target.TargetSourceCommit,
 		Line:             request.Line,
 	}
 	if request.MirrorPolicy.Offline() {
 		runOpts = withOfflineUV(runOpts)
-	} else if selectedSource.SimpleURL != "" {
-		args = append(args, "--default-index", selectedSource.SimpleURL)
+	} else if plan.selectedSource.SimpleURL != "" {
+		args = append(args, "--default-index", plan.selectedSource.SimpleURL)
 	}
 
 	uvRes, runErr := s.runner.Run(ctx, args, runOpts)
@@ -392,34 +363,31 @@ func (s *CandidateService) Prepare(
 		if request.MirrorPolicy.Offline() {
 			code, msg = protocol.CodeNetworkUnavailable, "离线缓存不足，独立候选环境准备失败"
 		}
-		failure := newError(code, protocol.StageCandidatePrepare, msg, mergeDetails(uvFailureDetails(uvRes, "candidate_prepare_nonzero"), map[string]any{"operationId": request.OperationID, "source": selectedSource.Key}), nonNilRunError(runErr))
+		failure := newError(code, protocol.StageCandidatePrepare, msg, mergeDetails(uvFailureDetails(uvRes, "candidate_prepare_nonzero"), map[string]any{"operationId": request.OperationID, "source": plan.selectedSource.Key}), nonNilRunError(runErr))
 		failure.diagnostics = executionDiagnostics(uvRes, runErr, "candidate_prepare")
 		return CandidatePrepareResult{}, failure
 	}
 
-	if err := s.verifyCandidateInterpreter(ctx, candidateVenvDir, input.Target.PythonVersion, target, request.Line); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return CandidatePrepareResult{}, err
-		}
-		return CandidatePrepareResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateVerify, "候选虚拟环境解释器核验失败，已保留当前可用环境", map[string]any{"operationId": request.OperationID, "mismatchReasons": []string{err.Error()}}, err)
+	candidateDigest, distCount, mismatches, err := s.verifyPreparedVenv(ctx, candidateVenvDir, plan, "", request.Line)
+	if err != nil {
+		return CandidatePrepareResult{}, err
 	}
-	recordDigest, distCount, mismatches := verifyInstalledCandidate(candidateVenvDir, input, target, lockedWheels)
 	if len(mismatches) > 0 {
-		return CandidatePrepareResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateVerify, "候选安装文件完整性或 SDK 核验失败，已保留当前可用环境", map[string]any{"operationId": request.OperationID, "lockSha256": lockSHA, "mismatchReasons": mismatches}, errors.New(strings.Join(mismatches, "; ")))
+		return CandidatePrepareResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateVerify, "候选环境核验失败，已保留当前可用环境", map[string]any{"operationId": request.OperationID, "lockSha256": plan.lockSHA, "mismatchReasons": mismatches}, errors.New(strings.Join(mismatches, "; ")))
 	}
 
 	succeeded = true
 	return CandidatePrepareResult{
 		OperationID:        request.OperationID,
 		VenvDir:            relativeToAppRoot(s.layout, candidateVenvDir),
-		StagedSourceDir:    normalizedRelativeOrEmpty(s.layout, input.StagedSourceDir),
-		LockSHA256:         lockSHA,
-		LockSizeBytes:      int64(len(lockBytes)),
-		SelectedSource:     selectedSource.Key,
-		SelectedIndexURL:   selectedSource.SimpleURL,
-		CandidateDigest:    computeCandidateDigest(input, lockSHA, selectedSource.Key, selectedSource.SimpleURL, lockedWheels, recordDigest),
+		StagedSourceDir:    normalizedRelativeOrEmpty(s.layout, plan.input.StagedSourceDir),
+		LockSHA256:         plan.lockSHA,
+		LockSizeBytes:      int64(len(plan.lockBytes)),
+		SelectedSource:     plan.selectedSource.Key,
+		SelectedIndexURL:   plan.selectedSource.SimpleURL,
+		CandidateDigest:    candidateDigest,
 		VerifiedAt:         s.clock().UTC().Format(time.RFC3339),
-		Wheels:             lockedWheels,
+		Wheels:             plan.lockedWheels,
 		InstalledDistCount: distCount,
 	}, nil
 }
@@ -621,42 +589,12 @@ func writeTOMLStringArray(builder *strings.Builder, key string, items []string) 
 	builder.WriteString("]\n")
 }
 
-func writeJSONFile(targetPath string, value any) error {
+func (s *CandidateService) writeJSONFile(ctx context.Context, targetPath string, value any) error {
 	payload, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeAtomicFile(targetPath, append(payload, '\n'))
-}
-
-func writeAtomicFile(targetPath string, content []byte) error {
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
-		return err
-	}
-	tempFile, err := os.CreateTemp(filepath.Dir(targetPath), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tempPath := tempFile.Name()
-	cleaned := false
-	defer func() {
-		if !cleaned {
-			_ = os.Remove(tempPath)
-		}
-	}()
-	if _, err := tempFile.Write(content); err != nil {
-		_ = tempFile.Close()
-		return err
-	}
-	if err := errors.Join(tempFile.Sync(), tempFile.Close()); err != nil {
-		return err
-	}
-	// POSIX rename(2) 与 Windows Go os.Rename（MOVEFILE_REPLACE_EXISTING）均为失败保留原文件的原子替换。
-	if err := os.Rename(tempPath, targetPath); err != nil {
-		return err
-	}
-	cleaned = true
-	return nil
+	return filesystem.WriteManagedFile(ctx, s.layout, targetPath, append(payload, '\n'))
 }
 
 func relativeToAppRoot(layout *config.Layout, fullPath string) string {

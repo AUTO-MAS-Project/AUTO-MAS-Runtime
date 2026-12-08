@@ -41,6 +41,16 @@ func TestVersionCommand_NDJSONDetails(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0", result.exitCode)
 	}
 	events := parseNDJSON(t, result.stdout)
+	caps, _ := events[0].object["capabilities"].([]any)
+	foundCandidateCap := false
+	for _, item := range caps {
+		if item == string(protocol.CapabilityCandidateSolveV1) {
+			foundCandidateCap = true
+		}
+	}
+	if !foundCandidateCap {
+		t.Errorf("hello capabilities = %v, want %s", caps, protocol.CapabilityCandidateSolveV1)
+	}
 	last := events[len(events)-1]
 	if eventType(last) != string(protocol.TypeResult) {
 		t.Fatalf("last event type = %q, want result", eventType(last))
@@ -60,6 +70,9 @@ func TestVersionCommand_NDJSONDetails(t *testing.T) {
 	}
 	if got := details["bootstrapEnvironmentReuse"]; got != true {
 		t.Errorf("details.bootstrapEnvironmentReuse = %v, want true", got)
+	}
+	if got := details["candidateSolve"]; got != true {
+		t.Errorf("details.candidateSolve = %v, want true", got)
 	}
 	if got := details["protocolVersion"]; got != float64(protocol.Version) {
 		t.Errorf("details.protocolVersion = %v, want %d", got, protocol.Version)

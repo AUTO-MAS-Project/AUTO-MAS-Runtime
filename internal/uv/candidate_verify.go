@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -59,62 +61,25 @@ func (s *CandidateService) Verify(
 	if err := s.validateOp(ctx, request.OperationID, protocol.StageCandidateVerify); err != nil {
 		return CandidateVerifyResult{}, err
 	}
-	input, target, err := s.loadSolverInput(request.OperationID, protocol.StageCandidateVerify)
-	if err != nil {
-		return CandidateVerifyResult{}, err
-	}
-	lockPath, err := s.layout.OperationNativeLockFile(request.OperationID)
-	if err != nil {
-		return CandidateVerifyResult{}, err
-	}
 	venvDir, err := s.layout.CandidateVenvDir(request.OperationID)
 	if err != nil {
 		return CandidateVerifyResult{}, err
 	}
-
-	lockBytes, err := readManagedRegularFile(lockPath, maxUVLockFileBytes)
+	plan, mismatches, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidateVerify, request.Offline, false)
 	if err != nil {
-		return CandidateVerifyResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateVerify, "原生锁文件缺失或不可读取", map[string]any{"mismatchReasons": []string{err.Error()}}, err)
+		return CandidateVerifyResult{}, err
 	}
-	actualLockSHA := sha256Hex(lockBytes)
-
-	evidence, err := s.readEvidence(request.OperationID)
+	candidateDigest, distCount, venvMismatches, err := s.verifyPreparedVenv(ctx, venvDir, plan, request.ExpectedDigest, request.Line)
 	if err != nil {
-		return CandidateVerifyResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateVerify, "求解尝试证据缺失或损坏，需要重新求解", map[string]any{"operationId": request.OperationID, "mismatchReasons": []string{err.Error()}}, err)
+		return CandidateVerifyResult{}, err
 	}
-	selectedSource := SolverSource{Key: evidence.SelectedSource, SimpleURL: evidence.SelectedIndexURL}
-	mismatches := validateEvidenceForInput(evidence, input, actualLockSHA, request.Offline)
-
-	allowedSources := allowedSourcesForLock(selectedSource, request.Offline)
-	lockedWheels, lockErr := verifyLockForInput(lockBytes, input, target, allowedSources)
-	if lockErr != nil {
-		mismatches = append(mismatches, fmt.Sprintf("lock verification failed: %v", lockErr))
-	}
-	if input.StagedSourceDir != "" {
-		if err := verifyStagedSource(s.layout, input.StagedSourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
-			mismatches = append(mismatches, fmt.Sprintf("staged source verification failed: %v", err))
-		}
-	}
-	if err := s.verifyCandidateInterpreter(ctx, venvDir, input.Target.PythonVersion, target, request.Line); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return CandidateVerifyResult{}, err
-		}
-		mismatches = append(mismatches, fmt.Sprintf("candidate interpreter check failed: %v", err))
-	}
-
-	recordDigest, distCount, installMismatches := verifyInstalledCandidate(venvDir, input, target, lockedWheels)
-	mismatches = append(mismatches, installMismatches...)
-	candidateDigest := computeCandidateDigest(input, actualLockSHA, selectedSource.Key, selectedSource.SimpleURL, lockedWheels, recordDigest)
-	if request.ExpectedDigest != "" && candidateDigest != strings.TrimSpace(request.ExpectedDigest) {
-		mismatches = append(mismatches, fmt.Sprintf("candidate digest %s mismatches expected %s", candidateDigest, request.ExpectedDigest))
-	}
-
+	mismatches = append(mismatches, venvMismatches...)
 	if len(mismatches) > 0 {
 		return CandidateVerifyResult{}, newError(
 			protocol.CodeCandidateVerifyFailed,
 			protocol.StageCandidateVerify,
 			"候选环境核验未通过，需要重新求解或准备候选",
-			map[string]any{"operationId": request.OperationID, "lockSha256": actualLockSHA, "mismatchReasons": mismatches},
+			map[string]any{"operationId": request.OperationID, "lockSha256": plan.lockSHA, "mismatchReasons": mismatches},
 			errors.New(strings.Join(mismatches, "; ")),
 		)
 	}
@@ -122,18 +87,116 @@ func (s *CandidateService) Verify(
 	return CandidateVerifyResult{
 		OperationID:        request.OperationID,
 		Verified:           true,
-		LockSHA256:         actualLockSHA,
+		LockSHA256:         plan.lockSHA,
 		CandidateDigest:    candidateDigest,
-		SelectedSource:     selectedSource.Key,
-		SelectedIndexURL:   selectedSource.SimpleURL,
-		Platform:           input.Target.Platform,
-		PythonVersion:      input.Target.PythonVersion,
-		SDKVersion:         input.Target.SDKVersion,
-		TargetSourceCommit: input.Target.TargetSourceCommit,
-		StagedSourceDir:    normalizedRelativeOrEmpty(s.layout, input.StagedSourceDir),
-		Wheels:             lockedWheels,
+		SelectedSource:     plan.selectedSource.Key,
+		SelectedIndexURL:   plan.selectedSource.SimpleURL,
+		Platform:           plan.input.Target.Platform,
+		PythonVersion:      plan.input.Target.PythonVersion,
+		SDKVersion:         plan.input.Target.SDKVersion,
+		TargetSourceCommit: plan.input.Target.TargetSourceCommit,
+		StagedSourceDir:    normalizedRelativeOrEmpty(s.layout, plan.input.StagedSourceDir),
+		Wheels:             plan.lockedWheels,
 		InstalledDistCount: distCount,
 	}, nil
+}
+
+type validatedCandidatePlan struct {
+	input          SolverInput
+	target         resolvedTarget
+	lockBytes      []byte
+	lockSHA        string
+	selectedSource SolverSource
+	lockedWheels   []LockedWheelRecord
+}
+
+// loadCandidateArtifacts 供 Prepare 与 Verify 共用：读取并核验 solver-input.json、native.uv.lock、
+// evidence.json、原生锁依赖与可选暂存源码；failFast=true 时遇错立即返回对应阶段错误码。
+func (s *CandidateService) loadCandidateArtifacts(
+	operationID string,
+	stage protocol.Stage,
+	offline bool,
+	failFast bool,
+) (validatedCandidatePlan, []string, error) {
+	input, target, err := s.loadSolverInput(operationID, stage)
+	if err != nil {
+		return validatedCandidatePlan{}, nil, err
+	}
+	lockPath, err := s.layout.OperationNativeLockFile(operationID)
+	if err != nil {
+		return validatedCandidatePlan{}, nil, err
+	}
+	lockBytes, err := readManagedRegularFile(lockPath, maxUVLockFileBytes)
+	if err != nil {
+		code := protocol.CodeCandidateVerifyFailed
+		if failFast {
+			code = protocol.CodeLockfileMissing
+		}
+		return validatedCandidatePlan{}, nil, newError(code, stage, "原生锁文件缺失或不可读取", map[string]any{"operationId": operationID, "mismatchReasons": []string{err.Error()}}, err)
+	}
+	lockSHA := sha256Hex(lockBytes)
+
+	evidence, err := s.readEvidence(operationID)
+	if err != nil {
+		return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "求解尝试证据缺失或损坏，需要重新求解", map[string]any{"operationId": operationID, "mismatchReasons": []string{err.Error()}}, err)
+	}
+	selectedSource := SolverSource{Key: evidence.SelectedSource, SimpleURL: evidence.SelectedIndexURL}
+	mismatches := validateEvidenceForInput(evidence, input, lockSHA, offline)
+	if failFast && len(mismatches) > 0 {
+		return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "求解输入、锁或基线已相对求解证据变化，需要重新求解", map[string]any{"operationId": operationID, "mismatchReasons": mismatches}, errors.New(strings.Join(mismatches, "; ")))
+	}
+
+	allowedSources := allowedSourcesForLock(selectedSource, offline)
+	lockedWheels, lockErr := verifyLockForInput(lockBytes, input, target, allowedSources)
+	if lockErr != nil {
+		if failFast {
+			return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "原生锁前置校验未通过，拒绝准备候选", map[string]any{"operationId": operationID}, lockErr)
+		}
+		mismatches = append(mismatches, fmt.Sprintf("lock verification failed: %v", lockErr))
+	}
+	if input.StagedSourceDir != "" {
+		if err := verifyStagedSource(s.layout, input.StagedSourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
+			if failFast {
+				return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "暂存源码提交或 SDK 与目标不一致，拒绝准备候选", map[string]any{"operationId": operationID}, err)
+			}
+			mismatches = append(mismatches, fmt.Sprintf("staged source verification failed: %v", err))
+		}
+	}
+
+	return validatedCandidatePlan{
+		input:          input,
+		target:         target,
+		lockBytes:      lockBytes,
+		lockSHA:        lockSHA,
+		selectedSource: selectedSource,
+		lockedWheels:   lockedWheels,
+	}, mismatches, nil
+}
+
+// verifyPreparedVenv 供 Prepare 与 Verify 共用：核验候选 venv 解释器、已安装包与 RECORD 完整性并计算候选摘要。
+func (s *CandidateService) verifyPreparedVenv(
+	ctx context.Context,
+	venvDir string,
+	plan validatedCandidatePlan,
+	expectedDigest string,
+	line LineFunc,
+) (string, int, []string, error) {
+	var mismatches []string
+	probedEnv, err := s.verifyCandidateInterpreter(ctx, venvDir, plan.input.Target.PythonVersion, plan.target, line)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", 0, nil, err
+		}
+		mismatches = append(mismatches, fmt.Sprintf("candidate interpreter check failed: %v", err))
+	}
+	markerEnv := strictTargetMarkerEnvironment(plan.target, probedEnv)
+	recordDigest, distCount, installMismatches := verifyInstalledCandidate(venvDir, plan.input, plan.target, markerEnv, plan.lockedWheels)
+	mismatches = append(mismatches, installMismatches...)
+	candidateDigest := computeCandidateDigest(plan.input, plan.lockSHA, plan.selectedSource.Key, plan.selectedSource.SimpleURL, plan.lockedWheels, recordDigest)
+	if expectedDigest != "" && candidateDigest != strings.TrimSpace(expectedDigest) {
+		mismatches = append(mismatches, fmt.Sprintf("candidate digest %s mismatches expected %s", candidateDigest, expectedDigest))
+	}
+	return candidateDigest, distCount, mismatches, nil
 }
 
 // verifyLockForInput 核验原生 uv.lock 是否严格满足目标 Python、平台、SDK、源与撤包排除约束。
@@ -171,7 +234,7 @@ func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarg
 			break
 		}
 	}
-	if corePkg == nil || strings.TrimSpace(corePkg.Version) != strings.TrimSpace(input.Target.SDKVersion) {
+	if corePkg == nil || !samePEP440Version(corePkg.Version, input.Target.SDKVersion) {
 		return nil, fmt.Errorf("lockfile %s version mismatches target sdk %q", coreDistributionName, input.Target.SDKVersion)
 	}
 
@@ -312,6 +375,40 @@ func selectLockedArtifactRecord(entry *lockPackage, pyVer PythonVersion, goos, g
 	}, nil
 }
 
+var pythonVersionAssignPattern = regexp.MustCompile(
+	`^__version__(?:\s*:\s*[^=]+)?\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')\s*(?:#.*)?$`,
+)
+
+func parseCoreVersionPy(raw []byte) (string, error) {
+	text := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
+	var found string
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimRight(rawLine, " \t\r")
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+			continue
+		}
+		match := pythonVersionAssignPattern.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		version := match[1]
+		if version == "" {
+			version = match[2]
+		}
+		if found != "" {
+			return "", errors.New("multiple __version__ assignments in auto_mas_core/_version.py")
+		}
+		found = strings.TrimSpace(version)
+	}
+	if found == "" {
+		return "", errors.New("missing __version__ assignment in auto_mas_core/_version.py")
+	}
+	if _, err := parsePEP440(found); err != nil {
+		return "", fmt.Errorf("invalid __version__ in auto_mas_core/_version.py: %w", err)
+	}
+	return found, nil
+}
+
 func verifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expectedSDK string) error {
 	resolved, err := resolveManagedPath(layout, stagedDir)
 	if err != nil {
@@ -332,20 +429,17 @@ func verifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expect
 	if !strings.EqualFold(head.Hash().String(), strings.TrimSpace(expectedCommit)) {
 		return fmt.Errorf("staged source commit %q mismatches target %q", head.Hash().String(), expectedCommit)
 	}
-	raw, err := readManagedRegularFile(filepath.Join(resolved, "pyproject.toml"), maxPyProjectFileBytes)
+	versionPath := filepath.Join(resolved, "plugins", "auto_mas_core", "src", "auto_mas_core", "_version.py")
+	raw, err := readManagedRegularFile(versionPath, maxPyProjectFileBytes)
 	if err != nil {
-		return fmt.Errorf("read staged source pyproject.toml: %w", err)
+		return fmt.Errorf("read staged source auto_mas_core/_version.py: %w", err)
 	}
-	var doc struct {
-		Project struct {
-			Version string `toml:"version"`
-		} `toml:"project"`
+	actualSDK, err := parseCoreVersionPy(raw)
+	if err != nil {
+		return fmt.Errorf("parse staged source auto_mas_core/_version.py: %w", err)
 	}
-	if _, err := toml.Decode(string(raw), &doc); err != nil {
-		return fmt.Errorf("parse staged source pyproject.toml: %w", err)
-	}
-	if strings.TrimSpace(doc.Project.Version) != strings.TrimSpace(expectedSDK) {
-		return fmt.Errorf("staged source sdk %q mismatches target %q", doc.Project.Version, expectedSDK)
+	if !samePEP440Version(actualSDK, expectedSDK) {
+		return fmt.Errorf("staged source sdk %q mismatches target %q", actualSDK, expectedSDK)
 	}
 	return nil
 }
@@ -366,7 +460,7 @@ func resolveManagedPath(layout *config.Layout, rawPath string) (string, error) {
 	return cleaned, nil
 }
 
-func verifyInstalledCandidate(venvDir string, input SolverInput, target resolvedTarget, locked []LockedWheelRecord) (string, int, []string) {
+func verifyInstalledCandidate(venvDir string, input SolverInput, target resolvedTarget, markerEnv markerEnvironment, locked []LockedWheelRecord) (string, int, []string) {
 	pyVer, goos, goarch := target.pyVer, target.goos, target.goarch
 	sitePackages := filepath.Join(venvDir, "Lib", "site-packages")
 	if runtime.GOOS != "windows" {
@@ -420,13 +514,13 @@ func verifyInstalledCandidate(venvDir string, input SolverInput, target resolved
 			mismatches = append(mismatches, fmt.Sprintf("installed package %s==%s missing", wheel.Package, wheel.Version))
 			continue
 		}
-		if dist.version != wheel.Version {
+		if dist.version != wheel.Version && !samePEP440Version(dist.version, wheel.Version) {
 			mismatches = append(mismatches, fmt.Sprintf("installed %s version %q mismatches locked %q", wheel.Package, dist.version, wheel.Version))
 		}
 		if err := verifyWheelTags(filepath.Join(dist.dirPath, "WHEEL"), pyVer, goos, goarch); err != nil {
 			mismatches = append(mismatches, fmt.Sprintf("package %s wheel tags incompatible: %v", wheel.Package, err))
 		}
-		if _, pinned := pinnedSDK[wheel.Package]; pinned && !requiresExactSDK(dist.requiresDist, input.Target.SDKVersion) {
+		if _, pinned := pinnedSDK[wheel.Package]; pinned && !requiresExactSDK(dist.requiresDist, input.Target.SDKVersion, markerEnv) {
 			mismatches = append(mismatches, fmt.Sprintf("package %s METADATA does not pin %s==%s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
 		}
 		lines, recErrs := verifyDistRecord(venvDir, sitePackages, dist.dirName, filepath.Join(dist.dirPath, "RECORD"))
@@ -521,22 +615,198 @@ func verifyWheelTags(path string, pyVer PythonVersion, goos, goarch string) erro
 	return fmt.Errorf("no WHEEL tag in %v matches %s/%s python %s", tags, goos, goarch, pyVer)
 }
 
-func requiresExactSDK(requiresDist []string, sdkVersion string) bool {
-	want := "==" + strings.TrimSpace(sdkVersion)
+// strictTargetMarkerEnvironment 构造候选核验使用的严格 marker 环境：
+// 绝不沿用进度估算环境里写死的 Windows platform_release/platform_version，
+// 仅在候选解释器探针返回真实值时填入；缺失真实值时删除对应键以失败关闭。
+func strictTargetMarkerEnvironment(target resolvedTarget, probedEnv map[string]string) markerEnvironment {
+	env := targetMarkerEnvironment(target.pyVer, target.goos, target.goarch)
+	delete(env.values, "platform_release")
+	delete(env.values, "platform_version")
+	for _, key := range []string{"platform_release", "platform_version"} {
+		if val := strings.TrimSpace(probedEnv[key]); val != "" {
+			env.values[key] = val
+		}
+	}
+	return env
+}
+
+func requiresExactSDK(requiresDist []string, sdkVersion string, env markerEnvironment) bool {
+	targetVer, err := parsePEP440(sdkVersion)
+	if err != nil {
+		return false
+	}
 	for _, raw := range requiresDist {
-		reqPart, _, _ := strings.Cut(raw, ";")
+		reqPart, markerPart, hasMarker := strings.Cut(raw, ";")
 		reqPart = strings.TrimSpace(reqPart)
-		splitAt := strings.IndexAny(reqPart, " <>!=~([")
+		splitAt := strings.IndexAny(reqPart, " \t<>!=~([@")
 		if splitAt <= 0 || normalizePackageName(reqPart[:splitAt]) != coreDistributionName {
 			continue
 		}
-		for _, clause := range strings.Split(strings.ReplaceAll(reqPart[splitAt:], " ", ""), ",") {
-			if clause == want {
-				return true
+		rest := strings.TrimSpace(reqPart[splitAt:])
+		if strings.HasPrefix(rest, "[") {
+			closeIdx := strings.IndexByte(rest, ']')
+			if closeIdx < 0 {
+				continue
 			}
+			rest = strings.TrimSpace(rest[closeIdx+1:])
+		}
+		if strings.HasPrefix(rest, "@") {
+			continue
+		}
+		if strings.HasPrefix(rest, "(") {
+			if !strings.HasSuffix(rest, ")") {
+				continue
+			}
+			rest = strings.TrimSpace(rest[1 : len(rest)-1])
+		}
+		if hasMarker {
+			marker := strings.TrimSpace(markerPart)
+			if marker != "" && !markerAppliesUnconditionallyToTarget(marker, env) {
+				continue
+			}
+		}
+		if specifierPinsExactSDK(rest, targetVer, strings.TrimSpace(sdkVersion)) {
+			return true
 		}
 	}
 	return false
+}
+
+// specifierPinsExactSDK 按 PEP 440 版本说明符规范核验所有逗号分隔子句：
+// 必须至少有一条精确锁定子句（==V 或 ===V，非通配），且其余全部子句（含 !=V.*、有序比较、~=）均不得排除目标 SDK。
+func specifierPinsExactSDK(specifier string, target pep440Version, rawSDK string) bool {
+	compact := strings.ReplaceAll(strings.ReplaceAll(specifier, " ", ""), "\t", "")
+	if compact == "" {
+		return false
+	}
+	hasExactPin := false
+	for _, clause := range strings.Split(compact, ",") {
+		if clause == "" {
+			return false
+		}
+		switch {
+		case strings.HasPrefix(clause, "==="):
+			if clause[3:] != rawSDK {
+				return false
+			}
+			hasExactPin = true
+		case strings.HasPrefix(clause, "=="):
+			v := clause[2:]
+			if prefixRaw, wildcard := strings.CutSuffix(v, ".*"); wildcard {
+				prefix, err := parsePEP440(prefixRaw)
+				if err != nil || len(prefix.local) > 0 || !target.matchesPrefix(prefix) {
+					return false
+				}
+			} else {
+				spec, err := parsePEP440(v)
+				if err != nil || !target.matchesExact(spec) {
+					return false
+				}
+				hasExactPin = true
+			}
+		case strings.HasPrefix(clause, "!="):
+			v := clause[2:]
+			if prefixRaw, wildcard := strings.CutSuffix(v, ".*"); wildcard {
+				prefix, err := parsePEP440(prefixRaw)
+				if err != nil || len(prefix.local) > 0 || target.matchesPrefix(prefix) {
+					return false
+				}
+			} else {
+				spec, err := parsePEP440(v)
+				if err != nil || target.matchesExact(spec) {
+					return false
+				}
+			}
+		case strings.HasPrefix(clause, "~="):
+			spec, err := parsePEP440(clause[2:])
+			if err != nil || len(spec.release) < 2 || len(spec.local) > 0 {
+				return false
+			}
+			if !matchesOrderedClause(target, ">=", spec) {
+				return false
+			}
+			prefix := pep440Version{epoch: spec.epoch, release: spec.release[:len(spec.release)-1]}
+			if !target.matchesPrefix(prefix) {
+				return false
+			}
+		case strings.HasPrefix(clause, "<="):
+			spec, err := parsePEP440(clause[2:])
+			if err != nil || len(spec.local) > 0 || !matchesOrderedClause(target, "<=", spec) {
+				return false
+			}
+		case strings.HasPrefix(clause, ">="):
+			spec, err := parsePEP440(clause[2:])
+			if err != nil || len(spec.local) > 0 || !matchesOrderedClause(target, ">=", spec) {
+				return false
+			}
+		case strings.HasPrefix(clause, "<"):
+			spec, err := parsePEP440(clause[1:])
+			if err != nil || len(spec.local) > 0 || !matchesOrderedClause(target, "<", spec) {
+				return false
+			}
+		case strings.HasPrefix(clause, ">"):
+			spec, err := parsePEP440(clause[1:])
+			if err != nil || len(spec.local) > 0 || !matchesOrderedClause(target, ">", spec) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return hasExactPin
+}
+
+// matchesOrderedClause 实现 PEP 440 有序比较（<=、>=、<、>），包含 <V 排除 V 的预发布、>V 排除 V 的后发布规则。
+func matchesOrderedClause(candidate pep440Version, op string, spec pep440Version) bool {
+	pub := candidate
+	pub.local = nil
+	cmp := pub.compare(spec)
+	switch op {
+	case "<=":
+		return cmp <= 0
+	case ">=":
+		return cmp >= 0
+	case "<":
+		if cmp >= 0 {
+			return false
+		}
+		// PEP 440: <V 不得匹配同发布号上的 pre-release（除非 V 自身是 pre/dev 版本）。
+		if spec.preKind == "" && !spec.hasDev && !spec.hasPost &&
+			(pub.preKind != "" || pub.hasDev) &&
+			pub.epoch == spec.epoch && pub.compareRelease(spec) == 0 {
+			return false
+		}
+		return true
+	case ">":
+		if cmp <= 0 {
+			return false
+		}
+		// PEP 440: >V 不得匹配同发布号上的 post-release（除非 V 自身是 post 版本）。
+		if !spec.hasPost && pub.hasPost &&
+			pub.epoch == spec.epoch && pub.compareRelease(spec) == 0 &&
+			pub.preKind == spec.preKind && pub.preNum == spec.preNum &&
+			pub.hasDev == spec.hasDev && pub.devNum == spec.devNum {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// markerAppliesUnconditionallyToTarget 拒绝带 extra 变量、无法求值或不匹配目标平台的 marker。
+func markerAppliesUnconditionallyToTarget(marker string, env markerEnvironment) bool {
+	tokens, err := tokenizeMarker(marker)
+	if err != nil {
+		return false
+	}
+	for _, tok := range tokens {
+		if tok.kind == markerTokenIdentifier && tok.value == "extra" {
+			return false
+		}
+	}
+	reachable, err := evaluateMarker(marker, env)
+	return err == nil && reachable
 }
 
 func verifyDistRecord(venvDir, sitePackages, distInfoDirName, recordPath string) ([]string, []string) {
@@ -617,26 +887,29 @@ func sourceAllowedByInput(selectedKey, selectedIndexURL string, allowed []Solver
 	return false
 }
 
-func (s *CandidateService) verifyCandidateInterpreter(ctx context.Context, venvDir, pythonVersion string, target resolvedTarget, line LineFunc) error {
+const candidateProbeEnvPrefix = "MAS_PROBE_ENV="
+
+func (s *CandidateService) verifyCandidateInterpreter(ctx context.Context, venvDir, pythonVersion string, target resolvedTarget, line LineFunc) (map[string]string, error) {
 	wantSysPlatform := "linux"
 	if target.goos == "windows" {
 		wantSysPlatform = "win32"
 	}
 	info, err := os.Lstat(filepath.Join(venvDir, "pyvenv.cfg"))
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("candidate pyvenv.cfg missing or invalid")
+		return nil, errors.New("candidate pyvenv.cfg missing or invalid")
 	}
 	pythonExe := config.PythonExecutableInVenv(venvDir)
 	if exeInfo, err := os.Lstat(pythonExe); err != nil || exeInfo.IsDir() {
-		return errors.New("candidate python executable missing")
+		return nil, errors.New("candidate python executable missing")
 	}
 	// 同时核验候选解释器真实 Python 精确版本、OS 平台（sys.platform）与 CPU 架构（platform.machine），
-	// 防止纯 Python wheel 在不匹配的宿主机/解释器平台上以声明值蒙混过关。
-	const probeScript = "import platform, sys; " +
+	// 并回传真实 platform_release / platform_version 供 marker 求值，防止沿用写死值判反。
+	const probeScript = "import json, platform, sys; " +
 		"ver = '.'.join(map(str, sys.version_info[:3])); " +
 		"m = platform.machine().lower(); " +
 		"arch = 'amd64' if m in ('amd64', 'x86_64', 'x64') else ('arm64' if m in ('arm64', 'aarch64') else m); " +
-		"sys.exit(0 if (ver == sys.argv[1] and sys.platform == sys.argv[2] and arch == sys.argv[3]) else 1)"
+		"sys.exit(1) if not (ver == sys.argv[1] and sys.platform == sys.argv[2] and arch == sys.argv[3]) else " +
+		"print('MAS_PROBE_ENV=' + json.dumps({'platform_release': platform.release(), 'platform_version': platform.version()}))"
 	res, err := s.runner.Run(ctx, []string{
 		"run", "--no-project", "--no-python-downloads", "--python", pythonExe,
 		pythonExe, "-I", "-S", "-c", probeScript,
@@ -651,10 +924,25 @@ func (s *CandidateService) verifyCandidateInterpreter(ctx context.Context, venvD
 		Line:             line,
 	}))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return fmt.Errorf("candidate python version/platform probe exited with %d", res.ExitCode)
+		return nil, fmt.Errorf("candidate python version/platform probe exited with %d", res.ExitCode)
+	}
+	return parseCandidateProbeEnv(res.Stdout), nil
+}
+
+func parseCandidateProbeEnv(stdout string) map[string]string {
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		payload, ok := strings.CutPrefix(line, candidateProbeEnvPrefix)
+		if !ok {
+			continue
+		}
+		var parsed map[string]string
+		if err := json.Unmarshal([]byte(payload), &parsed); err == nil {
+			return parsed
+		}
 	}
 	return nil
 }

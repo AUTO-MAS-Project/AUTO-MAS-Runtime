@@ -77,6 +77,10 @@ func ReadManagedFile(ctx context.Context, layout *config.Layout, path string, li
 
 // ReplaceManagedFile 在同目录同步临时文件后原子替换普通文件。
 func ReplaceManagedFile(ctx context.Context, layout *config.Layout, path string, data []byte) error {
+	return writeManagedFile(ctx, layout, path, data)
+}
+
+func writeManagedFile(ctx context.Context, layout *config.Layout, path string, data []byte) error {
 	c, err := managedPOSIX(ctx, layout, filepath.Dir(path), true)
 	if err != nil {
 		return err

@@ -24,6 +24,15 @@ const (
 var (
 	hex40Pattern   = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	pep503Splitter = regexp.MustCompile(`[-_.]+`)
+	pep440Pattern  = regexp.MustCompile(
+		`(?i)^v?` +
+			`(?:(?P<epoch>[0-9]+)!)?` +
+			`(?P<release>[0-9]+(?:\.[0-9]+)*)` +
+			`(?:[-_.]?(?P<pre_l>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>[0-9]+)?)?` +
+			`(?:-(?P<post_n1>[0-9]+)|[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?)?` +
+			`(?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?` +
+			`(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?$`,
+	)
 )
 
 // SolverInput 描述 Electron 提交给 Runtime 的单轮完整联合求解输入（solver-input.json）。
@@ -75,22 +84,16 @@ type resolvedTarget struct {
 
 // SolveEvidence 记录 Runtime 执行 uv 联合求解的逐源原始尝试证据（evidence.json）。
 type SolveEvidence struct {
-	SchemaVersion      int             `json:"schemaVersion"`
-	OperationID        string          `json:"operationId"`
-	GeneratedAt        string          `json:"generatedAt"`
-	UVVersion          string          `json:"uvVersion"`
-	Outcome            string          `json:"outcome"`
-	SolverInputDigest  string          `json:"solverInputDigest"`
-	SelectedSource     string          `json:"selectedSource,omitempty"`
-	SelectedIndexURL   string          `json:"selectedIndexUrl,omitempty"`
-	LockPath           string          `json:"lockPath,omitempty"`
-	LockSHA256         string          `json:"lockSha256,omitempty"`
-	LockSizeBytes      int64           `json:"lockSizeBytes,omitempty"`
-	TargetSourceCommit string          `json:"targetSourceCommit,omitempty"`
-	SDKVersion         string          `json:"sdkVersion"`
-	Platform           string          `json:"platform"`
-	BaselineDigest     string          `json:"baselineDigest"`
-	SourceAttempts     []SourceAttempt `json:"sourceAttempts"`
+	SchemaVersion     int             `json:"schemaVersion"`
+	OperationID       string          `json:"operationId"`
+	GeneratedAt       string          `json:"generatedAt"`
+	UVVersion         string          `json:"uvVersion"`
+	Outcome           string          `json:"outcome"`
+	SolverInputDigest string          `json:"solverInputDigest"`
+	SelectedSource    string          `json:"selectedSource,omitempty"`
+	SelectedIndexURL  string          `json:"selectedIndexUrl,omitempty"`
+	LockSHA256        string          `json:"lockSha256,omitempty"`
+	SourceAttempts    []SourceAttempt `json:"sourceAttempts"`
 }
 
 // SourceAttempt 记录单个包索引源上一次 uv 求解尝试的退出状态、分类与受限原始输出。
@@ -277,6 +280,258 @@ func normalizePackageName(name string) string {
 		return ""
 	}
 	return strings.ToLower(pep503Splitter.ReplaceAllString(trimmed, "-"))
+}
+
+type pep440Version struct {
+	epoch   string
+	release []string
+	preKind string
+	preNum  string
+	hasPost bool
+	postNum string
+	hasDev  bool
+	devNum  string
+	local   []string
+}
+
+func trimLeadingZeros(digits string) string {
+	res := strings.TrimLeft(digits, "0")
+	if res == "" {
+		return "0"
+	}
+	return res
+}
+
+func isAllDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareDecimalStrings(a, b string) int {
+	a, b = trimLeadingZeros(a), trimLeadingZeros(b)
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+// parsePEP440 按 PEP 440 解析精确版本号，用于 SDK 与插件版本说明符严格比对。
+func parsePEP440(raw string) (pep440Version, error) {
+	trimmed := strings.TrimSpace(raw)
+	match := pep440Pattern.FindStringSubmatch(trimmed)
+	if match == nil {
+		return pep440Version{}, fmt.Errorf("invalid PEP 440 version %q", raw)
+	}
+	sub := func(name string) string {
+		if idx := pep440Pattern.SubexpIndex(name); idx >= 0 {
+			return match[idx]
+		}
+		return ""
+	}
+
+	v := pep440Version{epoch: "0"}
+	if epoch := sub("epoch"); epoch != "" {
+		v.epoch = trimLeadingZeros(epoch)
+	}
+	releaseParts := strings.Split(sub("release"), ".")
+	v.release = make([]string, len(releaseParts))
+	for i, part := range releaseParts {
+		v.release[i] = trimLeadingZeros(part)
+	}
+	if preLabel := strings.ToLower(sub("pre_l")); preLabel != "" {
+		switch preLabel {
+		case "alpha", "a":
+			v.preKind = "a"
+		case "beta", "b":
+			v.preKind = "b"
+		default:
+			v.preKind = "rc"
+		}
+		v.preNum = trimLeadingZeros(sub("pre_n"))
+	}
+	if postN1 := sub("post_n1"); postN1 != "" {
+		v.hasPost = true
+		v.postNum = trimLeadingZeros(postN1)
+	} else if sub("post_l") != "" {
+		v.hasPost = true
+		v.postNum = trimLeadingZeros(sub("post_n2"))
+	}
+	if sub("dev_l") != "" {
+		v.hasDev = true
+		v.devNum = trimLeadingZeros(sub("dev_n"))
+	}
+	if local := strings.ToLower(sub("local")); local != "" {
+		segments := pep503Splitter.Split(local, -1)
+		v.local = make([]string, len(segments))
+		for i, seg := range segments {
+			if isAllDigits(seg) {
+				v.local[i] = trimLeadingZeros(seg)
+			} else {
+				v.local[i] = seg
+			}
+		}
+	}
+	return v, nil
+}
+
+func (v pep440Version) releaseAt(i int) string {
+	if i < len(v.release) {
+		return v.release[i]
+	}
+	return "0"
+}
+
+func (v pep440Version) compareRelease(other pep440Version) int {
+	n := max(len(v.release), len(other.release))
+	for i := 0; i < n; i++ {
+		if c := compareDecimalStrings(v.releaseAt(i), other.releaseAt(i)); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+// matchesExact 实现 PEP 440 的 == 版本匹配：自动零补齐不同长度发布段（如 5.10b1 匹配 5.10.0b1），
+// 且仅当说明符自身声明 local 段时才校验 candidate 的 local 段。
+func (candidate pep440Version) matchesExact(spec pep440Version) bool {
+	if candidate.epoch != spec.epoch || candidate.compareRelease(spec) != 0 {
+		return false
+	}
+	if candidate.preKind != spec.preKind || candidate.preNum != spec.preNum {
+		return false
+	}
+	if candidate.hasPost != spec.hasPost || candidate.postNum != spec.postNum {
+		return false
+	}
+	if candidate.hasDev != spec.hasDev || candidate.devNum != spec.devNum {
+		return false
+	}
+	if len(spec.local) > 0 {
+		return slices.Equal(candidate.local, spec.local)
+	}
+	return true
+}
+
+// matchesPrefix 实现 PEP 440 的通配前缀匹配（==V.* / !=V.*）：
+// 比较 epoch 与 prefix 声明的前 N 段发布号（不足补零）及可选 pre/post/dev 段。
+func (candidate pep440Version) matchesPrefix(prefix pep440Version) bool {
+	if len(prefix.local) > 0 || candidate.epoch != prefix.epoch {
+		return false
+	}
+	for i, seg := range prefix.release {
+		if compareDecimalStrings(candidate.releaseAt(i), seg) != 0 {
+			return false
+		}
+	}
+	if prefix.preKind != "" && (candidate.preKind != prefix.preKind || candidate.preNum != prefix.preNum) {
+		return false
+	}
+	if prefix.hasPost && (!candidate.hasPost || candidate.postNum != prefix.postNum) {
+		return false
+	}
+	if prefix.hasDev && (!candidate.hasDev || candidate.devNum != prefix.devNum) {
+		return false
+	}
+	return true
+}
+
+// compare 按 PEP 440 全序比较两个版本（与 Python packaging.version.Version 排序一致）。
+func (v pep440Version) compare(other pep440Version) int {
+	if c := compareDecimalStrings(v.epoch, other.epoch); c != 0 {
+		return c
+	}
+	if c := v.compareRelease(other); c != 0 {
+		return c
+	}
+	preRank := func(x pep440Version) (int, string) {
+		switch {
+		case x.preKind == "" && !x.hasPost && x.hasDev:
+			return 0, "0"
+		case x.preKind == "a":
+			return 1, x.preNum
+		case x.preKind == "b":
+			return 2, x.preNum
+		case x.preKind == "rc":
+			return 3, x.preNum
+		default:
+			return 4, "0"
+		}
+	}
+	aPre, aPreN := preRank(v)
+	bPre, bPreN := preRank(other)
+	if aPre != bPre {
+		if aPre < bPre {
+			return -1
+		}
+		return 1
+	}
+	if c := compareDecimalStrings(aPreN, bPreN); c != 0 {
+		return c
+	}
+	if v.hasPost != other.hasPost {
+		if !v.hasPost {
+			return -1
+		}
+		return 1
+	}
+	if v.hasPost {
+		if c := compareDecimalStrings(v.postNum, other.postNum); c != 0 {
+			return c
+		}
+	}
+	if v.hasDev != other.hasDev {
+		if v.hasDev {
+			return -1
+		}
+		return 1
+	}
+	if v.hasDev {
+		if c := compareDecimalStrings(v.devNum, other.devNum); c != 0 {
+			return c
+		}
+	}
+	n := min(len(v.local), len(other.local))
+	for i := 0; i < n; i++ {
+		aNum, bNum := isAllDigits(v.local[i]), isAllDigits(other.local[i])
+		switch {
+		case aNum && bNum:
+			if c := compareDecimalStrings(v.local[i], other.local[i]); c != 0 {
+				return c
+			}
+		case aNum != bNum:
+			if aNum {
+				return 1
+			}
+			return -1
+		default:
+			if c := strings.Compare(v.local[i], other.local[i]); c != 0 {
+				return c
+			}
+		}
+	}
+	if len(v.local) != len(other.local) {
+		if len(v.local) < len(other.local) {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func samePEP440Version(left, right string) bool {
+	a, errA := parsePEP440(left)
+	b, errB := parsePEP440(right)
+	return errA == nil && errB == nil && a.compare(b) == 0
 }
 
 func parseTargetPlatform(platform string) (goos, goarch string, err error) {
