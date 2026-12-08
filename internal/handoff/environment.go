@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
@@ -31,16 +32,16 @@ func EnvironmentDigest(root string) (string, error) {
 			return err
 		}
 		name := filepath.ToSlash(rel)
-		if d.IsDir() {
-			fmt.Fprintf(sum, "D%d:%s", len(name), name)
-			return nil
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			target, err := os.Readlink(path)
+		if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			target, err := validateVenvSymlink(root, path, rel)
 			if err != nil {
 				return err
 			}
 			fmt.Fprintf(sum, "L%d:%s->%d:%s", len(name), name, len(target), target)
+			return nil
+		}
+		if d.IsDir() {
+			fmt.Fprintf(sum, "D%d:%s", len(name), name)
 			return nil
 		}
 		if !d.Type().IsRegular() {
@@ -59,6 +60,27 @@ func EnvironmentDigest(root string) (string, error) {
 		return nil
 	})
 	return "sha256:" + hex.EncodeToString(sum.Sum(nil)), err
+}
+
+var interpreterLink = regexp.MustCompile(`^python(?:[0-9]+(?:\.[0-9]+)*)?t?$`)
+
+func validateVenvSymlink(root, path, rel string) (string, error) {
+	if runtime.GOOS == "windows" || filepath.Dir(rel) != "bin" ||
+		!interpreterLink.MatchString(filepath.Base(rel)) || filepath.Join(root, rel) != filepath.Clean(path) {
+		return "", fmt.Errorf("unsupported environment symlink or reparse point %s", rel)
+	}
+	target, err := os.Readlink(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("environment symlink %s does not resolve to a regular file", rel)
+	}
+	return target, nil
 }
 
 var packageSeparator = regexp.MustCompile("[-_.]+")
@@ -103,10 +125,37 @@ func checkVersions(root string, excluded map[string][]string) error {
 		if err != nil {
 			return err
 		}
+		if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			_, err = validateVenvSymlink(root, path, rel)
+			return err
+		}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return fmt.Errorf("unsupported environment entry %s", path)
+		}
 		if !d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".dist-info") {
 			return nil
 		}
-		f, err := os.Open(filepath.Join(path, "METADATA"))
+		metadata := filepath.Join(path, "METADATA")
+		info, err := os.Lstat(metadata)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			rel, err := filepath.Rel(root, metadata)
+			if err != nil {
+				return err
+			}
+			_, err = validateVenvSymlink(root, metadata, rel)
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("distribution metadata %s is not a regular file", metadata)
+		}
+		f, err := os.Open(metadata)
 		if err != nil {
 			return err
 		}
@@ -143,7 +192,7 @@ func checkVersions(root string, excluded map[string][]string) error {
 				return fail("VERSION_REVOKED", false, fmt.Errorf("%s==%s", name, version))
 			}
 		}
-		return filepath.SkipDir
+		return nil
 	})
 	if err == nil && !found {
 		return errors.New("cannot verify installed packages")

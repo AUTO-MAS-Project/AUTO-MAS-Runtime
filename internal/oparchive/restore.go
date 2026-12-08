@@ -1,35 +1,81 @@
 package oparchive
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 )
 
-// Restore replays the entire verified batch on every retry. No receipt is needed
-// after a crash between the two renames of any one root.
-func Restore(root, id string, r Record) error {
+// Restore 每次重试都重放整批已校验数据，即使上次在两次改名之间中断。
+func Restore(ctx context.Context, layout *config.Layout, root, id string, r Record, auditor filesystem.Auditor) (err error) {
+	root = filepath.Clean(root)
 	if _, err := archiveDir(root, id, false); err != nil {
 		return err
 	}
 	if err := checkRecord(id, r); err != nil {
 		return err
 	}
-	staged, err := os.MkdirTemp(root, ".operation-restore-")
+	operator, err := filesystem.New(ctx, layout, auditor)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(staged)
+	dataLayout, err := config.NewLayout(root, root)
+	if err != nil {
+		return err
+	}
+	workspace := restoreWorkspace{dataLayout, operator, id}
+	staged, clean, err := workspace.temporaryDirectory(ctx, ".operation-restore-")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, clean()) }()
 	if _, _, err := inspect(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, staged); err != nil {
 		return err
 	}
-	return install(root, staged, os.Rename)
+	return workspace.install(ctx, staged, os.Rename)
 }
 
-func install(root, staged string, rename func(string, string) error) error {
-	old, err := os.MkdirTemp(root, ".operation-displaced-")
+type restoreWorkspace struct {
+	dataLayout *config.Layout
+	operator   *filesystem.Operator
+	id         string
+}
+
+func (w restoreWorkspace) temporaryDirectory(ctx context.Context, prefix string) (string, func() error, error) {
+	root := w.dataLayout.AppRoot()
+	dir, err := os.MkdirTemp(root, prefix)
+	if err != nil {
+		return "", nil, err
+	}
+	info, err := filesystem.InspectManagedDirectory(ctx, w.dataLayout, dir)
+	if err != nil {
+		return "", nil, err
+	}
+	if !info.Exists || info.Identity == nil {
+		return "", nil, fmt.Errorf("inspect restore directory %q: %w", dir, filesystem.ErrIdentityChanged)
+	}
+	return dir, func() error {
+		_, err := w.operator.RemoveTree(ctx, filesystem.DeleteRequest{
+			Kind:             filesystem.DeleteOperationRestore,
+			Target:           dir,
+			OperationID:      w.id,
+			Reason:           "clean operation restore workspace",
+			RestoreDataRoot:  root,
+			ExpectedIdentity: info.Identity,
+		})
+		return err
+	}, nil
+}
+
+func (w restoreWorkspace) install(ctx context.Context, staged string, rename func(string, string) error) error {
+	root := w.dataLayout.AppRoot()
+	old, clean, err := w.temporaryDirectory(ctx, ".operation-displaced-")
 	if err != nil {
 		return err
 	}
@@ -39,7 +85,7 @@ func install(root, staged string, rename func(string, string) error) error {
 		info, statErr := os.Lstat(live)
 		switch {
 		case statErr == nil:
-			if !info.IsDir() {
+			if !info.IsDir() || info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
 				err = fmt.Errorf("invalid live directory %s", live)
 				break
 			}
@@ -73,5 +119,5 @@ func install(root, staged string, rename func(string, string) error) error {
 			return errors.Join(err, fmt.Errorf("displaced roots retained at %s: %w", old, rollback))
 		}
 	}
-	return errors.Join(err, os.RemoveAll(old))
+	return errors.Join(err, clean())
 }

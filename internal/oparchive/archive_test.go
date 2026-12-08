@@ -2,13 +2,42 @@ package oparchive
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 )
 
 const operationID = "01K9T1B000A1B2C3D4E5F6G7H8"
+
+type restoreAudit []filesystem.DeleteAuditRecord
+
+func (a *restoreAudit) RecordDeletion(_ context.Context, record filesystem.DeleteAuditRecord) error {
+	*a = append(*a, record)
+	return nil
+}
+
+func restoreLayout(t *testing.T, root string) *config.Layout {
+	t.Helper()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return layout
+}
+
+func testRestoreWorkspace(t *testing.T, root string, audit *restoreAudit) restoreWorkspace {
+	t.Helper()
+	op, err := filesystem.New(t.Context(), restoreLayout(t, t.TempDir()), audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return restoreWorkspace{restoreLayout(t, root), op, operationID}
+}
 
 func writeFile(t *testing.T, root, name, value string) {
 	t.Helper()
@@ -60,8 +89,21 @@ func TestQuiescentBackup_ChangesAfterOnlineSnapshot(t *testing.T) {
 	for name := range latest {
 		writeFile(t, root, name, "partial migration")
 	}
-	if err := Restore(root, operationID, refreshed); err != nil {
+	var audit restoreAudit
+	if err := Restore(t.Context(), restoreLayout(t, t.TempDir()), root, operationID, refreshed, &audit); err != nil {
 		t.Fatal(err)
+	}
+	if len(audit) != 4 {
+		t.Fatalf("restore audit = %+v, want two started/finished pairs", audit)
+	}
+	for i, pattern := range []string{".operation-displaced-*", ".operation-restore-*"} {
+		started, finished := audit[2*i], audit[2*i+1]
+		if ok, _ := filepath.Match(pattern, filepath.Base(started.Target)); !ok ||
+			filepath.Dir(started.Target) != root || started.OperationID != operationID ||
+			started.Kind != filesystem.DeleteOperationRestore || started.Phase != filesystem.DeleteAuditStarted ||
+			finished.Target != started.Target || finished.Phase != filesystem.DeleteAuditFinished || !finished.Removed {
+			t.Fatalf("unexpected restore audit: %+v / %+v", started, finished)
+		}
 	}
 	for name, value := range latest {
 		b, err := os.ReadFile(filepath.Join(root, name))
@@ -126,7 +168,8 @@ func TestRestore_RejectsInvalidArchiveBeforeSwitch(t *testing.T) {
 				}
 			}
 			f.Close()
-			if err := Restore(root, operationID, r); err == nil {
+			var audit restoreAudit
+			if err := Restore(t.Context(), restoreLayout(t, t.TempDir()), root, operationID, r, &audit); err == nil {
 				t.Fatal("accepted invalid archive")
 			}
 			b, err := os.ReadFile(filepath.Join(root, "config/a"))
@@ -138,13 +181,15 @@ func TestRestore_RejectsInvalidArchiveBeforeSwitch(t *testing.T) {
 }
 func TestInstall_SecondDirectoryFailureIsRetryable(t *testing.T) {
 	root := t.TempDir()
+	var audit restoreAudit
+	workspace := testRestoreWorkspace(t, root, &audit)
 	staged := t.TempDir()
 	for _, d := range directories {
 		writeFile(t, root, d+"/original", "before")
 		writeFile(t, staged, d+"/restored", "after")
 	}
 	fault := errors.New("injected second directory sharing violation")
-	err := install(root, staged, func(a, b string) error {
+	err := workspace.install(t.Context(), staged, func(a, b string) error {
 		if a == filepath.Join(staged, "data") {
 			return fault
 		}
@@ -158,12 +203,51 @@ func TestInstall_SecondDirectoryFailureIsRetryable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := install(root, staged, os.Rename); err != nil {
+	if err := workspace.install(t.Context(), staged, os.Rename); err != nil {
 		t.Fatal(err)
 	}
 	for _, d := range directories {
 		if _, err := os.Stat(filepath.Join(root, d, "restored")); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestRestoreCleanup_RejectsReplacedDirectories(t *testing.T) {
+	for _, prefix := range []string{".operation-restore-", ".operation-displaced-"} {
+		for _, kind := range []string{"directory", "symlink"} {
+			t.Run(prefix+kind, func(t *testing.T) {
+				root := t.TempDir()
+				var audit restoreAudit
+				workspace := testRestoreWorkspace(t, root, &audit)
+				dir, clean, err := workspace.temporaryDirectory(t.Context(), prefix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, dir, "original", "preserve")
+				if err := os.Rename(dir, dir+"-moved"); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "symlink" {
+					if err := os.Symlink(dir+"-moved", dir); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					writeFile(t, dir, "replacement", "preserve")
+				}
+				if err := clean(); err == nil || (kind == "directory" && !errors.Is(err, filesystem.ErrIdentityChanged)) {
+					t.Fatalf("cleanup error = %v, want identity or link rejection", err)
+				}
+				if _, err := os.Lstat(dir); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(filepath.Join(dir+"-moved", "original")); err != nil {
+					t.Fatal(err)
+				}
+				if len(audit) != 0 {
+					t.Fatalf("replacement was authorized for deletion: %+v", audit)
+				}
+			})
 		}
 	}
 }

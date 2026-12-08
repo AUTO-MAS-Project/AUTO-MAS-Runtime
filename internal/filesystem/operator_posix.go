@@ -47,7 +47,11 @@ func (o *Operator) RemoveTree(ctx context.Context, r DeleteRequest) (DeleteResul
 	if err != nil {
 		return DeleteResult{}, err
 	}
-	if !filepath.IsAbs(r.Target) || !within(o.layout.AppRoot(), r.Target) || filepath.Clean(r.Target) == o.layout.AppRoot() {
+	root := o.layout.AppRoot()
+	if r.Kind == DeleteOperationRestore {
+		root = r.RestoreDataRoot
+	}
+	if !filepath.IsAbs(r.Target) || !within(root, r.Target) || filepath.Clean(r.Target) == root {
 		return DeleteResult{}, &Error{code: protocol.CodePathOutsideManagedRoot, Operation: "authorize-delete", Path: r.Target, Err: ErrIdentityChanged}
 	}
 	if exact && filepath.Clean(expected) != filepath.Clean(r.Target) || !exact && (!within(o.layout.RepoDir(), r.Target) || filepath.Base(r.Target) != "__pycache__") {
@@ -58,8 +62,11 @@ func (o *Operator) RemoveTree(ctx context.Context, r DeleteRequest) (DeleteResul
 			return DeleteResult{}, ErrIdentityChanged
 		}
 	}
-	c, err := managedPOSIX(ctx, o.layout, filepath.Dir(r.Target), false)
+	c, err := openPOSIXDirectoryWithin(ctx, filepath.Dir(r.Target), false, root)
 	if errors.Is(err, os.ErrNotExist) {
+		if r.Kind == DeleteOperationRestore {
+			return DeleteResult{}, ErrIdentityChanged
+		}
 		return DeleteResult{}, nil
 	}
 	if err != nil {
@@ -70,6 +77,9 @@ func (o *Operator) RemoveTree(ctx context.Context, r DeleteRequest) (DeleteResul
 		return DeleteResult{}, errors.Join(err, c.close())
 	}
 	if !exists {
+		if r.Kind == DeleteOperationRestore {
+			return DeleteResult{}, errors.Join(ErrIdentityChanged, c.close())
+		}
 		return DeleteResult{}, c.close()
 	}
 	if r.ExpectedIdentity != nil && !r.ExpectedIdentity.Equal(&id) {

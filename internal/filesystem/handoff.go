@@ -2,12 +2,37 @@ package filesystem
 
 import (
 	"path/filepath"
+	"strings"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 )
 
 const RenameHandoff RenameKind = "operation_handoff"
 const DeleteHandoff DeleteKind = "operation_handoff"
+
+// DeleteOperationRestore 授权清理本次还原创建且已钉住身份的临时目录。
+const DeleteOperationRestore DeleteKind = "operation_restore"
+
+func operationRestoreDeletePath(r DeleteRequest) (string, bool, error) {
+	root := r.RestoreDataRoot
+	if !protocol.ValidOperationID(r.OperationID) || r.ExpectedIdentity == nil ||
+		!filepath.IsAbs(root) || root != filepath.Clean(root) ||
+		r.Target != filepath.Clean(r.Target) || filepath.Dir(r.Target) != root {
+		return "", false, ErrInvalidArgument
+	}
+	if _, err := config.NewLayout(root, root); err != nil {
+		return "", false, ErrInvalidArgument
+	}
+	name := filepath.Base(r.Target)
+	for _, prefix := range []string{".operation-restore-", ".operation-displaced-"} {
+		if suffix, ok := strings.CutPrefix(name, prefix); ok &&
+			suffix != "" && strings.Trim(suffix, "0123456789") == "" {
+			return r.Target, true, nil
+		}
+	}
+	return "", false, ErrInvalidArgument
+}
 
 func (o *Operator) handoffDeletePath(r DeleteRequest) (string, bool, error) {
 	if protocol.ValidOperationID(r.OperationID) {

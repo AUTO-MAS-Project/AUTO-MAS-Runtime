@@ -196,7 +196,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		}
 	}
 	if rollback && m.Kind == "full_upgrade" {
-		if err := oparchive.Restore(dataRoot, id, m.Backup); err != nil {
+		if err := oparchive.Restore(ctx, l, dataRoot, id, m.Backup, auditor); err != nil {
 			return nil, fail("RESTORE_FAILED", true, err)
 		}
 		result["recoveryResult"] = "retained_new_sdk_restored_data"

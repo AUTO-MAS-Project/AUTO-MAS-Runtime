@@ -23,6 +23,8 @@ func (o *Operator) expectedDeletePath(
 	switch request.Kind {
 	case DeleteHandoff:
 		return o.handoffDeletePath(request)
+	case DeleteOperationRestore:
+		return operationRestoreDeletePath(request)
 	case DeleteUVCache:
 		return o.layout.UVCacheDir(), true, nil
 	case DeleteUVVersion:
