@@ -96,10 +96,15 @@ func TestQuiescentBackup_ChangesAfterOnlineSnapshot(t *testing.T) {
 	if len(audit) != 4 {
 		t.Fatalf("restore audit = %+v, want two started/finished pairs", audit)
 	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i, pattern := range []string{".operation-displaced-*", ".operation-restore-*"} {
 		started, finished := audit[2*i], audit[2*i+1]
+		parentInfo, statErr := os.Stat(filepath.Dir(started.Target))
 		if ok, _ := filepath.Match(pattern, filepath.Base(started.Target)); !ok ||
-			filepath.Dir(started.Target) != root || started.OperationID != operationID ||
+			statErr != nil || !os.SameFile(rootInfo, parentInfo) || started.OperationID != operationID ||
 			started.Kind != filesystem.DeleteOperationRestore || started.Phase != filesystem.DeleteAuditStarted ||
 			finished.Target != started.Target || finished.Phase != filesystem.DeleteAuditFinished || !finished.Removed {
 			t.Fatalf("unexpected restore audit: %+v / %+v", started, finished)
