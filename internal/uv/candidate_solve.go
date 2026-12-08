@@ -437,7 +437,8 @@ func classifyUVSolveFailure(result UVResult, runErr error, offline bool) (string
 		return "tool_error", true, fmt.Sprintf("uv exited with unexpected code %d", result.ExitCode)
 	}
 	combined := strings.ToLower(result.Stderr + "\n" + result.Stdout)
-	for _, sig := range []string{"timed out", "timeout", "dns error", "no such host", "connection refused", "connection reset", "error sending request", "tls", "certificate", "network is unreachable", "failed to connect"} {
+	// 使用具体网络错误短语而非裸词 "timeout"/"tls"/"certificate"，避免将涉及 async-timeout、tlslite 等包名的无解冲突误判为网络故障。
+	for _, sig := range []string{"timed out", "connect timeout", "read timeout", "dns error", "no such host", "connection refused", "connection reset", "error sending request", "tls error", "tls handshake", "invalid certificate", "certificate verify failed", "unknown issuer", "network is unreachable", "failed to connect"} {
 		if strings.Contains(combined, sig) {
 			return "network_error", true, "uv network error: " + sig
 		}

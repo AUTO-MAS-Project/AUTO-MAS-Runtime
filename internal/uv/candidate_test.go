@@ -355,6 +355,16 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			wantIncomplete: []bool{false, false},
 		},
 		{
+			name: "unsatisfiable conflict mentioning async-timeout and tlslite stays unsolvable",
+			responses: []uv.UVResult{
+				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies:\nBecause async-timeout>=9.0 and tlslite==0.4.9 were not found, your project's requirements are unsatisfiable."},
+				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies:\nBecause async-timeout>=9.0 and tlslite==0.4.9 were not found, your project's requirements are unsatisfiable."},
+			},
+			wantCode:       protocol.CodeDependencyUnsolvable,
+			wantOutcome:    "unsolvable",
+			wantIncomplete: []bool{false, false},
+		},
+		{
 			name: "one unsolvable and one exit-1 artifact read failed must not classify unsolvable",
 			responses: []uv.UVResult{
 				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies"},
