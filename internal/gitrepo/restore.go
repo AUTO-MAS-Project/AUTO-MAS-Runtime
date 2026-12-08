@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -315,6 +316,12 @@ func VerifyTrackedCheckout(ctx context.Context, layout *config.Layout, dir, comm
 		return err
 	}
 	exclusions := repositoryCheckoutExclusions()
+	readFile := func(ctx context.Context, path string, limit int64) ([]byte, error) {
+		if runtime.GOOS == "windows" {
+			return filesystem.ReadExternalFile(ctx, path, limit)
+		}
+		return filesystem.ReadManagedFile(ctx, layout, path, limit)
+	}
 	return tree.Files().ForEach(func(file *object.File) error {
 		root, _, _ := strings.Cut(file.Name, "/")
 		if slices.Contains(exclusions, root) {
@@ -323,7 +330,7 @@ func VerifyTrackedCheckout(ctx context.Context, layout *config.Layout, dir, comm
 		if !filepath.IsLocal(filepath.FromSlash(file.Name)) {
 			return errors.New("invalid tracked source path")
 		}
-		match, err := trackedSourceMatches(ctx, filesystem.ReadExternalFile, file, filepath.Join(dir, filepath.FromSlash(file.Name)))
+		match, err := trackedSourceMatches(ctx, readFile, file, filepath.Join(dir, filepath.FromSlash(file.Name)))
 		if err != nil {
 			return err
 		}

@@ -4,10 +4,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/gitrepo"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
+	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
 func testSite(root string) string {
@@ -107,5 +112,37 @@ func TestEnvironment_RejectsDistributionSymlinks(t *testing.T) {
 				t.Fatal("accepted symlink in installed metadata")
 			}
 		})
+	}
+}
+
+func TestVerifyTrackedCheckout_AllowsFilesOver256KiB(t *testing.T) {
+	f := setup(t)
+	staged := filepath.Join(f.l.AppRoot(), "runtime", "candidates", opID, "repo")
+	repo, err := git.PlainInit(staged, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := strings.Repeat("a", 300*1024)
+	largePath := filepath.Join(staged, "res", "model.bin")
+	put(t, largePath, large)
+	if _, err := tree.Add("res/model.bin"); err != nil {
+		t.Fatal(err)
+	}
+	head, err := tree.Commit("large tracked asset", &git.CommitOptions{
+		Author: &object.Signature{Name: "T08", Email: "t08@example.invalid", When: time.Now()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gitrepo.VerifyTrackedCheckout(t.Context(), f.l, staged, head.String()); err != nil {
+		t.Fatalf("VerifyTrackedCheckout rejected >256KiB tracked file: %v", err)
+	}
+	put(t, largePath, "x"+large[1:])
+	if err := gitrepo.VerifyTrackedCheckout(t.Context(), f.l, staged, head.String()); err == nil {
+		t.Fatal("VerifyTrackedCheckout accepted modified >256KiB tracked file")
 	}
 }

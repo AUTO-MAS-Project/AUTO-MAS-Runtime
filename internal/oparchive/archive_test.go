@@ -225,7 +225,7 @@ func TestRestoreCleanup_RejectsReplacedDirectories(t *testing.T) {
 				root := t.TempDir()
 				var audit restoreAudit
 				workspace := testRestoreWorkspace(t, root, &audit)
-				dir, clean, err := workspace.temporaryDirectory(t.Context(), prefix)
+				dir, clean, err := workspace.temporaryDirectory(t.Context(), prefix+operationID+"-")
 				if err != nil {
 					t.Fatal(err)
 				}

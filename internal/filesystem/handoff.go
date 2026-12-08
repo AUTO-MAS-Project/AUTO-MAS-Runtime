@@ -25,7 +25,7 @@ func operationRestoreDeletePath(r DeleteRequest) (string, bool, error) {
 		return "", false, ErrInvalidArgument
 	}
 	name := filepath.Base(r.Target)
-	for _, prefix := range []string{".operation-restore-", ".operation-displaced-"} {
+	for _, prefix := range []string{".operation-restore-" + r.OperationID + "-", ".operation-displaced-" + r.OperationID + "-"} {
 		if suffix, ok := strings.CutPrefix(name, prefix); ok &&
 			suffix != "" && strings.Trim(suffix, "0123456789") == "" {
 			return r.Target, true, nil

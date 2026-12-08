@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
@@ -36,7 +37,7 @@ func Restore(ctx context.Context, layout *config.Layout, root, id string, r Reco
 		return err
 	}
 	workspace := restoreWorkspace{dataLayout, operator, id}
-	staged, clean, err := workspace.temporaryDirectory(ctx, ".operation-restore-")
+	staged, clean, err := workspace.temporaryDirectory(ctx, ".operation-restore-"+id+"-")
 	if err != nil {
 		return err
 	}
@@ -89,7 +90,7 @@ func (w restoreWorkspace) temporaryDirectory(ctx context.Context, prefix string)
 
 func (w restoreWorkspace) install(ctx context.Context, staged string, rename func(string, string) error) error {
 	root := w.dataLayout.AppRoot()
-	old, clean, err := w.temporaryDirectory(ctx, ".operation-displaced-")
+	old, clean, err := w.temporaryDirectory(ctx, ".operation-displaced-"+w.id+"-")
 	if err != nil {
 		return err
 	}
@@ -138,4 +139,61 @@ func (w restoreWorkspace) install(ctx context.Context, staged string, rename fun
 		return &CleanupPending{Cause: cleanErr}
 	}
 	return errors.Join(err, cleanErr)
+}
+
+// CleanPendingRestore removes leftover restore/displaced temp dirs for id under root.
+func CleanPendingRestore(ctx context.Context, layout *config.Layout, root, id string, auditor filesystem.Auditor) (bool, error) {
+	root = filepath.Clean(root)
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	prefixes := []string{".operation-restore-" + id + "-", ".operation-displaced-" + id + "-"}
+	var targets []string
+	for _, entry := range entries {
+		name := entry.Name()
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(name, prefix) {
+				targets = append(targets, filepath.Join(root, name))
+				break
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return false, nil
+	}
+	operator, err := filesystem.New(ctx, layout, auditor)
+	if err != nil {
+		return false, err
+	}
+	dataLayout, err := config.NewLayout(root, root)
+	if err != nil {
+		return false, err
+	}
+	pending := false
+	for _, dir := range targets {
+		info, err := filesystem.InspectManagedDirectory(ctx, dataLayout, dir)
+		if err != nil {
+			pending = true
+			continue
+		}
+		if !info.Exists || info.Identity == nil {
+			continue
+		}
+		deleted, err := operator.RemoveTree(ctx, filesystem.DeleteRequest{
+			Kind:             filesystem.DeleteOperationRestore,
+			Target:           dir,
+			OperationID:      id,
+			Reason:           "clean pending operation restore workspace",
+			RestoreDataRoot:  root,
+			ExpectedIdentity: info.Identity,
+		})
+		if err != nil || deleted.Partial || !deleted.AuditCompleted {
+			pending = true
+		}
+	}
+	return pending, nil
 }
