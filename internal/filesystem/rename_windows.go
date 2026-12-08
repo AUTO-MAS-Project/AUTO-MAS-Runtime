@@ -254,6 +254,8 @@ func (o *Operator) expectedRenamePaths(
 	request RenameRequest,
 ) (string, string, error) {
 	switch request.Kind {
+	case RenameHandoff:
+		return o.handoffPaths(request)
 	case RenameRepositoryToRetired:
 		destination, err := o.layout.RepoPreviousDir(request.OperationID)
 		return o.layout.RepoDir(), destination, wrapLayoutArgument(err)

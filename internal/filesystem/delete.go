@@ -112,7 +112,7 @@ func (k DeleteKind) String() string { return string(k) }
 
 func (k DeleteKind) Valid() bool {
 	switch k {
-	case DeleteUVCache,
+	case DeleteHandoff, DeleteUVCache,
 		DeleteUVVersion,
 		DeleteManagedVenv,
 		DeleteManagedPython,

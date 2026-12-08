@@ -1,0 +1,280 @@
+package handoff
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/lock"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/oparchive"
+	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
+)
+
+type audit struct{}
+
+func (audit) RecordDeletion(context.Context, filesystem.DeleteAuditRecord) error { return nil }
+
+const opID = "01K9T1B000A1B2C3D4E5F6G7H8"
+
+type fixture struct {
+	l                *config.Layout
+	data, cand, prev string
+	m                manifest
+}
+
+func put(t *testing.T, path, value string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+func setup(t *testing.T) *fixture {
+	t.Helper()
+	root := t.TempDir()
+	l, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{l: l, data: t.TempDir(), cand: filepath.Join(root, "runtime", "candidates", opID, "venv"), prev: filepath.Join(root, "runtime", "previous", opID, "venv")}
+	m := &f.m
+	m.SchemaVersion = 1
+	m.HandoffProtocol = 1
+	m.OperationID = opID
+	m.Kind = "online_plugin_batch"
+	m.ProcessHandoff.OldBackend = &struct {
+		PID       uint32
+		StartedAt time.Time
+	}{2147483647, time.Now().UTC()}
+	m.Target.AppVersion = "v1.1.0"
+	m.Baseline.AppVersion = "v1.0.0"
+	m.Baseline.SourceCommit = initRepo(t, l.RepoDir(), "baseline")
+	m.Target.TargetSourceCommit = m.Baseline.SourceCommit
+	m.Stage = "swapping"
+	m.Status = "in_progress"
+	m.Writer = "electron"
+	m.FailureEvidence.ExcludedVersions = map[string][]string{}
+	m.Candidate.VenvDir = "runtime/candidates/" + opID + "/venv"
+	for _, dir := range []string{"config", "data", "history"} {
+		put(t, filepath.Join(f.data, dir, "file"), dir)
+	}
+	put(t, filepath.Join(l.VenvDir(), "version"), "old")
+	put(t, filepath.Join(f.cand, "version"), "new")
+	m.Baseline.EnvironmentDigest, _ = EnvironmentDigest(l.VenvDir())
+	m.Candidate.CandidateDigest, _ = EnvironmentDigest(f.cand)
+	m.Backup, err = oparchive.Backup(f.data, opID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+func (f *fixture) run(t *testing.T, act string) (map[string]any, error) {
+	t.Helper()
+	body, err := json.Marshal(f.m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, manifestPath(f.l), string(body))
+	return Run(t.Context(), f.l, f.data, opID, act, audit{})
+}
+func (f *fixture) success(t *testing.T, act string) map[string]any {
+	t.Helper()
+	r, e := f.run(t, act)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return r
+}
+func checkText(t *testing.T, path, want string) {
+	t.Helper()
+	b, e := os.ReadFile(path)
+	if e != nil || string(b) != want {
+		t.Fatalf("%s=%q, %v, want %q", path, b, e, want)
+	}
+}
+func TestLostResultAndResume(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		f := setup(t)
+		if interrupted {
+			if err := os.MkdirAll(filepath.Dir(f.prev), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(f.l.VenvDir(), f.prev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.success(t, "swap")
+		for range 2 {
+			if r := f.success(t, "verify-takeover"); r["nextStage"] != "verifying_boot" {
+				t.Fatal(r)
+			}
+			f.success(t, "swap")
+		}
+		checkText(t, filepath.Join(f.prev, "version"), "old")
+		checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+		f.m.Stage = "rolling_back"
+		for range 2 {
+			r := f.success(t, "recover")
+			if r["restoreManifest"] != manifestPath(f.l) {
+				t.Fatal(r)
+			}
+		}
+		checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+	}
+}
+func initRepo(t *testing.T, dir, label string) string {
+	t.Helper()
+	r, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(dir, "file"), label)
+	tree, err := r.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tree.Add("file"); err != nil {
+		t.Fatal(err)
+	}
+	sha, err := tree.Commit(label, &git.CommitOptions{Author: &object.Signature{Name: "t", Email: "t@test.local", When: time.Now()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sha.String()
+}
+func TestHotUpdatePartialPair(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "same_sdk_hot_update"
+	f.m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
+
+	f.m.Target.TargetSourceCommit = initRepo(t, filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir), "target")
+	if e := os.MkdirAll(filepath.Dir(f.prev), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Rename(f.l.VenvDir(), f.prev); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Rename(f.cand, f.l.VenvDir()); e != nil {
+		t.Fatal(e)
+	}
+	f.success(t, "swap")
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "target")
+	f.m.Stage = "rolling_back"
+	r := f.success(t, "recover")
+	if r["skippedCommit"] != f.m.Target.TargetSourceCommit {
+		t.Fatal(r)
+	}
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+}
+func TestFullUpgradeRestoresDataKeepsEnvironment(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "full_upgrade"
+	f.success(t, "swap")
+	f.m.Stage = "rolling_back"
+	put(t, filepath.Join(f.data, "config", "file"), "bad")
+	r := f.success(t, "recover")
+	if r["recoveryResult"] != "retained_new_sdk_restored_data" {
+		t.Fatal(r)
+	}
+	checkText(t, filepath.Join(f.data, "config", "file"), "config")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+}
+func requireCode(t *testing.T, err error, code string) {
+	t.Helper()
+	var f *Failure
+	if !errors.As(err, &f) || f.Code != code {
+		t.Fatalf("got %v, want %s", err, code)
+	}
+}
+func TestExitGates(t *testing.T) {
+	f := setup(t)
+	s, e := lock.NewSet(t.Context(), f.l)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	owner, e := s.AcquireBackend(t.Context())
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = f.run(t, "swap")
+	requireCode(t, e, "BACKEND_STILL_RUNNING")
+	owner.Lease().Close()
+	put(t, f.l.BackendStateFile(), "unsettled")
+	_, e = f.run(t, "swap")
+	requireCode(t, e, "BACKEND_EXIT_UNCONFIRMED")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+}
+func TestRevocationBothDirections(t *testing.T) {
+	for _, previous := range []bool{false, true} {
+		f := setup(t)
+		path := f.cand
+		if previous {
+			path = f.l.VenvDir()
+		}
+		put(t, filepath.Join(path, "Lib", "site-packages", "pkg-1.dist-info", "METADATA"), "Name: pkg\nVersion: 1\n")
+		f.m.Candidate.CandidateDigest, _ = EnvironmentDigest(f.cand)
+		f.m.Baseline.EnvironmentDigest, _ = EnvironmentDigest(f.l.VenvDir())
+		if previous {
+			f.success(t, "swap")
+			f.m.Stage = "rolling_back"
+		}
+		f.m.FailureEvidence.ExcludedVersions = map[string][]string{"pkg": {"1.0.0"}}
+		act := "swap"
+		if previous {
+			act = "recover"
+		}
+		_, e := f.run(t, act)
+		requireCode(t, e, "VERSION_REVOKED")
+	}
+}
+func TestFirstRunExemptionRequiresEmptyUserData(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "first_run"
+	f.m.ProcessHandoff.OldBackend = nil
+	f.m.Backup = oparchive.Record{Executor: "none", VerifiedAtStop: "not_needed"}
+	f.data = t.TempDir()
+	if err := os.RemoveAll(f.l.VenvDir()); err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(f.data, "history", "old.txt"), "old")
+	_, err := f.run(t, "swap")
+	requireCode(t, err, "BACKUP_REQUIRED")
+	if err := os.Remove(filepath.Join(f.data, "history", "old.txt")); err != nil {
+		t.Fatal(err)
+	}
+	f.success(t, "swap")
+	f.success(t, "swap")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+	if _, err := os.Stat(f.prev); !os.IsNotExist(err) {
+		t.Fatalf("unexpected previous: %v", err)
+	}
+}
+
+func TestIdleLockWithoutProcessProof(t *testing.T) {
+	f := setup(t)
+	f.m.ProcessHandoff.OldBackend.PID = uint32(os.Getpid())
+	_, err := f.run(t, "verify-takeover")
+	requireCode(t, err, "BACKEND_STILL_RUNNING")
+	f.m.ProcessHandoff.OldBackend = nil
+	_, err = f.run(t, "verify-takeover")
+	requireCode(t, err, "BACKEND_EXIT_UNCONFIRMED")
+}
+
+func TestQuiescentBackupRequiredAtSwap(t *testing.T) {
+	f := setup(t)
+	put(t, filepath.Join(f.data, "history", "last"), "late write")
+	_, err := f.run(t, "swap")
+	requireCode(t, err, "BACKUP_INVALID")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+}

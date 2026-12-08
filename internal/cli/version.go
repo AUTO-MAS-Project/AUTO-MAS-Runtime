@@ -17,11 +17,12 @@ func versionCommand(deps *deps) *cobra.Command {
 		Short: "显示 Runtime 与协议版本",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			deps.exitCode = runOperation(
+			deps.exitCode = runOperationWithCapabilities(
 				deps.ctx,
 				deps,
 				commandPath(cmd),
 				protocol.StageRuntimeHandshake,
+				[]string{string(protocol.CapabilityOperationHandoff)},
 				func(ctx context.Context, emitter *protocol.Emitter) (sessionSuccess, error) {
 					return runVersion(ctx, deps.options.versionSource, emitter)
 				},
@@ -75,6 +76,7 @@ func runVersion(
 			"goVersion":                 info.GoVersion,
 			"alphaBackend":              "dev",
 			"bootstrapEnvironmentReuse": true,
+			"operationHandoff":          true,
 		},
 	}, nil
 }

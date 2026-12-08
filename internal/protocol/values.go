@@ -152,6 +152,7 @@ type Capability string
 
 // 协议 v1 的能力标识全集，逐项含义见 doc/架构设计.md「能力标识全集」。
 const (
+	CapabilityOperationHandoff Capability = "operation.handoff.v1"
 	CapabilityStartupResources Capability = "startup.resources.v1"
 	CapabilityStdinCancel      Capability = "stdin.cancel"
 	CapabilityStateV1          Capability = "state.v1"
@@ -173,6 +174,7 @@ var knownCapabilities = []Capability{
 	CapabilityStdinStatus,
 	CapabilityStdinActivate,
 	CapabilityStartupResources,
+	CapabilityOperationHandoff,
 }
 
 // AllCapabilities 按文档顺序返回全部稳定能力标识的防御性副本。
