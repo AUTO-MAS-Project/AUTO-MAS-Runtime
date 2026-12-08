@@ -255,8 +255,10 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		}
 		moves = append(moves, plan...)
 	}
-	if action == "verify-takeover" && len(moves) > 0 {
-		return result, nil
+	if action == "verify-takeover" {
+		if len(moves) > 0 || !hasActivatedRevision(ctx, l, version, revision) {
+			return result, nil
+		}
 	}
 	op, e := filesystem.New(ctx, l, auditor)
 	if e != nil {
@@ -297,6 +299,21 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		}
 	}
 	return result, nil
+}
+
+func hasActivatedRevision(ctx context.Context, l *config.Layout, version, revision string) bool {
+	s, err := state.NewStore(ctx, l)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = s.Close() }()
+	env, err := s.ReadEnvironment(ctx)
+	if err != nil {
+		return false
+	}
+	return env.Status == protocol.StateReadyToStart &&
+		env.LastSuccessful.Version == version &&
+		env.LastSuccessful.Commit == revision
 }
 
 var commit = regexp.MustCompile("^[0-9a-f]{40}$")

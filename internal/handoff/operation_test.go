@@ -278,3 +278,28 @@ func TestQuiescentBackupRequiredAtSwap(t *testing.T) {
 	requireCode(t, err, "BACKUP_INVALID")
 	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
 }
+
+func TestVerifyTakeoverRequiresPublishedRevisionBeforeBoot(t *testing.T) {
+	f := setup(t)
+	if err := os.MkdirAll(filepath.Dir(f.prev), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.l.VenvDir(), f.prev); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.cand, f.l.VenvDir()); err != nil {
+		t.Fatal(err)
+	}
+	res := f.success(t, "verify-takeover")
+	if res["nextStage"] != nil {
+		t.Fatalf("expected verify-takeover to require swap when environment.json is missing, got %v", res["nextStage"])
+	}
+	swapped := f.success(t, "swap")
+	if swapped["nextStage"] != "verifying_boot" {
+		t.Fatalf("expected swap to publish revision and advance to verifying_boot, got %v", swapped["nextStage"])
+	}
+	res = f.success(t, "verify-takeover")
+	if res["nextStage"] != "verifying_boot" {
+		t.Fatalf("expected verify-takeover to advance after revision is published, got %v", res["nextStage"])
+	}
+}
