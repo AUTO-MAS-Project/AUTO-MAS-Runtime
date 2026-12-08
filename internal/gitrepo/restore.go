@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	git "github.com/go-git/go-git/v5"
@@ -48,11 +50,11 @@ func sourceTree(ctx context.Context, layout *config.Layout, commit string) (*git
 	return repository, tree, err
 }
 
-func trackedSourceMatches(ctx context.Context, reader *filesystem.ManagedSourceReader, file *object.File, path string) (bool, error) {
+func trackedSourceMatches(ctx context.Context, read func(context.Context, string, int64) ([]byte, error), file *object.File, path string) (bool, error) {
 	if (file.Mode != filemode.Regular && file.Mode != filemode.Executable) || file.Size < 0 || file.Size > maxRestoredSourceBytes {
 		return false, errors.New("tracked source has unsupported mode or size")
 	}
-	actual, err := reader.Read(ctx, path, file.Size+1)
+	actual, err := read(ctx, path, file.Size+1)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -93,7 +95,7 @@ func (goGitRepositoryReader) Restore(ctx context.Context, layout *config.Layout,
 		if err != nil {
 			return err
 		}
-		match, err := trackedSourceMatches(ctx, reader, file, path)
+		match, err := trackedSourceMatches(ctx, reader.Read, file, path)
 		if err != nil || match {
 			return err
 		}
@@ -281,4 +283,53 @@ func (s *Service) restoreOrFinishUnchanged(ctx context.Context, request SyncRequ
 		return SyncResult{}, serviceCommittedStateWriteError(protocol.StageWorkspaceCleanup, err)
 	}
 	return SyncResult{Revision: Revision{version: check.Version, branch: check.Branch, commit: check.Commit, sourceKey: check.Source}, Changed: true, Status: protocol.StateEnvironmentBroken, ControlCommandID: controlCommandID(request)}, nil
+}
+
+// VerifyTrackedCheckout checks HEAD and its tracked files at a managed source location.
+func VerifyTrackedCheckout(ctx context.Context, layout *config.Layout, dir, commit string) error {
+	lease, err := filesystem.PinManagedDirectory(ctx, layout, dir)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	repository, err := git.PlainOpen(dir)
+	if err != nil {
+		return err
+	}
+	head, err := repository.Head()
+	if err != nil {
+		return err
+	}
+	if head.Hash().String() != commit {
+		return errors.New("source commit mismatch")
+	}
+	revision, err := repository.CommitObject(head.Hash())
+	if err != nil {
+		return err
+	}
+	tree, err := revision.Tree()
+	if err != nil {
+		return err
+	}
+	if err := verifySourceTrees(ctx, repository, tree); err != nil {
+		return err
+	}
+	exclusions := repositoryCheckoutExclusions()
+	return tree.Files().ForEach(func(file *object.File) error {
+		root, _, _ := strings.Cut(file.Name, "/")
+		if slices.Contains(exclusions, root) {
+			return nil
+		}
+		if !filepath.IsLocal(filepath.FromSlash(file.Name)) {
+			return errors.New("invalid tracked source path")
+		}
+		match, err := trackedSourceMatches(ctx, filesystem.ReadExternalFile, file, filepath.Join(dir, filepath.FromSlash(file.Name)))
+		if err != nil {
+			return err
+		}
+		if !match {
+			return fmt.Errorf("tracked source checkout modified: %s", file.Name)
+		}
+		return nil
+	})
 }

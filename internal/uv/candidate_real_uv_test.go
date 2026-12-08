@@ -184,21 +184,33 @@ func findHostManagedPython312(t *testing.T, uvExe string) string {
 		t.Skipf("uv python dir unavailable: %v", err)
 	}
 	pythonDir := strings.TrimSpace(string(out))
-	matches, _ := filepath.Glob(filepath.Join(pythonDir, "cpython-3.12.13-*"))
-	if len(matches) == 0 {
+	if findManagedPython312Install(pythonDir) == "" {
 		t.Skipf("managed cpython-3.12.13 not installed under %s", pythonDir)
 	}
 	return pythonDir
 }
 
+func findManagedPython312Install(pythonDir string) string {
+	matches, _ := filepath.Glob(filepath.Join(pythonDir, "cpython-3.12.13-*"))
+	exeRel := filepath.Join("bin", "python3")
+	if runtime.GOOS == "windows" {
+		exeRel = "python.exe"
+	}
+	for _, candidate := range matches {
+		if info, err := os.Stat(filepath.Join(candidate, exeRel)); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
+}
+
 // prepareTestManagedPythonDir places the test interpreter under the real Runtime layout.
 func prepareTestManagedPythonDir(t *testing.T, layout *config.Layout, hostPythonDir string) string {
 	t.Helper()
-	matches, _ := filepath.Glob(filepath.Join(hostPythonDir, "cpython-3.12.13-*"))
-	if len(matches) == 0 {
+	srcDir := findManagedPython312Install(hostPythonDir)
+	if srcDir == "" {
 		t.Skipf("managed cpython-3.12.13 not installed under %s", hostPythonDir)
 	}
-	srcDir := matches[0]
 	dstDir := filepath.Join(layout.PythonDir(), filepath.Base(srcDir))
 	if err := copyTestTree(srcDir, dstDir); err != nil {
 		t.Fatalf("copy managed python into layout.PythonDir: %v", err)
@@ -348,8 +360,10 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 		t.Fatalf("NewLayout: %v", err)
 	}
 	pythonDir = prepareTestManagedPythonDir(t, layout, pythonDir)
-	if err := os.MkdirAll(layout.VenvDir(), 0o700); err != nil {
-		t.Fatalf("mkdir active venv: %v", err)
+	cmd := exec.CommandContext(t.Context(), uvExe, "venv", "--python", "3.12.13", "--managed-python", "--no-python-downloads", layout.VenvDir())
+	cmd.Env = append(os.Environ(), "UV_PYTHON_INSTALL_DIR="+pythonDir)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create managed baseline: %v: %s", err, output)
 	}
 	activeSentinel := filepath.Join(layout.VenvDir(), "active.sentinel")
 	if err := os.WriteFile(activeSentinel, []byte("intact"), 0o600); err != nil {
@@ -469,7 +483,7 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		baselineDigest, err := handoff.EnvironmentDigest(layout.VenvDir())
+		baselineDigest, err := uv.EnvironmentDigest(t.Context(), layout, layout.VenvDir(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -523,6 +537,11 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 			}
 			return details
 		}
+		if runtimeExe != "" {
+			if details := run("baseline-digest"); details["environmentDigest"] != baselineDigest {
+				t.Fatalf("CLI baseline digest does not match: %v", details)
+			}
+		}
 		if details := run("verify-takeover"); details["nextStage"] != nil {
 			t.Fatalf("unmoved candidate reported active: %v", details)
 		}
@@ -536,12 +555,41 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 		if details := run("swap"); details["nextStage"] != "verifying_boot" {
 			t.Fatalf("partial swap did not converge: %v", details)
 		}
+		if _, err := os.Stat(filepath.Join(layout.VenvDir(), uv.ManagedPluginsMarker)); err != nil {
+			t.Fatal(err)
+		}
+		beforeImport, err := uv.EnvironmentDigest(t.Context(), layout, layout.VenvDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		python := config.PythonExecutableInVenv(layout.VenvDir())
+		probe := exec.CommandContext(t.Context(), python, "-E", "-c",
+			"import auto_mas_demo_plugin, pathlib; assert pathlib.Path(auto_mas_demo_plugin.__cached__).is_file()")
+		if out, err := probe.CombinedOutput(); err != nil {
+			t.Fatalf("real installed plugin import did not write bytecode: %v: %s", err, out)
+		}
+		afterImport, err := uv.EnvironmentDigest(t.Context(), layout, layout.VenvDir(), nil)
+		if err != nil || afterImport != beforeImport {
+			t.Fatalf("real Python bytecode changed the baseline digest: %v", err)
+		}
+		if err := os.Mkdir(filepath.Join(dataRoot, "config"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dataRoot, "config", "frontend_config.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if details := run("verify-takeover"); details["nextStage"] != "verifying_boot" {
 			t.Fatalf("moved source or venv failed takeover: %v", details)
+		}
+		if details := run("swap"); details["nextStage"] != "verifying_boot" {
+			t.Fatalf("swap replay rejected later frontend save: %v", details)
 		}
 		record["stage"] = "rolling_back"
 		if details := run("recover"); details["recoveryResult"] != "restored_previous" || details["skippedCommit"] != targetCommit {
 			t.Fatalf("matched environment and source were not recovered: %v", details)
+		}
+		if _, err := os.Stat(filepath.Join(layout.VenvDir(), uv.ManagedPluginsMarker)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("old M5 environment unexpectedly marked as managed: %v", err)
 		}
 	})
 

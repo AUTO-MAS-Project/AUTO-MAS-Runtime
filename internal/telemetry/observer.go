@@ -65,6 +65,7 @@ var knownCommands = map[string]struct{}{
 	"dependencies rebuild":       {},
 	"candidate solve":            {},
 	"candidate prepare":          {},
+	"operation baseline-digest":  {},
 	"operation verify-takeover":  {},
 	"operation backup-quiescent": {},
 	"operation swap":             {},

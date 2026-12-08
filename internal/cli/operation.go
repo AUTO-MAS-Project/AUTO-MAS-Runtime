@@ -15,19 +15,24 @@ func operationGroup(deps *deps) *cobra.Command {
 	var id, root string
 	group.PersistentFlags().StringVar(&id, "operation-id", "", "当前 Electron 操作编号")
 	group.PersistentFlags().StringVar(&root, "data-root", "", "用户数据根目录（默认应用根）")
-	for _, action := range []string{"verify-takeover", "backup-quiescent", "swap", "recover", "settle"} {
+	for _, action := range []string{"baseline-digest", "verify-takeover", "backup-quiescent", "swap", "recover", "settle"} {
 		cmd := &cobra.Command{Use: action, Args: cobra.NoArgs, Short: "执行 " + action, RunE: func(cmd *cobra.Command, _ []string) error {
 			if protocol.ValidOperationID(id) {
 				deps.handoffID = id
 			}
 			stage := protocol.StageWorkspaceSwap
 			switch action {
-			case "verify-takeover", "backup-quiescent":
+			case "baseline-digest", "verify-takeover", "backup-quiescent":
 				stage = protocol.StageWorkspaceVerify
 			case "settle":
 				stage = protocol.StageWorkspaceCleanup
 			}
 			deps.exitCode = runOperationWithStdinCancel(deps.ctx, deps, commandPath(cmd), stage, []string{string(protocol.CapabilityOperationHandoff), string(protocol.CapabilityStdinCancel)}, func(ctx context.Context, _ *protocol.Emitter) (sessionSuccess, error) {
+				if action == "baseline-digest" {
+					layout := deps.global.layout
+					digest, err := uv.EnvironmentDigest(ctx, layout, layout.VenvDir(), nil)
+					return sessionSuccess{message: "现役环境摘要", details: map[string]any{"environmentDigest": digest}}, err
+				}
 				verify := func(ctx context.Context, request uv.CandidateVerifyRequest) (uv.CandidateVerifyResult, error) {
 					service, err := deps.options.environmentFactory(deps.global.layout)
 					if err != nil {
@@ -61,6 +66,10 @@ func operationGroup(deps *deps) *cobra.Command {
 						wireCode = protocol.CodeBackendStillRunning
 					case "INVALID_OPERATION":
 						wireCode = protocol.CodeInvalidArgument
+					default:
+						if _, known := protocol.LookupErrorDefinition(protocol.Code(code)); known {
+							wireCode = protocol.Code(code)
+						}
 					}
 					return sessionSuccess{}, &commandError{code: wireCode, stage: stage, message: err.Error(), details: failure, cause: err}
 				}

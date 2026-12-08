@@ -13,6 +13,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/lock"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/oparchive"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
@@ -28,6 +29,7 @@ type fixture struct {
 	l                *config.Layout
 	data, cand, prev string
 	m                manifest
+	verifyErr        error
 }
 
 func put(t *testing.T, path, value string) {
@@ -70,8 +72,17 @@ func setup(t *testing.T) *fixture {
 	}
 	put(t, filepath.Join(l.VenvDir(), "version"), "old")
 	put(t, filepath.Join(f.cand, "version"), "new")
-	m.Baseline.EnvironmentDigest, _ = EnvironmentDigest(l.VenvDir())
-	m.Candidate.CandidateDigest, _ = EnvironmentDigest(f.cand)
+	testVenv(t, l.VenvDir(), "baseline interpreter")
+	testVenv(t, f.cand, "candidate interpreter")
+	put(t, filepath.Join(f.cand, uv.ManagedPluginsMarker), "")
+	m.Baseline.EnvironmentDigest, err = uv.EnvironmentDigest(t.Context(), l, l.VenvDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Candidate.CandidateDigest, err = uv.EnvironmentDigest(t.Context(), l, f.cand, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	m.Backup, err = oparchive.Backup(t.Context(), f.data, opID, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -90,9 +101,13 @@ func (f *fixture) run(t *testing.T, act string) (map[string]any, error) {
 		if err != nil {
 			return uv.CandidateVerifyResult{}, err
 		}
-		got, err := EnvironmentDigest(req.VenvDir)
+		if f.verifyErr != nil {
+			return uv.CandidateVerifyResult{}, f.verifyErr
+		}
+		got, err := uv.EnvironmentDigest(ctx, f.l, req.VenvDir, nil)
 		return uv.CandidateVerifyResult{
 			Verified: got == req.ExpectedDigest, CandidateDigest: got,
+			Wheels:             []uv.LockedWheelRecord{{Package: "pkg", Version: "1"}},
 			TargetSourceCommit: m.Target.TargetSourceCommit, StagedSourceDir: m.Candidate.StagedSourceDir,
 		}, err
 	}, false)
@@ -162,12 +177,24 @@ func initRepo(t *testing.T, dir, label string) string {
 	}
 	return sha.String()
 }
+func TestPluginBatchUsesSourceHeadWithoutScanningWorktree(t *testing.T) {
+	f := setup(t)
+	put(t, filepath.Join(f.l.RepoDir(), "file"), "local checkout change")
+	f.success(t, "swap")
+}
+
 func TestHotUpdatePartialPair(t *testing.T) {
 	f := setup(t)
 	f.m.Kind = "same_sdk_hot_update"
 	f.m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
 
-	f.m.Target.TargetSourceCommit = initRepo(t, filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir), "target")
+	staged := filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir)
+	f.m.Target.TargetSourceCommit = initRepo(t, staged, "target")
+	put(t, filepath.Join(staged, "file"), "changed tracked source")
+	_, err := f.run(t, "swap")
+	requireCode(t, err, "ENVIRONMENT_MISMATCH")
+	put(t, filepath.Join(staged, "file"), "target")
+	put(t, filepath.Join(staged, "untracked"), "ignored by tracked verification")
 	if e := os.MkdirAll(filepath.Dir(f.prev), 0700); e != nil {
 		t.Fatal(e)
 	}
@@ -229,13 +256,6 @@ func TestExitGates(t *testing.T) {
 func TestRevocationBothDirections(t *testing.T) {
 	for _, previous := range []bool{false, true} {
 		f := setup(t)
-		path := f.cand
-		if previous {
-			path = f.l.VenvDir()
-		}
-		put(t, filepath.Join(path, "Lib", "site-packages", "pkg-1.dist-info", "METADATA"), "Name: pkg\nVersion: 1\n")
-		f.m.Candidate.CandidateDigest, _ = EnvironmentDigest(f.cand)
-		f.m.Baseline.EnvironmentDigest, _ = EnvironmentDigest(f.l.VenvDir())
 		if previous {
 			f.success(t, "swap")
 			f.m.Stage = "rolling_back"
@@ -290,7 +310,7 @@ func TestQuiescentBackupRequiredAtSwap(t *testing.T) {
 	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
 }
 
-func TestInvalidBackupCannotBeRecreatedAfterPartialSwap(t *testing.T) {
+func TestCorruptArchiveRejectedAfterPartialSwap(t *testing.T) {
 	f := setup(t)
 	if err := os.MkdirAll(filepath.Dir(f.prev), 0700); err != nil {
 		t.Fatal(err)
@@ -298,11 +318,26 @@ func TestInvalidBackupCannotBeRecreatedAfterPartialSwap(t *testing.T) {
 	if err := os.Rename(f.l.VenvDir(), f.prev); err != nil {
 		t.Fatal(err)
 	}
-	put(t, filepath.Join(f.data, "history", "last"), "late write")
+	put(t, filepath.Join(f.data, f.m.Backup.ArchivePath), "bad archive")
 	_, err := f.run(t, "verify-takeover")
 	requireCode(t, err, "BACKUP_INVALID")
 	checkText(t, filepath.Join(f.prev, "version"), "old")
 	checkText(t, filepath.Join(f.cand, "version"), "new")
+}
+
+type transientCandidateError struct{}
+
+func (transientCandidateError) Error() string       { return "candidate probe unavailable" }
+func (transientCandidateError) Code() protocol.Code { return protocol.CodeUVExecFailed }
+
+func TestTransientCandidateVerificationKeepsRetryability(t *testing.T) {
+	f := setup(t)
+	f.verifyErr = transientCandidateError{}
+	_, err := f.run(t, "swap")
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Code != string(protocol.CodeUVExecFailed) || !failure.Retryable {
+		t.Fatalf("expected retryable uv failure, got %v", err)
+	}
 }
 
 func TestNonFirstRunCannotClaimBackupExemption(t *testing.T) {

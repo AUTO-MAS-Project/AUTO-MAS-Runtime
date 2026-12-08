@@ -241,7 +241,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		return nil, fail("CANDIDATE_INVALID", false, errors.New("invalid boot revision"))
 	}
 	if sourceDir == nil {
-		if err := (component{repo: true}).check(l.RepoDir(), revision, nil); err != nil {
+		if err := checkSourceHead(l.RepoDir(), revision); err != nil {
 			return nil, fail("ENVIRONMENT_MISMATCH", false, err)
 		}
 	}
@@ -258,10 +258,17 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	for _, c := range components {
 		checkCandidate := func(path string) error {
 			if c.repo {
-				return c.check(path, c.newID, nil)
+				return c.check(ctx, l, path, c.newID, nil)
 			}
 			if !digest.MatchString(c.newID) {
 				return fail("CANDIDATE_INVALID", false, errors.New("missing or invalid candidate digest"))
+			}
+			marked, err := uv.HasManagedPluginsMarker(path)
+			if occupied(err) {
+				return fail("DIRECTORY_OCCUPIED", true, err)
+			}
+			if err != nil || !marked {
+				return fail("CANDIDATE_INVALID", false, errors.Join(errors.New("candidate plugins marker missing or invalid"), err))
 			}
 			verified, err := verifyCandidate(ctx, uv.CandidateVerifyRequest{
 				OperationID: id, VenvDir: path, ExpectedDigest: c.newID,
@@ -271,14 +278,35 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				return fail("CANDIDATE_INVALID", false, err)
+				if occupied(err) {
+					return fail("DIRECTORY_OCCUPIED", true, err)
+				}
+				var coded interface{ Code() protocol.Code }
+				if errors.As(err, &coded) {
+					code := coded.Code()
+					if code == protocol.CodeCandidateVerifyFailed || code == protocol.CodeInvalidArgument {
+						return fail("CANDIDATE_INVALID", false, err)
+					}
+					if def, ok := protocol.LookupErrorDefinition(code); ok {
+						return fail(string(code), def.Retryable, err)
+					}
+				}
+				return fail("HANDOFF_FAILED", true, err)
 			}
 			if !verified.Verified || verified.CandidateDigest != c.newID ||
 				verified.TargetSourceCommit != m.Target.TargetSourceCommit ||
 				verified.StagedSourceDir != m.Candidate.StagedSourceDir {
 				return fail("CANDIDATE_INVALID", false, errors.New("verified candidate does not match operation manifest"))
 			}
-			return checkVersions(path, m.FailureEvidence.ExcludedVersions)
+			for _, wheel := range verified.Wheels {
+				if err := uv.CheckExcludedVersion(wheel.Package, wheel.Version, m.FailureEvidence.ExcludedVersions); err != nil {
+					if errors.Is(err, uv.ErrVersionRevoked) {
+						return fail("VERSION_REVOKED", false, err)
+					}
+					return fail("CANDIDATE_INVALID", false, err)
+				}
+			}
+			return nil
 		}
 		plan, e := c.plan(ctx, l, first, rollback, m.FailureEvidence.ExcludedVersions, checkCandidate)
 		if e != nil {
@@ -300,7 +328,13 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		moves = append(moves, plan...)
 	}
 	if !rollback && !(first && m.Backup.Executor == "none") {
-		if err := oparchive.VerifyAtStop(ctx, dataRoot, id, m.Backup); err != nil {
+		var err error
+		if unstarted {
+			err = oparchive.VerifyAtStop(ctx, dataRoot, id, m.Backup)
+		} else {
+			err = oparchive.Verify(dataRoot, id, m.Backup)
+		}
+		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
