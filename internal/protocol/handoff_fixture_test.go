@@ -112,6 +112,8 @@ type interruptedSuite struct {
 			AllowBackupOrSwap                *bool   `json:"allowBackupOrSwap"`
 			AllowStartBackend                *bool   `json:"allowStartBackend"`
 			RetryStage                       *string `json:"retryStage"`
+			ExpectedPostRecoveryStatus       string  `json:"expectedPostRecoveryStatus"`
+			ExpectedPostRecoveryResult       string  `json:"expectedPostRecoveryResult"`
 			RecordSkippedCommit              string  `json:"recordSkippedCommit"`
 		} `json:"expectedDecision"`
 	} `json:"cases"`
@@ -320,11 +322,15 @@ func TestHandoffFixtures_WalkthroughsAndInterruptedCases(t *testing.T) {
 		c.ExpectedDecision.RetryStage != nil {
 		t.Error("installerIncompleteBlocksTakeover must forbid backup/swap and backend start when install incomplete")
 	}
-	if c := suite.Cases["failedSwapRollback"]; c.Record.Backup == nil ||
+	if c := suite.Cases["failedSwapRollback"]; c.Record.Status == "rolled_back" ||
+		c.Record.FailureEvidence == nil || c.Record.FailureEvidence.RecoveryResult == "restored_previous" ||
+		c.Record.Backup == nil ||
 		c.Record.Backup.Executor != "runtime_startup" || c.Record.Backup.VerifiedAtStop != "created_quiescent" ||
 		c.ExpectedDecision.RetryStage == nil || *c.ExpectedDecision.RetryStage != "rolling_back" ||
+		c.ExpectedDecision.ExpectedPostRecoveryStatus != "rolled_back" ||
+		c.ExpectedDecision.ExpectedPostRecoveryResult != "restored_previous" ||
 		c.ExpectedDecision.RecordSkippedCommit == "" {
-		t.Errorf("failedSwapRollback invariants failed: backup=%+v decision=%+v", c.Record.Backup, c.ExpectedDecision)
+		t.Errorf("failedSwapRollback invariants failed: status=%q backup=%+v decision=%+v", c.Record.Status, c.Record.Backup, c.ExpectedDecision)
 	}
 	if c := suite.Cases["uvExitOneArtifactReadFailed"]; c.Record.FailureEvidence.Outcome != "query_incomplete" ||
 		c.ExpectedDecision.ForbidUnsolvableClassification == nil || !*c.ExpectedDecision.ForbidUnsolvableClassification {
