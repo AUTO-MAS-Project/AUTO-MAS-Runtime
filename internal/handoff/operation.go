@@ -163,7 +163,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		return nil, fail("INVALID_OPERATION", false, err)
 	}
 	if action == "settle" {
-		return settle(ctx, l, dataRoot, m, auditor)
+		return settle(ctx, l, m, auditor)
 	}
 	if err = confirmExit(ctx, l, m); err != nil {
 		return nil, err
@@ -423,7 +423,7 @@ func occupied(err error) bool {
 	return runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(32)) || errors.Is(err, syscall.Errno(33)))
 }
 
-func settle(ctx context.Context, l *config.Layout, dataRoot string, m manifest, auditor filesystem.Auditor) (map[string]any, error) {
+func settle(ctx context.Context, l *config.Layout, m manifest, auditor filesystem.Auditor) (map[string]any, error) {
 	id := m.OperationID
 	if m.Stage != "completed" || (m.Status != "ready" && m.Status != "cancelled" && m.Status != "rolled_back") {
 		return nil, fail("BUSINESS_NOT_READY", false, errors.New("settle requires a terminal operation"))
@@ -452,11 +452,6 @@ func settle(ctx context.Context, l *config.Layout, dataRoot string, m manifest, 
 				return map[string]any{"cleanupPending": true}, nil
 			}
 		}
-	}
-	if pending, e := oparchive.CleanPendingRestore(ctx, l, dataRoot, id, auditor); e != nil {
-		return nil, e
-	} else if pending {
-		return map[string]any{"cleanupPending": true}, nil
 	}
 	return map[string]any{"cleanupPending": false}, nil
 }
