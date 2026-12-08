@@ -3,6 +3,7 @@ package oparchive
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -116,10 +117,13 @@ func windowsDevice(part string) bool {
 
 // scan reads physical files, including SQLite sidecars, under the caller's exclusion of writers.
 // Its sorted rows have the same encoding as the Python snapshot watermark.
-func scan(root string, z *zip.Writer) (string, error) {
+func scan(ctx context.Context, root string, z *zip.Writer) (string, error) {
 	rows := map[string]string{}
 	for _, dir := range directories {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(filename string, entry fs.DirEntry, err error) error {
+			if cancelErr := ctx.Err(); cancelErr != nil {
+				return cancelErr
+			}
 			rel, relErr := filepath.Rel(root, filename)
 			if relErr != nil {
 				return relErr
@@ -151,7 +155,13 @@ func scan(root string, z *zip.Writer) (string, error) {
 			h := sha256.New()
 			var out io.Writer = h
 			if z != nil {
-				w, err := z.Create(name)
+				info, err := f.Stat()
+				if err != nil {
+					return err
+				}
+				header := &zip.FileHeader{Name: name, Method: zip.Deflate}
+				header.SetMode(info.Mode().Perm())
+				w, err := z.CreateHeader(header)
 				if err != nil {
 					return err
 				}
@@ -242,7 +252,7 @@ func consume(f *zip.File, name string, extract bool) error {
 		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
 			return err
 		}
-		w, err := os.OpenFile(name, os.O_EXCL|os.O_CREATE|os.O_WRONLY, 0600)
+		w, err := os.OpenFile(name, os.O_EXCL|os.O_CREATE|os.O_WRONLY, 0600|f.Mode().Perm()&0111)
 		if err != nil {
 			return err
 		}
@@ -321,7 +331,7 @@ func Verify(root, id string, r Record) error {
 }
 
 // VerifyAtStop closes the interval between backup-quiescent and swap.
-func VerifyAtStop(root, id string, r Record) error {
+func VerifyAtStop(ctx context.Context, root, id string, r Record) error {
 	if _, err := archiveDir(root, id, false); err != nil {
 		return err
 	}
@@ -335,7 +345,7 @@ func VerifyAtStop(root, id string, r Record) error {
 	if err != nil {
 		return err
 	}
-	current, err := scan(root, nil)
+	current, err := scan(ctx, root, nil)
 	if err != nil {
 		return err
 	}
@@ -345,7 +355,10 @@ func VerifyAtStop(root, id string, r Record) error {
 	return nil
 }
 
-func Backup(root, id string, online *Record) (Record, error) {
+func Backup(ctx context.Context, root, id string, online *Record) (Record, error) {
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
 	dir, err := archiveDir(root, id, true)
 	if err != nil {
 		return Record{}, err
@@ -362,7 +375,7 @@ func Backup(root, id string, online *Record) (Record, error) {
 		result = *online
 		_, watermark, err := inspect(dest, online.ArchiveSHA256, "")
 		if err == nil && watermark != "" {
-			current, err := scan(root, nil)
+			current, err := scan(ctx, root, nil)
 			if err != nil {
 				return Record{}, err
 			}
@@ -381,7 +394,7 @@ func Backup(root, id string, online *Record) (Record, error) {
 	}
 	defer os.Remove(tmp.Name())
 	z := zip.NewWriter(tmp)
-	captured, err := scan(root, z)
+	captured, err := scan(ctx, root, z)
 	if err == nil {
 		err = z.SetComment(captured)
 	}
@@ -389,7 +402,7 @@ func Backup(root, id string, online *Record) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	current, err := scan(root, nil)
+	current, err := scan(ctx, root, nil)
 	if err != nil {
 		return Record{}, err
 	}
@@ -398,6 +411,10 @@ func Backup(root, id string, online *Record) (Record, error) {
 	}
 	result.ArchiveSHA256, _, err = inspect(tmp.Name(), "", "")
 	if err != nil {
+		return Record{}, err
+	}
+	// After publishing the replacement archive, report its checkpoint even if a cancel races the rename.
+	if err := ctx.Err(); err != nil {
 		return Record{}, err
 	}
 	if err = os.Rename(tmp.Name(), dest); err != nil {

@@ -58,13 +58,13 @@ func TestQuiescentBackup_ChangesAfterOnlineSnapshot(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "history/empty"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	online, err := Backup(root, operationID, nil)
+	online, err := Backup(t.Context(), root, operationID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	online.Executor = "python_online"
 	online.VerifiedAtStop = "pending"
-	reused, err := Backup(root, operationID, &online)
+	reused, err := Backup(t.Context(), root, operationID, &online)
 	if err != nil || reused.VerifiedAtStop != "reused" || reused.ArchiveSHA256 != online.ArchiveSHA256 {
 		t.Fatalf("unchanged backup = %+v, %v", reused, err)
 	}
@@ -72,17 +72,17 @@ func TestQuiescentBackup_ChangesAfterOnlineSnapshot(t *testing.T) {
 	for name, content := range latest {
 		writeFile(t, root, name, content)
 	}
-	if err := VerifyAtStop(root, operationID, reused); err == nil {
+	if err := VerifyAtStop(t.Context(), root, operationID, reused); err == nil {
 		t.Fatal("accepted stale batch")
 	}
-	refreshed, err := Backup(root, operationID, &online)
+	refreshed, err := Backup(t.Context(), root, operationID, &online)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if refreshed.VerifiedAtStop != "rebacked_up" || refreshed.CompletedAt != online.CompletedAt || refreshed.ArchiveSHA256 == online.ArchiveSHA256 {
 		t.Fatalf("unexpected rebackup: %+v", refreshed)
 	}
-	if err := VerifyAtStop(root, operationID, refreshed); err != nil {
+	if err := VerifyAtStop(t.Context(), root, operationID, refreshed); err != nil {
 		t.Fatal(err)
 	}
 	writeFile(t, root, "data/migrated", "discard")
@@ -129,7 +129,7 @@ func TestRestore_RejectsInvalidArchiveBeforeSwitch(t *testing.T) {
 		t.Run(extra, func(t *testing.T) {
 			root := t.TempDir()
 			writeFile(t, root, "config/a", "live")
-			r, err := Backup(root, operationID, nil)
+			r, err := Backup(t.Context(), root, operationID, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -260,7 +260,7 @@ func TestRestoreCleanup_RejectsReplacedDirectories(t *testing.T) {
 func TestQuiescentBackup_RejectsOrphanedWAL(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "data/data.db-wal", "unpaired")
-	if _, err := Backup(root, operationID, nil); err == nil {
+	if _, err := Backup(t.Context(), root, operationID, nil); err == nil {
 		t.Fatal("published an orphaned WAL")
 	}
 	if _, err := os.Stat(filepath.Join(root, archiveName(operationID))); !errors.Is(err, os.ErrNotExist) {

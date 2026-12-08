@@ -249,7 +249,7 @@ func (c component) check(path, want string, excluded map[string][]string) error 
 }
 
 // Plan every component before moving either member of a hot-update pair.
-func (c component) plan(ctx context.Context, l *config.Layout, first, rollback bool, excluded map[string][]string) ([]move, error) {
+func (c component) plan(ctx context.Context, l *config.Layout, first, rollback bool, excluded map[string][]string, checkCandidate func(string) error) ([]move, error) {
 	var moves []move
 	active, err := filesystem.InspectManagedDirectory(ctx, l, c.active)
 	if err != nil {
@@ -290,9 +290,9 @@ func (c component) plan(ctx context.Context, l *config.Layout, first, rollback b
 				return nil, err
 			}
 		}
-		return nil, c.check(c.active, c.newID, excluded)
+		return nil, checkCandidate(c.active)
 	}
-	if err := c.check(c.candidate, c.newID, excluded); err != nil {
+	if err := checkCandidate(c.candidate); err != nil {
 		return nil, err
 	}
 	if active.Exists {

@@ -296,7 +296,7 @@ func (s *CandidateService) Prepare(
 	if err := s.validateOp(ctx, request.OperationID, protocol.StageCandidatePrepare); err != nil {
 		return CandidatePrepareResult{}, err
 	}
-	plan, _, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidatePrepare, request.MirrorPolicy.Offline(), true)
+	plan, _, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidatePrepare, request.MirrorPolicy.Offline(), true, false)
 	if err != nil {
 		return CandidatePrepareResult{}, err
 	}

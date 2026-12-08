@@ -31,11 +31,12 @@ import (
 // VenvDir 为空时默认核验 CandidateVenvDir(OperationID)；非空时允许 T08 在换入后二次接管时
 // 指定受管现役 VenvDir，复用同一套只读校验与 candidateDigest。
 type CandidateVerifyRequest struct {
-	OperationID    string
-	VenvDir        string
-	ExpectedDigest string
-	Offline        bool
-	Line           LineFunc
+	OperationID     string
+	VenvDir         string
+	ExpectedDigest  string
+	Offline         bool
+	SourceActivated bool
+	Line            LineFunc
 }
 
 // CandidateVerifyResult 保存独立候选核验通过后的稳定摘要。
@@ -68,7 +69,7 @@ func (s *CandidateService) Verify(
 	if err != nil {
 		return CandidateVerifyResult{}, newError(protocol.CodeInvalidArgument, protocol.StageCandidateVerify, "待核验的虚拟环境路径无效或超出受管范围", map[string]any{"operationId": request.OperationID, "field": "venvDir"}, err)
 	}
-	plan, mismatches, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidateVerify, request.Offline, false)
+	plan, mismatches, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidateVerify, request.Offline, false, request.SourceActivated)
 	if err != nil {
 		return CandidateVerifyResult{}, err
 	}
@@ -120,6 +121,7 @@ func (s *CandidateService) loadCandidateArtifacts(
 	stage protocol.Stage,
 	offline bool,
 	failFast bool,
+	sourceActivated bool,
 ) (validatedCandidatePlan, []string, error) {
 	input, target, err := s.loadSolverInput(operationID, stage)
 	if err != nil {
@@ -158,7 +160,12 @@ func (s *CandidateService) loadCandidateArtifacts(
 		mismatches = append(mismatches, fmt.Sprintf("lock verification failed: %v", lockErr))
 	}
 	if input.StagedSourceDir != "" {
-		if err := verifyStagedSource(s.layout, input.StagedSourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
+		sourceDir := input.StagedSourceDir
+		if sourceActivated {
+			// The manifest still identifies the original staging path after the rename.
+			sourceDir = s.layout.RepoDir()
+		}
+		if err := verifyStagedSource(s.layout, sourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
 			if failFast {
 				return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "暂存源码提交或 SDK 与目标不一致，拒绝准备候选", map[string]any{"operationId": operationID}, err)
 			}

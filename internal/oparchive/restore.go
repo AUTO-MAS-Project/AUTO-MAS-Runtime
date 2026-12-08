@@ -12,6 +12,12 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 )
 
+// CleanupPending identifies a successful restore with displaced or staged files left over.
+type CleanupPending struct{ Cause error }
+
+func (e *CleanupPending) Error() string { return "data restored, cleanup pending: " + e.Cause.Error() }
+func (e *CleanupPending) Unwrap() error { return e.Cause }
+
 // Restore 每次重试都重放整批已校验数据，即使上次在两次改名之间中断。
 func Restore(ctx context.Context, layout *config.Layout, root, id string, r Record, auditor filesystem.Auditor) (err error) {
 	root = filepath.Clean(root)
@@ -34,7 +40,15 @@ func Restore(ctx context.Context, layout *config.Layout, root, id string, r Reco
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, clean()) }()
+	defer func() {
+		if e := clean(); e != nil {
+			if err == nil {
+				err = &CleanupPending{Cause: e}
+			} else {
+				err = errors.Join(err, e)
+			}
+		}
+	}()
 	if _, _, err := inspect(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, staged); err != nil {
 		return err
 	}
@@ -119,5 +133,9 @@ func (w restoreWorkspace) install(ctx context.Context, staged string, rename fun
 			return errors.Join(err, fmt.Errorf("displaced roots retained at %s: %w", old, rollback))
 		}
 	}
-	return errors.Join(err, clean())
+	cleanErr := clean()
+	if err == nil && cleanErr != nil {
+		return &CleanupPending{Cause: cleanErr}
+	}
+	return errors.Join(err, cleanErr)
 }

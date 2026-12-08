@@ -6,6 +6,7 @@ import (
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/handoff"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 	"github.com/spf13/cobra"
 )
 
@@ -20,9 +21,32 @@ func operationGroup(deps *deps) *cobra.Command {
 				deps.handoffID = id
 			}
 			stage := protocol.StageWorkspaceSwap
-			deps.exitCode = runOperationWithCapabilities(deps.ctx, deps, commandPath(cmd), stage, []string{string(protocol.CapabilityOperationHandoff)}, func(ctx context.Context, _ *protocol.Emitter) (sessionSuccess, error) {
-				details, err := handoff.Run(ctx, deps.global.layout, root, id, action, stderrAuditor{err: deps.io.Err})
+			switch action {
+			case "verify-takeover", "backup-quiescent":
+				stage = protocol.StageWorkspaceVerify
+			case "settle":
+				stage = protocol.StageWorkspaceCleanup
+			}
+			deps.exitCode = runOperationWithStdinCancel(deps.ctx, deps, commandPath(cmd), stage, []string{string(protocol.CapabilityOperationHandoff), string(protocol.CapabilityStdinCancel)}, func(ctx context.Context, _ *protocol.Emitter) (sessionSuccess, error) {
+				verify := func(ctx context.Context, request uv.CandidateVerifyRequest) (uv.CandidateVerifyResult, error) {
+					service, err := deps.options.environmentFactory(deps.global.layout)
+					if err != nil {
+						return uv.CandidateVerifyResult{}, err
+					}
+					candidate, ok := service.(candidateEnvironmentService)
+					if !ok {
+						return uv.CandidateVerifyResult{}, errors.New("environment service does not support candidate verification")
+					}
+					if err := requireUVReady(ctx, service, nil); err != nil {
+						return uv.CandidateVerifyResult{}, err
+					}
+					return candidate.VerifyCandidate(ctx, request)
+				}
+				details, err := handoff.Run(ctx, deps.global.layout, root, id, action, stderrAuditor{err: deps.io.Err}, verify, deps.global.mirrorPolicy.Offline())
 				if err != nil {
+					if ctx.Err() != nil {
+						return sessionSuccess{}, ctx.Err()
+					}
 					code, retry := "HANDOFF_FAILED", true
 					var f *handoff.Failure
 					if errors.As(err, &f) {

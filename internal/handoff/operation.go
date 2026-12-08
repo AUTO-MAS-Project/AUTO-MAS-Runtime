@@ -18,6 +18,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/oparchive"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
 type Failure struct {
@@ -126,7 +127,9 @@ func confirmExit(ctx context.Context, l *config.Layout, m manifest) error {
 	return fail("BACKEND_STILL_RUNNING", true, errors.New("recorded backend is running"))
 }
 
-func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, auditor filesystem.Auditor) (result map[string]any, err error) {
+type VerifyCandidate func(context.Context, uv.CandidateVerifyRequest) (uv.CandidateVerifyResult, error)
+
+func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, auditor filesystem.Auditor, verifyCandidate VerifyCandidate, offline bool) (result map[string]any, err error) {
 	if !protocol.ValidOperationID(id) {
 		return nil, fail("INVALID_OPERATION", false, errors.New("invalid operationId"))
 	}
@@ -171,7 +174,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	}
 	first := m.Kind == "first_run"
 	if action == "backup-quiescent" {
-		return backup(l, dataRoot, m, result)
+		return backup(ctx, l, dataRoot, m, result)
 	}
 	rollback := action == "recover"
 	if rollback && m.Stage != "rolling_back" || !rollback && m.Stage != "swapping" {
@@ -187,17 +190,19 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		default:
 			return nil, fail("BACKUP_REQUIRED", false, errors.New("backup not verified at stop"))
 		}
-		verify := oparchive.VerifyAtStop
 		if rollback {
-			verify = oparchive.Verify
-		}
-		if err := verify(dataRoot, id, m.Backup); err != nil {
-			return nil, fail("BACKUP_INVALID", false, err)
+			if err := oparchive.Verify(dataRoot, id, m.Backup); err != nil {
+				return nil, fail("BACKUP_INVALID", false, err)
+			}
 		}
 	}
 	if rollback && m.Kind == "full_upgrade" {
 		if err := oparchive.Restore(ctx, l, dataRoot, id, m.Backup, auditor); err != nil {
-			return nil, fail("RESTORE_FAILED", true, err)
+			var cleanup *oparchive.CleanupPending
+			if !errors.As(err, &cleanup) {
+				return nil, fail("RESTORE_FAILED", true, err)
+			}
+			result["cleanupPending"] = true
 		}
 		result["recoveryResult"] = "retained_new_sdk_restored_data"
 		return result, nil
@@ -207,10 +212,10 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	default:
 		return nil, fail("YANKS_INCOMPLETE", true, errors.New("revocation query incomplete"))
 	}
-	return activate(ctx, l, m, action, auditor, result)
+	return activate(ctx, l, m, action, auditor, result, verifyCandidate, offline, dataRoot)
 }
 
-func activate(ctx context.Context, l *config.Layout, m manifest, action string, auditor filesystem.Auditor, result map[string]any) (map[string]any, error) {
+func activate(ctx context.Context, l *config.Layout, m manifest, action string, auditor filesystem.Auditor, result map[string]any, verifyCandidate VerifyCandidate, offline bool, dataRoot string) (map[string]any, error) {
 	id := m.OperationID
 	first := m.Kind == "first_run"
 	rollback := action == "recover"
@@ -240,10 +245,46 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 			return nil, fail("ENVIRONMENT_MISMATCH", false, err)
 		}
 	}
+	sourceActivated := false
+	if !rollback && sourceDir != nil {
+		staged, err := filesystem.InspectManagedDirectory(ctx, l, components[1].candidate)
+		if err != nil {
+			return nil, fail("CANDIDATE_INVALID", false, err)
+		}
+		sourceActivated = !staged.Exists
+	}
 	var moves []move
+	unstarted := true
 	for _, c := range components {
-		plan, e := c.plan(ctx, l, first, rollback, m.FailureEvidence.ExcludedVersions)
+		checkCandidate := func(path string) error {
+			if c.repo {
+				return c.check(path, c.newID, nil)
+			}
+			if !digest.MatchString(c.newID) {
+				return fail("CANDIDATE_INVALID", false, errors.New("missing or invalid candidate digest"))
+			}
+			verified, err := verifyCandidate(ctx, uv.CandidateVerifyRequest{
+				OperationID: id, VenvDir: path, ExpectedDigest: c.newID,
+				Offline: offline, SourceActivated: sourceActivated,
+			})
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fail("CANDIDATE_INVALID", false, err)
+			}
+			if !verified.Verified || verified.CandidateDigest != c.newID ||
+				verified.TargetSourceCommit != m.Target.TargetSourceCommit ||
+				verified.StagedSourceDir != m.Candidate.StagedSourceDir {
+				return fail("CANDIDATE_INVALID", false, errors.New("verified candidate does not match operation manifest"))
+			}
+			return checkVersions(path, m.FailureEvidence.ExcludedVersions)
+		}
+		plan, e := c.plan(ctx, l, first, rollback, m.FailureEvidence.ExcludedVersions, checkCandidate)
 		if e != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if occupied(e) {
 				return nil, fail("DIRECTORY_OCCUPIED", true, e)
 			}
@@ -253,7 +294,21 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 			}
 			return nil, fail("ENVIRONMENT_MISMATCH", false, e)
 		}
+		if len(plan) != 2 && !(first && len(plan) == 1) {
+			unstarted = false
+		}
 		moves = append(moves, plan...)
+	}
+	if !rollback && !(first && m.Backup.Executor == "none") {
+		if err := oparchive.VerifyAtStop(ctx, dataRoot, id, m.Backup); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if unstarted {
+				return nil, fail("BACKUP_INVALID_BEFORE_SWAP", true, err)
+			}
+			return nil, fail("BACKUP_INVALID", false, err)
+		}
 	}
 	if action == "verify-takeover" {
 		if len(moves) > 0 || !hasActivatedRevision(ctx, l, version, revision) {
@@ -316,6 +371,8 @@ func hasActivatedRevision(ctx context.Context, l *config.Layout, version, revisi
 		env.LastSuccessful.Commit == revision
 }
 
+var digest = regexp.MustCompile("^sha256:[0-9a-f]{64}$")
+
 var commit = regexp.MustCompile("^[0-9a-f]{40}$")
 
 func emptyData(root string) bool {
@@ -334,14 +391,18 @@ func occupied(err error) bool {
 
 func settle(ctx context.Context, l *config.Layout, m manifest, auditor filesystem.Auditor) (map[string]any, error) {
 	id := m.OperationID
-	if m.Stage != "completed" || m.Status != "ready" {
-		return nil, fail("BUSINESS_NOT_READY", false, errors.New("settle requires business readiness"))
+	if m.Stage != "completed" || (m.Status != "ready" && m.Status != "cancelled" && m.Status != "rolled_back") {
+		return nil, fail("BUSINESS_NOT_READY", false, errors.New("settle requires a terminal operation"))
 	}
 	op, err := filesystem.New(ctx, l, auditor)
 	if err != nil {
 		return nil, err
 	}
-	for _, area := range []string{"previous", "candidates"} {
+	areas := []string{"candidates"}
+	if m.Status == "ready" {
+		areas = append(areas, "previous")
+	}
+	for _, area := range areas {
 		path := filepath.Join(l.AppRoot(), "runtime", area, id)
 		info, e := filesystem.InspectManagedDirectory(ctx, l, path)
 		if occupied(e) {
@@ -361,7 +422,7 @@ func settle(ctx context.Context, l *config.Layout, m manifest, auditor filesyste
 	return map[string]any{"cleanupPending": false}, nil
 }
 
-func backup(l *config.Layout, dataRoot string, m manifest, result map[string]any) (map[string]any, error) {
+func backup(ctx context.Context, l *config.Layout, dataRoot string, m manifest, result map[string]any) (map[string]any, error) {
 	id := m.OperationID
 	first := m.Kind == "first_run"
 	if m.Stage != "backing_up" && m.Stage != "handoff_pending" {
@@ -377,7 +438,7 @@ func backup(l *config.Layout, dataRoot string, m manifest, result map[string]any
 	if m.Backup.Executor == "python_online" {
 		online = &m.Backup
 	}
-	b, e := oparchive.Backup(dataRoot, id, online)
+	b, e := oparchive.Backup(ctx, dataRoot, id, online)
 	if e != nil {
 		return nil, fail("BACKUP_FAILED", true, e)
 	}

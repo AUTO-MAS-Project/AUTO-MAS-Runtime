@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1040,7 +1041,7 @@ func TestBackendE2E_ForcedShutdownReapsTree(t *testing.T) {
 	fixture := newBackendE2EFixture(t, backendE2EConfig{
 		SpawnGrandchild:      true,
 		GrandchildLifetimeMS: 60_000,
-		CloseStatus:          503,
+		CloseStatus:          http.StatusConflict, // An online backup can hold the backend close gate.
 		Events:               e2EOutputEvents("forced"),
 	})
 	done := fixture.supervise(t.Context())

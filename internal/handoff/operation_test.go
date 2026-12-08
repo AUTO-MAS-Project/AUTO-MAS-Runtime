@@ -13,6 +13,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/lock"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/oparchive"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
@@ -71,7 +72,7 @@ func setup(t *testing.T) *fixture {
 	put(t, filepath.Join(f.cand, "version"), "new")
 	m.Baseline.EnvironmentDigest, _ = EnvironmentDigest(l.VenvDir())
 	m.Candidate.CandidateDigest, _ = EnvironmentDigest(f.cand)
-	m.Backup, err = oparchive.Backup(f.data, opID, nil)
+	m.Backup, err = oparchive.Backup(t.Context(), f.data, opID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,17 @@ func (f *fixture) run(t *testing.T, act string) (map[string]any, error) {
 		t.Fatal(err)
 	}
 	put(t, manifestPath(f.l), string(body))
-	return Run(t.Context(), f.l, f.data, opID, act, audit{})
+	return Run(t.Context(), f.l, f.data, opID, act, audit{}, func(ctx context.Context, req uv.CandidateVerifyRequest) (uv.CandidateVerifyResult, error) {
+		m, err := load(ctx, f.l, req.OperationID)
+		if err != nil {
+			return uv.CandidateVerifyResult{}, err
+		}
+		got, err := EnvironmentDigest(req.VenvDir)
+		return uv.CandidateVerifyResult{
+			Verified: got == req.ExpectedDigest, CandidateDigest: got,
+			TargetSourceCommit: m.Target.TargetSourceCommit, StagedSourceDir: m.Candidate.StagedSourceDir,
+		}, err
+	}, false)
 }
 func (f *fixture) success(t *testing.T, act string) map[string]any {
 	t.Helper()
@@ -275,7 +286,31 @@ func TestQuiescentBackupRequiredAtSwap(t *testing.T) {
 	f := setup(t)
 	put(t, filepath.Join(f.data, "history", "last"), "late write")
 	_, err := f.run(t, "swap")
+	requireCode(t, err, "BACKUP_INVALID_BEFORE_SWAP")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+}
+
+func TestInvalidBackupCannotBeRecreatedAfterPartialSwap(t *testing.T) {
+	f := setup(t)
+	if err := os.MkdirAll(filepath.Dir(f.prev), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.l.VenvDir(), f.prev); err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(f.data, "history", "last"), "late write")
+	_, err := f.run(t, "verify-takeover")
 	requireCode(t, err, "BACKUP_INVALID")
+	checkText(t, filepath.Join(f.prev, "version"), "old")
+	checkText(t, filepath.Join(f.cand, "version"), "new")
+}
+
+func TestNonFirstRunCannotClaimBackupExemption(t *testing.T) {
+	f := setup(t)
+	f.m.Backup.Executor = "none"
+	f.m.Backup.VerifiedAtStop = "reused"
+	_, err := f.run(t, "swap")
+	requireCode(t, err, "BACKUP_INVALID_BEFORE_SWAP")
 	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
 }
 
