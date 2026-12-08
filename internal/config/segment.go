@@ -140,6 +140,75 @@ func (l *Layout) DependencySyncDir(operationID string) (string, error) {
 	return filepath.Join(l.paths.buildCacheDir, "dependencies", operationID), nil
 }
 
+// OperationDir 返回指定操作编号的跨进程产物目录（runtime-state/operations/<id>）。
+func (l *Layout) OperationDir(operationID string) (string, error) {
+	if err := validateSegment(operationID); err != nil {
+		return "", fmt.Errorf("validate operation dir id: %w", err)
+	}
+	return filepath.Join(l.paths.operationsDir, operationID), nil
+}
+
+// OperationSolverInputFile 返回指定操作编号的联合求解输入快照路径。
+func (l *Layout) OperationSolverInputFile(operationID string) (string, error) {
+	dir, err := l.OperationDir(operationID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "solver-input.json"), nil
+}
+
+// OperationNativeLockFile 返回指定操作编号的原生 uv 锁文件路径。
+func (l *Layout) OperationNativeLockFile(operationID string) (string, error) {
+	dir, err := l.OperationDir(operationID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "native.uv.lock"), nil
+}
+
+// OperationEvidenceFile 返回指定操作编号的 uv 原始尝试证据路径。
+func (l *Layout) OperationEvidenceFile(operationID string) (string, error) {
+	dir, err := l.OperationDir(operationID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "evidence.json"), nil
+}
+
+// CandidateDir 返回指定操作编号的独立候选根目录（runtime/candidates/<id>）。
+func (l *Layout) CandidateDir(operationID string) (string, error) {
+	if err := validateSegment(operationID); err != nil {
+		return "", fmt.Errorf("validate candidate operation id: %w", err)
+	}
+	return filepath.Join(l.paths.candidatesDir, operationID), nil
+}
+
+// CandidateVenvDir 返回指定操作编号的独立候选虚拟环境目录（runtime/candidates/<id>/venv）。
+func (l *Layout) CandidateVenvDir(operationID string) (string, error) {
+	dir, err := l.CandidateDir(operationID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "venv"), nil
+}
+
+// CandidateRepoDir 返回指定操作编号的热更暂存源码目录（runtime/candidates/<id>/repo）。
+func (l *Layout) CandidateRepoDir(operationID string) (string, error) {
+	dir, err := l.CandidateDir(operationID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "repo"), nil
+}
+
+// SolveStagingDir 返回联合求解按源隔离暂存根目录（runtime/cache/build/solve/<id>）。
+func (l *Layout) SolveStagingDir(operationID string) (string, error) {
+	if err := validateSegment(operationID); err != nil {
+		return "", fmt.Errorf("validate solve staging operation id: %w", err)
+	}
+	return filepath.Join(l.paths.buildCacheDir, "solve", operationID), nil
+}
+
 // RuntimeLogFile 返回指定命令在本地日期的运行日志文件路径。
 func (l *Layout) RuntimeLogFile(command string, localDate time.Time) (string, error) {
 	if err := validateSegment(command); err != nil {

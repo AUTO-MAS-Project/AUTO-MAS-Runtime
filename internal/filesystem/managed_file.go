@@ -22,3 +22,13 @@ func InspectManagedFile(
 ) (FileInspection, error) {
 	return inspectManagedFile(ctx, layout, path)
 }
+
+// WriteManagedFile 固定受管父目录并拒绝路径重解析点，用同目录临时文件同步后原子写入目标普通文件。
+func WriteManagedFile(
+	ctx context.Context,
+	layout *config.Layout,
+	path string,
+	data []byte,
+) error {
+	return writeManagedFile(ctx, layout, path, data)
+}

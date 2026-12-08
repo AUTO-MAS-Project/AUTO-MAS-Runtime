@@ -25,6 +25,9 @@ const (
 	StageDependenciesCheck   Stage = "dependencies.check"
 	StageDependenciesSync    Stage = "dependencies.sync"
 	StageDependenciesRebuild Stage = "dependencies.rebuild"
+	StageCandidateSolve      Stage = "candidate.solve"
+	StageCandidatePrepare    Stage = "candidate.prepare"
+	StageCandidateVerify     Stage = "candidate.verify"
 	StageBackendSpawn        Stage = "backend.spawn"
 	StageBackendHealth       Stage = "backend.health"
 	StageBackendRun          Stage = "backend.run"
@@ -53,6 +56,9 @@ var stages = []Stage{
 	StageDependenciesCheck,
 	StageDependenciesSync,
 	StageDependenciesRebuild,
+	StageCandidateSolve,
+	StageCandidatePrepare,
+	StageCandidateVerify,
 	StageBackendSpawn,
 	StageBackendHealth,
 	StageBackendRun,
@@ -161,9 +167,10 @@ const (
 	// 接受、却一直没有公告的两条 stdin 控制命令。README 与架构文档都规定
 	// 「实际可用命令以 hello.capabilities 为准」，不公告等于让守规矩的调用方
 	// 永远不发 shutdown，优雅关闭退化成 Job 强杀。
-	CapabilityStdinShutdown Capability = "stdin.shutdown"
-	CapabilityStdinStatus   Capability = "stdin.status"
-	CapabilityStdinActivate Capability = "stdin.activate"
+	CapabilityStdinShutdown    Capability = "stdin.shutdown"
+	CapabilityStdinStatus      Capability = "stdin.status"
+	CapabilityStdinActivate    Capability = "stdin.activate"
+	CapabilityCandidateSolveV1 Capability = "candidate.solve.v1"
 )
 
 var knownCapabilities = []Capability{
@@ -174,6 +181,7 @@ var knownCapabilities = []Capability{
 	CapabilityStdinStatus,
 	CapabilityStdinActivate,
 	CapabilityStartupResources,
+	CapabilityCandidateSolveV1,
 	CapabilityOperationHandoff,
 }
 

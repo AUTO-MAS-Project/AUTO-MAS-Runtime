@@ -54,6 +54,9 @@ const (
 	CodeDependencySyncFailed      Code = "DEPENDENCY_SYNC_FAILED"
 	CodeEnvironmentBroken         Code = "ENVIRONMENT_BROKEN"
 	CodeEnvironmentRebuildFailed  Code = "ENVIRONMENT_REBUILD_FAILED"
+	CodeDependencyUnsolvable      Code = "DEPENDENCY_UNSOLVABLE"
+	CodeUVMetadataReadFailed      Code = "UV_METADATA_READ_FAILED"
+	CodeCandidateVerifyFailed     Code = "CANDIDATE_VERIFY_FAILED"
 	CodeBackendEntryNotFound      Code = "BACKEND_ENTRY_NOT_FOUND"
 	CodeBackendSpawnFailed        Code = "BACKEND_SPAWN_FAILED"
 	CodeBackendExitedBeforeReady  Code = "BACKEND_EXITED_BEFORE_READY"
@@ -156,6 +159,9 @@ var errorDefinitions = []ErrorDefinition{
 	{Code: CodeDependencySyncFailed, ExitCode: ExitCodeEnvironmentFailure, Retryable: true, Remediation: []Remediation{RemediationRetrySync, RemediationRebuildEnvironment, RemediationOpenLog}},
 	{Code: CodeEnvironmentBroken, ExitCode: ExitCodeEnvironmentFailure, Retryable: true, Remediation: []Remediation{RemediationRetrySync, RemediationRebuildEnvironment}},
 	{Code: CodeEnvironmentRebuildFailed, ExitCode: ExitCodeEnvironmentFailure, Retryable: true, Remediation: []Remediation{RemediationRunDoctor, RemediationOpenLog}},
+	{Code: CodeDependencyUnsolvable, ExitCode: ExitCodePreconditionFailed, Retryable: false, Remediation: []Remediation{RemediationOpenLog}},
+	{Code: CodeUVMetadataReadFailed, ExitCode: ExitCodeNetworkFailure, Retryable: true, Remediation: []Remediation{RemediationRetryOtherMirror, RemediationOpenLog}},
+	{Code: CodeCandidateVerifyFailed, ExitCode: ExitCodeEnvironmentFailure, Retryable: true, Remediation: []Remediation{RemediationRetrySync, RemediationOpenLog}},
 	{Code: CodeBackendEntryNotFound, ExitCode: ExitCodePreconditionFailed, Retryable: false, Remediation: []Remediation{RemediationRetrySync, RemediationContactSupport}},
 	{Code: CodeBackendSpawnFailed, ExitCode: ExitCodeBackendFailure, Retryable: true, Remediation: []Remediation{RemediationRunDoctor, RemediationOpenLog}},
 	{Code: CodeBackendExitedBeforeReady, ExitCode: ExitCodeBackendFailure, Retryable: true, Remediation: []Remediation{RemediationRestartBackend, RemediationRebuildEnvironment, RemediationOpenLog}},
