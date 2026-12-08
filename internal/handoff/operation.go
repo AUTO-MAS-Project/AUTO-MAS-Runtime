@@ -51,7 +51,7 @@ type manifest struct {
 
 func load(ctx context.Context, l *config.Layout, id string) (manifest, error) {
 	var m manifest
-	data, err := filesystem.ReadExternalFile(ctx, manifestPath(l), 4<<20)
+	data, err := filesystem.ReadExternalFile(ctx, manifestPath(l), filesystem.MaxStateFileBytes)
 	if err != nil {
 		return m, err
 	}
@@ -85,12 +85,21 @@ func manifestPath(l *config.Layout) string {
 	return filepath.Join(l.AppRoot(), "runtime-state", "operations", "active.json")
 }
 func confirmExit(ctx context.Context, l *config.Layout, m manifest) error {
-	if _, err := os.Lstat(l.BackendStateFile()); !errors.Is(err, os.ErrNotExist) {
-		return fail("BACKEND_EXIT_UNCONFIRMED", true, errors.New("unsettled backend supervisor state"))
+	store, err := state.NewStore(ctx, l)
+	if err != nil {
+		return fail("BACKEND_EXIT_UNCONFIRMED", true, err)
+	}
+	_, readErr := store.ReadTransaction(ctx, state.TransactionBackend)
+	closeErr := store.Close()
+	if !errors.Is(readErr, state.ErrNotFound) || closeErr != nil {
+		if readErr == nil {
+			readErr = errors.New("unsettled backend supervisor state")
+		}
+		return fail("BACKEND_EXIT_UNCONFIRMED", true, errors.Join(readErr, closeErr))
 	}
 	old := m.ProcessHandoff.OldBackend
 	if old == nil {
-		if m.Kind == "first_run" {
+		if m.Kind == "first_run" || m.Kind == "existing_install_repair" {
 			return nil
 		}
 		return fail("BACKEND_EXIT_UNCONFIRMED", true, errors.New("missing previous process identity"))
@@ -223,7 +232,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	if rollback {
 		version, revision = m.Baseline.AppVersion, m.Baseline.SourceCommit
 	}
-	if !commit.MatchString(revision) || !appVersion.MatchString(version) || len(version) > 128 {
+	if !commit.MatchString(revision) || state.ValidateProductVersion(version) != nil {
 		return nil, fail("CANDIDATE_INVALID", false, errors.New("invalid boot revision"))
 	}
 	if sourceDir == nil {
@@ -290,7 +299,6 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	return result, nil
 }
 
-var appVersion = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$`)
 var commit = regexp.MustCompile("^[0-9a-f]{40}$")
 
 func emptyData(root string) bool {

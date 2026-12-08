@@ -35,6 +35,14 @@ func EnvironmentDigest(root string) (string, error) {
 			fmt.Fprintf(sum, "D%d:%s", len(name), name)
 			return nil
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(sum, "L%d:%s->%d:%s", len(name), name, len(target), target)
+			return nil
+		}
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("unsupported environment entry %s", name)
 		}

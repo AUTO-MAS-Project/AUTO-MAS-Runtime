@@ -12,7 +12,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -38,16 +37,30 @@ type Record struct {
 
 func archiveName(id string) string { return "backup/AUTO-MAS-op-" + id + ".zip" }
 
+func checkNoLinkAncestors(target string) error {
+	cur := filepath.Clean(target)
+	for {
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			return errors.New("linked data root")
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
+}
+
 func archiveDir(root, id string, create bool) (string, error) {
 	if !protocol.ValidOperationID(id) || !filepath.IsAbs(root) {
 		return "", errors.New("invalid operation ID or data root")
 	}
-	real, err := filepath.EvalSymlinks(root)
-	if err != nil {
+	if err := checkNoLinkAncestors(root); err != nil {
 		return "", err
-	}
-	if filepath.Clean(root) != real && !(runtime.GOOS == "windows" && strings.EqualFold(filepath.Clean(root), real)) {
-		return "", errors.New("linked data root")
 	}
 	dir := filepath.Join(root, "backup")
 	if create {

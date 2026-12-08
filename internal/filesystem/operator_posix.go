@@ -90,7 +90,7 @@ func (o *Operator) RemoveTree(ctx context.Context, r DeleteRequest) (DeleteResul
 			filepath.Base(r.Target),
 			id,
 			c.ids[len(c.ids)-1].volumeSerial,
-			r.Kind == DeleteUVCache || r.Kind == DeleteManagedVenv || r.Kind == DeleteManagedPython,
+			r.Kind == DeleteUVCache || r.Kind == DeleteManagedVenv || r.Kind == DeleteManagedPython || r.Kind == DeleteHandoff,
 			func() error { return c.verify(ctx) },
 		)
 	}
