@@ -37,11 +37,13 @@ type layoutPaths struct {
 	pyProjectFile        string
 	uvLockFile           string
 	stateDir             string
+	operationsDir        string
 	backendStateFile     string
 	mutationStateFile    string
 	updateStateFile      string
 	environmentStateFile string
 	runtimeDir           string
+	candidatesDir        string
 	uvToolsDir           string
 	pythonDir            string
 	pythonExecutable     string
@@ -79,11 +81,13 @@ func newLayoutPaths(root string) layoutPaths {
 		pyProjectFile:        filepath.Join(root, "repo", "pyproject.toml"),
 		uvLockFile:           filepath.Join(root, "repo", "uv.lock"),
 		stateDir:             stateDir,
+		operationsDir:        filepath.Join(stateDir, "operations"),
 		backendStateFile:     filepath.Join(stateDir, "backend.json"),
 		mutationStateFile:    filepath.Join(stateDir, "mutation.json"),
 		updateStateFile:      filepath.Join(stateDir, "update.json"),
 		environmentStateFile: filepath.Join(stateDir, "environment.json"),
 		runtimeDir:           runtimeDir,
+		candidatesDir:        filepath.Join(runtimeDir, "candidates"),
 		uvToolsDir:           filepath.Join(runtimeDir, "tools", "uv"),
 		pythonDir:            pythonDir,
 		pythonExecutable:     managedPythonExecutable(pythonDir),
@@ -126,6 +130,12 @@ func (l *Layout) UVLockFile() string { return l.paths.uvLockFile }
 
 // StateDir 返回 Runtime 状态文件目录。
 func (l *Layout) StateDir() string { return l.paths.stateDir }
+
+// OperationsDir 返回跨进程操作记录与产物根目录（增补 3 C24）。
+func (l *Layout) OperationsDir() string { return l.paths.operationsDir }
+
+// CandidatesDir 返回独立候选空间根目录（增补 3 C24）。
+func (l *Layout) CandidatesDir() string { return l.paths.candidatesDir }
 
 // BackendStateFile 返回后端状态文件路径。
 func (l *Layout) BackendStateFile() string { return l.paths.backendStateFile }

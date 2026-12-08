@@ -305,6 +305,64 @@ func (s *ProductionEnvironment) RebuildDependencies(
 	return service.RebuildDependencies(ctx, request)
 }
 
+// SolveCandidate 执行按源隔离的受管 uv 联合求解并产出原样原生锁与尝试证据。
+func (s *ProductionEnvironment) SolveCandidate(
+	ctx context.Context,
+	request CandidateSolveRequest,
+) (CandidateSolveResult, error) {
+	service, err := s.candidateService()
+	if err != nil {
+		return CandidateSolveResult{}, err
+	}
+	return service.Solve(ctx, request)
+}
+
+// PrepareCandidate 按原样原生锁准备独立候选 venv 并完成全量完整性核验。
+func (s *ProductionEnvironment) PrepareCandidate(
+	ctx context.Context,
+	request CandidatePrepareRequest,
+) (CandidatePrepareResult, error) {
+	service, err := s.candidateService()
+	if err != nil {
+		return CandidatePrepareResult{}, err
+	}
+	return service.Prepare(ctx, request)
+}
+
+// VerifyCandidate 对独立候选执行只读全量重验。
+func (s *ProductionEnvironment) VerifyCandidate(
+	ctx context.Context,
+	request CandidateVerifyRequest,
+) (CandidateVerifyResult, error) {
+	service, err := s.candidateService()
+	if err != nil {
+		return CandidateVerifyResult{}, err
+	}
+	return service.Verify(ctx, request)
+}
+
+func (s *ProductionEnvironment) candidateService() (*CandidateService, error) {
+	if s == nil || s.layout == nil || s.bootstrap == nil {
+		return nil, errors.New("production environment is invalid")
+	}
+	runner, err := NewRunner(RunnerConfig{
+		Executable:       s.uvExecutable(),
+		ProjectDir:       s.layout.RepoDir(),
+		PythonInstallDir: s.layout.PythonDir(),
+		ProjectEnvDir:    s.layout.VenvDir(),
+		CacheDir:         s.layout.UVCacheDir(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return NewCandidateService(
+		s.layout,
+		runner,
+		filesystemDependencyRemover{layout: s.layout, command: "candidate"},
+		s.plan,
+	)
+}
+
 // Check 只读取固定 uv、Python 契约和锁文件状态。
 func (s *ProductionEnvironment) Check(
 	ctx context.Context,

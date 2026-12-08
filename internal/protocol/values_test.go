@@ -19,7 +19,8 @@ func TestStableValueSets(t *testing.T) {
 		protocol.StageUVVerify, protocol.StageWorkspaceCheck, protocol.StageWorkspaceClone, protocol.StageWorkspaceVerify,
 		protocol.StageWorkspaceSwap, protocol.StageWorkspaceCleanup, protocol.StagePythonCheck,
 		protocol.StagePythonInstall, protocol.StageDependenciesCheck, protocol.StageDependenciesSync,
-		protocol.StageDependenciesRebuild, protocol.StageBackendSpawn, protocol.StageBackendHealth,
+		protocol.StageDependenciesRebuild, protocol.StageCandidateSolve, protocol.StageCandidatePrepare,
+		protocol.StageCandidateVerify, protocol.StageBackendSpawn, protocol.StageBackendHealth,
 		protocol.StageBackendRun, protocol.StageBackendRestart, protocol.StageBackendShutdown,
 		protocol.StageBackendCleanup,
 	}
@@ -220,8 +221,8 @@ func documentedProtocolValues(t *testing.T) ([]protocol.Stage, []protocol.Progre
 		stateStatuses = append(stateStatuses, protocol.StateStatus(match[1]))
 	}
 
-	if len(stages) != 25 || len(progressStatuses) != 6 || len(stateStatuses) != 13 {
-		t.Fatalf("documented value counts = stages:%d progress:%d states:%d, want 25/6/13", len(stages), len(progressStatuses), len(stateStatuses))
+	if len(stages) != 28 || len(progressStatuses) != 6 || len(stateStatuses) != 13 {
+		t.Fatalf("documented value counts = stages:%d progress:%d states:%d, want 28/6/13", len(stages), len(progressStatuses), len(stateStatuses))
 	}
 	return stages, progressStatuses, stateStatuses
 }
@@ -240,8 +241,8 @@ func documentedCapabilities(t *testing.T) []protocol.Capability {
 	for _, match := range matches {
 		capabilities = append(capabilities, protocol.Capability(match[1]))
 	}
-	if len(capabilities) != 7 {
-		t.Fatalf("documented capability count = %d, want 7", len(capabilities))
+	if len(capabilities) != 8 {
+		t.Fatalf("documented capability count = %d, want 8", len(capabilities))
 	}
 	return capabilities
 }

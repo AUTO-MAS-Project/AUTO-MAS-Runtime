@@ -1,0 +1,458 @@
+package uv_test
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
+)
+
+type noopAudit struct{}
+
+func (noopAudit) RecordDeletion(context.Context, filesystem.DeleteAuditRecord) error { return nil }
+
+type pythonDirOverrideRunner struct {
+	inner     *uv.UVRunner
+	pythonDir string
+}
+
+func (r pythonDirOverrideRunner) Run(ctx context.Context, args []string, options uv.RunOptions) (uv.UVResult, error) {
+	options.PythonInstallDir = r.pythonDir
+	return r.inner.Run(ctx, args, options)
+}
+
+func buildRealWheel(t *testing.T, distName, version string, requires []string, initCode, entryPoints string) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	norm := strings.ReplaceAll(distName, "-", "_")
+	distInfo := fmt.Sprintf("%s-%s.dist-info", norm, version)
+
+	var meta strings.Builder
+	fmt.Fprintf(&meta, "Metadata-Version: 2.1\nName: %s\nVersion: %s\n", distName, version)
+	for _, req := range requires {
+		fmt.Fprintf(&meta, "Requires-Dist: %s\n", req)
+	}
+	meta.WriteString("\n")
+	wheelBytes := []byte("Wheel-Version: 1.0\nGenerator: auto-mas-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+
+	addFile := func(name string, data []byte) string {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+		sum := sha256.Sum256(data)
+		return fmt.Sprintf("%s,sha256=%s,%d", name, base64.RawURLEncoding.EncodeToString(sum[:]), len(data))
+	}
+
+	records := []string{
+		addFile(norm+"/__init__.py", []byte(initCode)),
+		addFile(distInfo+"/METADATA", []byte(meta.String())),
+		addFile(distInfo+"/WHEEL", wheelBytes),
+	}
+	if entryPoints != "" {
+		records = append(records, addFile(distInfo+"/entry_points.txt", []byte(entryPoints)))
+	}
+	records = append(records, distInfo+"/RECORD,,")
+
+	w, err := zw.Create(distInfo + "/RECORD")
+	if err != nil {
+		t.Fatalf("zip create RECORD: %v", err)
+	}
+	if _, err := w.Write([]byte(strings.Join(records, "\n") + "\n")); err != nil {
+		t.Fatalf("zip write RECORD: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+
+	raw := buf.Bytes()
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:])
+}
+
+// buildRealSdist 构建零外部构建依赖（PEP 517 requires=[]）的真实 .tar.gz 源码包，
+// 用于在零公网环境下实证真实 uv lock + uv sync --frozen 从 sdist 构建并核验宿主依赖（类比 pyautogui==0.9.54）。
+func buildRealSdist(t *testing.T, distName, version, initCode string) ([]byte, string) {
+	t.Helper()
+	norm := strings.ReplaceAll(distName, "-", "_")
+	prefix := fmt.Sprintf("%s-%s", norm, version)
+
+	pyproject := fmt.Sprintf(`[build-system]
+requires = []
+build-backend = "mini_backend"
+backend-path = ["."]
+
+[project]
+name = %q
+version = %q
+`, distName, version)
+
+	pkgInfo := fmt.Sprintf("Metadata-Version: 2.1\nName: %s\nVersion: %s\n\n", distName, version)
+
+	backend := fmt.Sprintf(`import base64, hashlib, os, zipfile
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    name = %q
+    norm = %q
+    ver = %q
+    whl_name = f"{norm}-{ver}-py3-none-any.whl"
+    dist_info = f"{norm}-{ver}.dist-info"
+    meta = f"Metadata-Version: 2.1\nName: {name}\nVersion: {ver}\n\n".encode("utf-8")
+    wheel = b"Wheel-Version: 1.0\nGenerator: mini_backend\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    init_bytes = %q.encode("utf-8")
+    files = [
+        (f"{norm}/__init__.py", init_bytes),
+        (f"{dist_info}/METADATA", meta),
+        (f"{dist_info}/WHEEL", wheel),
+    ]
+    records = []
+    with zipfile.ZipFile(os.path.join(wheel_directory, whl_name), "w") as zf:
+        for rel, data in files:
+            zf.writestr(rel, data)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+            records.append(f"{rel},sha256={digest},{len(data)}")
+        records.append(f"{dist_info}/RECORD,,")
+        zf.writestr(f"{dist_info}/RECORD", "\n".join(records) + "\n")
+    return whl_name
+`, distName, norm, version, initCode)
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	addTar := func(name, content string) {
+		data := []byte(content)
+		hdr := &tar.Header{Name: prefix + "/" + name, Mode: 0o644, Size: int64(len(data))}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatalf("tar write %s: %v", name, err)
+		}
+	}
+	addTar("PKG-INFO", pkgInfo)
+	addTar("pyproject.toml", pyproject)
+	addTar("mini_backend.py", backend)
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	raw := buf.Bytes()
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:])
+}
+
+func findHostManagedPython312(t *testing.T, uvExe string) string {
+	t.Helper()
+	out, err := exec.Command(uvExe, "python", "dir").Output()
+	if err != nil {
+		t.Skipf("uv python dir unavailable: %v", err)
+	}
+	pythonDir := strings.TrimSpace(string(out))
+	matches, _ := filepath.Glob(filepath.Join(pythonDir, "cpython-3.12.13-*"))
+	if len(matches) == 0 {
+		t.Skipf("managed cpython-3.12.13 not installed under %s", pythonDir)
+	}
+	return pythonDir
+}
+
+func currentTargetPlatform() string {
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		return "linux-x64"
+	}
+	if runtime.GOOS == "linux" && runtime.GOARCH == "arm64" {
+		return "linux-arm64"
+	}
+	return "win32-x64"
+}
+
+func mismatchedTargetPlatform() string {
+	if runtime.GOOS == "windows" {
+		return "linux-x64"
+	}
+	return "win32-x64"
+}
+
+// TestCandidateService_RealUVLocalSimpleEndToEnd 使用本机真实 uv、真实受管 filesystem.Operator
+// 与本地 httptest PEP 503 索引（零公网）实证：
+// 1. 多源故障切换与受管隔离清理、sdist-only 宿主依赖构建、HostConstraints/ExcludedVersions 约束语义；
+// 2. 带 console_scripts 的真实 wheel 安装、真实解释器版本/平台/架构探针与 PEP 376 RECORD 核验；
+// 3. 平台声明与真实解释器不符被拒、重写 solver-input.json / 缺失证据被 Prepare 与 Verify 双重拒绝；
+// 4. 注入额外未锁定包与装后字节篡改被拒；
+// 5. 源上同版本替换 wheel 字节被真实 uv sync --frozen 拒绝并清理失败候选、保留现役环境；
+// 6. 真实 uv 确定无解分类为 DEPENDENCY_UNSOLVABLE。
+func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
+	uvExe, err := exec.LookPath("uv")
+	if err != nil {
+		t.Skip("real uv not found in PATH")
+	}
+	pythonDir := findHostManagedPython312(t, uvExe)
+
+	const (
+		opID          = "01K9T7R000A1B2C3D4E5F6G7H8"
+		opUnsolvable  = "01K9T7S000A1B2C3D4E5F6G7H8"
+		opWrongPlat   = "01K9T7T000A1B2C3D4E5F6G7H8"
+		pkgName       = "auto-mas-demo-plugin"
+		hostSdistName = "demo-sdist-host"
+		sdkVer        = "5.10.0b1"
+		wheel013      = "auto_mas_demo_plugin-0.1.3-py3-none-any.whl"
+		wheel014      = "auto_mas_demo_plugin-0.1.4-py3-none-any.whl"
+		hostSdistFile = "demo_sdist_host-0.9.54.tar.gz"
+	)
+
+	revokedWheel, revokedSHA := buildRealWheel(t, pkgName, "0.1.3", []string{"auto-mas-core==" + sdkVer}, "VALUE = 0\n", "")
+	goodWheel, goodSHA := buildRealWheel(
+		t,
+		pkgName,
+		"0.1.4",
+		[]string{"auto-mas-core==" + sdkVer, hostSdistName + ">=0.9.54"},
+		"def main():\n    return 1\n",
+		"[console_scripts]\ndemo-plugin-cli = auto_mas_demo_plugin:main\n",
+	)
+	tamperedWheel, _ := buildRealWheel(
+		t,
+		pkgName,
+		"0.1.4",
+		[]string{"auto-mas-core==" + sdkVer, hostSdistName + ">=0.9.54"},
+		"def main():\n    return 999  # same version replaced bytes\n",
+		"[console_scripts]\ndemo-plugin-cli = auto_mas_demo_plugin:main\n",
+	)
+	hostSdistBytes, hostSdistSHA := buildRealSdist(t, hostSdistName, "0.9.54", "HOST_SDIST = True\n")
+	var serveTampered atomic.Bool
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad/simple/", "/bad/simple/" + pkgName + "/", "/bad/simple/" + hostSdistName + "/":
+			http.Error(w, "upstream mirror failure", http.StatusBadGateway)
+		case "/good/simple/" + pkgName + "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprintf(w, "<!doctype html><html><body><a href=\"/good/packages/%s#sha256=%s\">%s</a><a href=\"/good/packages/%s#sha256=%s\">%s</a></body></html>\n",
+				wheel013, revokedSHA, wheel013, wheel014, goodSHA, wheel014)
+		case "/good/simple/" + hostSdistName + "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprintf(w, "<!doctype html><html><body><a href=\"/good/packages/%s#sha256=%s\">%s</a></body></html>\n",
+				hostSdistFile, hostSdistSHA, hostSdistFile)
+		case "/good/packages/" + wheel013:
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(revokedWheel)
+		case "/good/packages/" + wheel014:
+			w.Header().Set("Content-Type", "application/octet-stream")
+			if serveTampered.Load() {
+				_, _ = w.Write(tamperedWheel)
+				return
+			}
+			_, _ = w.Write(goodWheel)
+		case "/good/packages/" + hostSdistFile:
+			w.Header().Set("Content-Type", "application/gzip")
+			_, _ = w.Write(hostSdistBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatalf("NewLayout: %v", err)
+	}
+	if err := os.MkdirAll(layout.VenvDir(), 0o700); err != nil {
+		t.Fatalf("mkdir active venv: %v", err)
+	}
+	activeSentinel := filepath.Join(layout.VenvDir(), "active.sentinel")
+	if err := os.WriteFile(activeSentinel, []byte("intact"), 0o600); err != nil {
+		t.Fatalf("write active sentinel: %v", err)
+	}
+
+	input := uv.SolverInput{
+		SchemaVersion: 1,
+		OperationID:   opID,
+		Target: uv.SolverTarget{
+			AppVersion:    "v5.10.0-beta.1",
+			SDKVersion:    sdkVer,
+			PythonVersion: "3.12.13",
+			Platform:      currentTargetPlatform(),
+		},
+		Baseline:          uv.SolverBaseline{AppVersion: "v5.10.0-beta.1", SDKVersion: sdkVer},
+		HostDependencies:  []string{hostSdistName + "==0.9.54"},
+		HostConstraints:   []string{"unused-constrained-pkg<2.0"},
+		Requirements:      []string{pkgName + ">=0.1.3"},
+		SDKPinnedPackages: []string{pkgName},
+		ExcludedVersions: map[string][]string{
+			pkgName:                {"0.1.3"},
+			"other-revoked-plugin": {"0.1.0"},
+		},
+		Sources: []uv.SolverSource{
+			{Key: "mirror-bad", SimpleURL: server.URL + "/bad/simple"},
+			{Key: "mirror-good", SimpleURL: server.URL + "/good/simple"},
+		},
+	}
+	writeTestSolverInput(t, layout, input)
+
+	rawRunner, err := uv.NewRunner(uv.RunnerConfig{
+		Executable:       uvExe,
+		ProjectDir:       layout.RepoDir(),
+		PythonInstallDir: pythonDir,
+		ProjectEnvDir:    layout.VenvDir(),
+		CacheDir:         layout.UVCacheDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	fsOp, err := filesystem.New(context.Background(), layout, noopAudit{})
+	if err != nil {
+		t.Fatalf("filesystem.New: %v", err)
+	}
+	service, err := uv.NewCandidateService(layout, pythonDirOverrideRunner{inner: rawRunner, pythonDir: pythonDir}, fsOp, nil)
+	if err != nil {
+		t.Fatalf("NewCandidateService: %v", err)
+	}
+
+	// 1. 真实 uv lock：源 1 HTTP 502 后经受管 filesystem 清理并隔离切换源 2，接受 sdist 宿主依赖。
+	solveRes, err := service.Solve(context.Background(), uv.CandidateSolveRequest{OperationID: opID})
+	if err != nil {
+		evPath, _ := layout.OperationEvidenceFile(opID)
+		evBytes, _ := os.ReadFile(evPath)
+		t.Fatalf("real uv Solve() failed: %v\nevidence.json:\n%s", err, string(evBytes))
+	}
+	if solveRes.SelectedSource != "mirror-good" || solveRes.AttemptCount != 2 || len(solveRes.Wheels) != 2 {
+		t.Fatalf("Solve() = %+v, want mirror-good with 2 attempts and 2 locked artifacts", solveRes)
+	}
+	evidenceRaw, err := os.ReadFile(filepath.Join(layout.AppRoot(), filepath.FromSlash(solveRes.EvidencePath)))
+	if err != nil {
+		t.Fatalf("read evidence.json: %v", err)
+	}
+	var evidence uv.SolveEvidence
+	if err := json.Unmarshal(evidenceRaw, &evidence); err != nil {
+		t.Fatalf("unmarshal evidence.json: %v", err)
+	}
+	if evidence.SolverInputDigest != input.Digest() || !evidence.SourceAttempts[0].QueryIncomplete || evidence.SourceAttempts[1].Status != "succeeded" {
+		t.Fatalf("unexpected evidence: %+v", evidence)
+	}
+
+	// 2. 真实 uv sync --frozen：构建 sdist 宿主依赖 + 安装 console_scripts 插件 wheel 并全量核验。
+	var prepLogs []string
+	prepRes, err := service.Prepare(context.Background(), uv.CandidatePrepareRequest{
+		OperationID: opID,
+		Line: func(_ context.Context, stream, line string) error {
+			prepLogs = append(prepLogs, stream+": "+line)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("real uv Prepare() failed: %v\nlogs:\n%s", err, strings.Join(prepLogs, "\n"))
+	}
+	verifyRes, err := service.Verify(context.Background(), uv.CandidateVerifyRequest{OperationID: opID, ExpectedDigest: prepRes.CandidateDigest})
+	if err != nil || !verifyRes.Verified || verifyRes.InstalledDistCount != 2 {
+		t.Fatalf("real uv Verify() = (%+v, %v), want verified with 2 dists", verifyRes, err)
+	}
+
+	// 3. 重写 solver-input.json 新增待装插件（基线与源不变）→ Prepare 与 Verify 均必须拒绝复用旧锁。
+	var uvErr *uv.Error
+	rewritten := input
+	rewritten.Requirements = append(append([]string(nil), input.Requirements...), "auto-mas-extra-plugin==1.0.0")
+	writeTestSolverInput(t, layout, rewritten)
+	if _, err := service.Prepare(context.Background(), uv.CandidatePrepareRequest{OperationID: opID}); !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeCandidateVerifyFailed {
+		t.Fatalf("Prepare() after solver-input rewrite = %v, want CANDIDATE_VERIFY_FAILED", err)
+	}
+	if _, err := service.Verify(context.Background(), uv.CandidateVerifyRequest{OperationID: opID}); !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeCandidateVerifyFailed {
+		t.Fatalf("Verify() after solver-input rewrite = %v, want CANDIDATE_VERIFY_FAILED", err)
+	}
+	writeTestSolverInput(t, layout, input)
+
+	// 4. 声明与真实候选解释器不匹配的平台（如 Windows 上声称 linux-x64）→ Prepare 阶段解释器平台探针必拒并清理失败候选。
+	wrongPlatInput := input
+	wrongPlatInput.OperationID = opWrongPlat
+	wrongPlatInput.Target.Platform = mismatchedTargetPlatform()
+	wrongPlatInput.Sources = []uv.SolverSource{{Key: "mirror-good", SimpleURL: server.URL + "/good/simple"}}
+	writeTestSolverInput(t, layout, wrongPlatInput)
+	if _, err := service.Solve(context.Background(), uv.CandidateSolveRequest{OperationID: opWrongPlat}); err != nil {
+		t.Fatalf("Solve() for platform mismatch setup failed: %v", err)
+	}
+	if _, err := service.Prepare(context.Background(), uv.CandidatePrepareRequest{OperationID: opWrongPlat}); !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeCandidateVerifyFailed {
+		t.Fatalf("Prepare() with mismatched target platform = %v, want CANDIDATE_VERIFY_FAILED", err)
+	}
+	wrongPlatVenv, _ := layout.CandidateVenvDir(opWrongPlat)
+	if _, statErr := os.Stat(wrongPlatVenv); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("platform-mismatched candidate venv was not cleaned up: %v", statErr)
+	}
+
+	// 5. 注入额外未锁定 .dist-info → Verify 拒绝。
+	candVenvFull := filepath.Join(layout.AppRoot(), filepath.FromSlash(prepRes.VenvDir))
+	sitePackages := filepath.Join(candVenvFull, "Lib", "site-packages")
+	if runtime.GOOS != "windows" {
+		sitePackages = filepath.Join(candVenvFull, "lib", "python3.12", "site-packages")
+	}
+	rogueDir := filepath.Join(sitePackages, "rogue_pkg-0.0.1.dist-info")
+	if err := os.MkdirAll(rogueDir, 0o700); err != nil {
+		t.Fatalf("mkdir rogue dist-info: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rogueDir, "METADATA"), []byte("Metadata-Version: 2.1\nName: rogue-pkg\nVersion: 0.0.1\n\n"), 0o600); err != nil {
+		t.Fatalf("write rogue metadata: %v", err)
+	}
+	if _, err := service.Verify(context.Background(), uv.CandidateVerifyRequest{OperationID: opID}); !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeCandidateVerifyFailed {
+		t.Fatalf("Verify() with rogue package = %v, want CANDIDATE_VERIFY_FAILED", err)
+	}
+	_ = os.RemoveAll(rogueDir)
+
+	// 6. 篡改候选 venv 中已安装文件字节 → Verify 立即失败。
+	if err := os.WriteFile(filepath.Join(sitePackages, "auto_mas_demo_plugin", "__init__.py"), []byte("def main():\n    return 2\n"), 0o600); err != nil {
+		t.Fatalf("tamper installed file: %v", err)
+	}
+	if _, err := service.Verify(context.Background(), uv.CandidateVerifyRequest{OperationID: opID}); !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeCandidateVerifyFailed {
+		t.Fatalf("Verify() after tampering = %v, want CANDIDATE_VERIFY_FAILED", err)
+	}
+
+	// 7. 源上同版本替换 wheel 字节 + 清空 uv cache → 真实 uv sync --frozen 拒绝安装，受管清理失败候选，保留现役环境。
+	_ = os.RemoveAll(layout.UVCacheDir())
+	serveTampered.Store(true)
+	if _, err := service.Prepare(context.Background(), uv.CandidatePrepareRequest{OperationID: opID}); err == nil {
+		t.Fatalf("real uv Prepare() with tampered same-version wheel succeeded, want failure")
+	}
+	if _, statErr := os.Stat(candVenvFull); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failed candidate venv was not cleaned up: %v", statErr)
+	}
+	if got, readErr := os.ReadFile(activeSentinel); readErr != nil || string(got) != "intact" {
+		t.Fatalf("active venv modified: %q, err=%v", string(got), readErr)
+	}
+
+	// 8. 真实 uv 确定无解：排除全部可用版本（0.1.3 与 0.1.4）→ 稳定分类为 DEPENDENCY_UNSOLVABLE 且不修改现役环境。
+	unsolvableInput := input
+	unsolvableInput.OperationID = opUnsolvable
+	unsolvableInput.Sources = []uv.SolverSource{{Key: "mirror-good", SimpleURL: server.URL + "/good/simple"}}
+	unsolvableInput.ExcludedVersions = map[string][]string{pkgName: {"0.1.3", "0.1.4"}}
+	writeTestSolverInput(t, layout, unsolvableInput)
+	if _, err := service.Solve(context.Background(), uv.CandidateSolveRequest{OperationID: opUnsolvable}); !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeDependencyUnsolvable {
+		t.Fatalf("real uv unsolvable Solve() = %v, want DEPENDENCY_UNSOLVABLE", err)
+	}
+	if got, readErr := os.ReadFile(activeSentinel); readErr != nil || string(got) != "intact" {
+		t.Fatalf("active venv modified after unsolvable solve: %q, err=%v", string(got), readErr)
+	}
+}

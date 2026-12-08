@@ -37,11 +37,13 @@ type LockPlan struct {
 var errLockPlan = errors.New("lock plan is invalid")
 
 type lockDocument struct {
-	Packages []lockPackage `toml:"package"`
+	RequiresPython string        `toml:"requires-python"`
+	Packages       []lockPackage `toml:"package"`
 }
 
 type lockPackage struct {
 	Name                 string                      `toml:"name"`
+	Version              string                      `toml:"version"`
 	Source               map[string]string           `toml:"source"`
 	Dependencies         []lockDependency            `toml:"dependencies"`
 	OptionalDependencies map[string][]lockDependency `toml:"optional-dependencies"`
@@ -50,9 +52,10 @@ type lockPackage struct {
 }
 
 type lockDependency struct {
-	Name   string   `toml:"name"`
-	Marker string   `toml:"marker"`
-	Extra  []string `toml:"extra"`
+	Name    string   `toml:"name"`
+	Version string   `toml:"version"`
+	Marker  string   `toml:"marker"`
+	Extra   []string `toml:"extra"`
 }
 
 type lockArtifactEntry struct {
@@ -72,41 +75,17 @@ func planLockFor(lock string, pythonVersion PythonVersion, goos, goarch string) 
 	if _, err := toml.Decode(lock, &document); err != nil {
 		return LockPlan{}, fmt.Errorf("%w: %w", errLockPlan, err)
 	}
-	packages := make(map[string]*lockPackage, len(document.Packages))
-	var root *lockPackage
-	for index := range document.Packages {
-		entry := &document.Packages[index]
-		if entry.Name == "" {
-			return LockPlan{}, fmt.Errorf("%w: package without name", errLockPlan)
-		}
-		if isRootSource(entry.Source) {
-			if root != nil {
-				return LockPlan{}, fmt.Errorf("%w: multiple root packages", errLockPlan)
-			}
-			root = entry
-			continue
-		}
-		// 同名多版本（不同分叉）在本平台锁里不会出现；出现时保留第一个，方向仍是高估。
-		if _, exists := packages[entry.Name]; !exists {
-			packages[entry.Name] = entry
-		}
-	}
-	if root == nil {
-		return LockPlan{}, fmt.Errorf("%w: root package is missing", errLockPlan)
+	root, index, err := indexLockPackages(&document)
+	if err != nil {
+		return LockPlan{}, fmt.Errorf("%w: %w", errLockPlan, err)
 	}
 
 	env := targetMarkerEnvironment(pythonVersion, goos, goarch)
-	walker := &lockWalker{packages: packages, env: env, visited: make(map[string]map[string]struct{})}
+	walker := newLockWalker(index, env)
 	walker.visit(root, "", root.Dependencies)
 
 	plan := LockPlan{Skipped: walker.skipped}
-	names := make([]string, 0, len(walker.reached))
-	for name := range walker.reached {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		entry := packages[name]
+	for _, entry := range walker.reachedPackages() {
 		artifact, ok, err := selectArtifactFor(entry, pythonVersion, goos, goarch)
 		if err != nil {
 			return LockPlan{}, err
@@ -123,6 +102,43 @@ func planLockFor(lock string, pythonVersion PythonVersion, goos, goarch string) 
 	return plan, nil
 }
 
+type lockIndex struct {
+	byName    map[string]*lockPackage
+	byNameVer map[string]*lockPackage
+}
+
+func indexLockPackages(document *lockDocument) (*lockPackage, lockIndex, error) {
+	index := lockIndex{
+		byName:    make(map[string]*lockPackage, len(document.Packages)),
+		byNameVer: make(map[string]*lockPackage, len(document.Packages)),
+	}
+	var root *lockPackage
+	for i := range document.Packages {
+		entry := &document.Packages[i]
+		if entry.Name == "" {
+			return nil, lockIndex{}, errors.New("package without name")
+		}
+		if isRootSource(entry.Source) {
+			if root != nil {
+				return nil, lockIndex{}, errors.New("multiple root packages")
+			}
+			root = entry
+			continue
+		}
+		// 无 version 边时保留首个同名包，方向对 PlanLock 仍是高估；多平台分叉边通过 byNameVer 精确匹配。
+		if _, exists := index.byName[entry.Name]; !exists {
+			index.byName[entry.Name] = entry
+		}
+		if entry.Version != "" {
+			index.byNameVer[entry.Name+"\x00"+entry.Version] = entry
+		}
+	}
+	if root == nil {
+		return nil, lockIndex{}, errors.New("root package is missing")
+	}
+	return root, index, nil
+}
+
 func isRootSource(source map[string]string) bool {
 	for _, key := range []string{"virtual", "editable", "directory"} {
 		if value, ok := source[key]; ok && value == "." {
@@ -132,27 +148,34 @@ func isRootSource(source map[string]string) bool {
 	return false
 }
 
-// lockWalker 沿依赖边做可达性遍历；visited 以「包名 → 已展开的 extra 集合」记录，避免 extra 边被重复或遗漏。
+// lockWalker 沿依赖边做可达性遍历；visited 以「包实例 → 已展开的 extra 集合」记录，避免 extra 边被重复或遗漏。
 type lockWalker struct {
-	packages map[string]*lockPackage
-	env      markerEnvironment
-	reached  map[string]struct{}
-	visited  map[string]map[string]struct{}
-	skipped  int
+	index   lockIndex
+	env     markerEnvironment
+	reached map[*lockPackage]struct{}
+	visited map[*lockPackage]map[string]struct{}
+	skipped int
+	missing []string
+}
+
+func newLockWalker(index lockIndex, env markerEnvironment) *lockWalker {
+	return &lockWalker{
+		index:   index,
+		env:     env,
+		reached: make(map[*lockPackage]struct{}),
+		visited: make(map[*lockPackage]map[string]struct{}),
+	}
 }
 
 func (w *lockWalker) visit(from *lockPackage, extra string, edges []lockDependency) {
-	if w.reached == nil {
-		w.reached = make(map[string]struct{})
-	}
 	key := extra
 	if key == "" {
 		key = "\x00"
 	}
-	expanded, ok := w.visited[from.Name]
+	expanded, ok := w.visited[from]
 	if !ok {
 		expanded = make(map[string]struct{})
-		w.visited[from.Name] = expanded
+		w.visited[from] = expanded
 	}
 	if _, done := expanded[key]; done {
 		return
@@ -172,17 +195,41 @@ func (w *lockWalker) visit(from *lockPackage, extra string, edges []lockDependen
 				continue
 			}
 		}
-		target, exists := w.packages[edge.Name]
-		if !exists {
-			// 根包不会被依赖；指向锁外的名字说明锁本身有问题，按不可达处理。
-			continue
+		var target *lockPackage
+		if edge.Version != "" {
+			// 分叉边指定了精确版本时严禁回退同名包，避免误取另一平台的版本。
+			target = w.index.byNameVer[edge.Name+"\x00"+edge.Version]
+			if target == nil {
+				w.missing = append(w.missing, edge.Name+"=="+edge.Version)
+				continue
+			}
+		} else {
+			target = w.index.byName[edge.Name]
+			if target == nil {
+				// 根包不会被依赖；指向锁外的名字按不可达处理。
+				continue
+			}
 		}
-		w.reached[target.Name] = struct{}{}
+		w.reached[target] = struct{}{}
 		w.visit(target, "", target.Dependencies)
 		for _, requestedExtra := range edge.Extra {
 			w.visit(target, requestedExtra, target.OptionalDependencies[requestedExtra])
 		}
 	}
+}
+
+func (w *lockWalker) reachedPackages() []*lockPackage {
+	out := make([]*lockPackage, 0, len(w.reached))
+	for entry := range w.reached {
+		out = append(out, entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Version < out[j].Version
+	})
+	return out
 }
 
 // selectArtifact 按增补 2 C18 第 3 条选制品：cp312 > abi3 > py3 的 win_amd64 wheel，其次 none-any，都没有取 sdist。

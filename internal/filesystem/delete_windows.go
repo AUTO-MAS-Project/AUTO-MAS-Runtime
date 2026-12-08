@@ -238,6 +238,12 @@ func (o *Operator) expectedDeletePath(
 	case DeleteDependencySync:
 		path, err := o.layout.DependencySyncDir(request.OperationID)
 		return path, true, wrapLayoutArgument(err)
+	case DeleteSolveStaging:
+		path, err := o.layout.SolveStagingDir(request.OperationID)
+		return path, true, wrapLayoutArgument(err)
+	case DeleteCandidateVenv:
+		path, err := o.layout.CandidateVenvDir(request.OperationID)
+		return path, true, wrapLayoutArgument(err)
 	default:
 		return "", false, ErrInvalidArgument
 	}
