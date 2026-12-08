@@ -851,4 +851,148 @@ wheels = [{ url = "https://files.pythonhosted.org/packages/72/f0/auto_mas_maa_ad
 	if _, err := service.Solve(context.Background(), uv.CandidateSolveRequest{OperationID: opForkMissing}); err == nil {
 		t.Fatalf("Solve() accepted lock with missing exact forked version 0.1.4 by falling back to 0.1.5")
 	}
+
+	// 4. 非法 PEP 440 target.sdkVersion 必须在 SolverInput 校验阶段即被拒绝。
+	badSDKInput := baseInput
+	badSDKInput.OperationID = "01K9T7L000A1B2C3D4E5F6G7H8"
+	badSDKInput.Target.SDKVersion = "not-a-pep440"
+	if err := badSDKInput.Validate(); err == nil {
+		t.Fatalf("SolverInput.Validate() accepted invalid PEP 440 sdkVersion")
+	}
+}
+
+// TestCandidateService_VerifyVenvDirStartupInjectionAndSymlink 覆盖：
+// 1. T08 换入后二次接管场景：将已验候选移动至现役 layout.VenvDir()，以 CandidateVerifyRequest.VenvDir 复用同一份 candidateDigest；
+// 2. 非受管或非 venv 路径的 VenvDir 被拒绝；
+// 3. site-packages 顶层未登记在 RECORD 中的 .pth / sitecustomize.py 注入被拦截；
+// 4. POSIX 下解释器软链指向 layout.PythonDir() 内放行、指向受管 PythonDir 外拒绝。
+func TestCandidateService_VerifyVenvDirStartupInjectionAndSymlink(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatalf("NewLayout: %v", err)
+	}
+	const (
+		opID      = "01K9T7M000A1B2C3D4E5F6G7H8"
+		sourceURL = "https://pypi.org/simple"
+		wheelSHA  = "d11bb61c50b9a120bcc67b90f6873a38125f37a18d7c19d7e4b93b3fc85e3500"
+	)
+	input := uv.SolverInput{
+		SchemaVersion: 1,
+		OperationID:   opID,
+		Target: uv.SolverTarget{
+			AppVersion:    "v5.10.0-beta.1",
+			SDKVersion:    "5.10.0b1",
+			PythonVersion: "3.12.13",
+			Platform:      "win32-x64",
+		},
+		Baseline:          uv.SolverBaseline{AppVersion: "v5.10.0-beta.1", SDKVersion: "5.10.0b1"},
+		Requirements:      []string{"auto-mas-maa-adapter==0.1.4"},
+		SDKPinnedPackages: []string{"auto-mas-maa-adapter"},
+		Sources:           []uv.SolverSource{{Key: "pypi", SimpleURL: sourceURL}},
+	}
+	writeTestSolverInput(t, layout, input)
+
+	lockText := testCandidateLock(sourceURL, wheelSHA, "5.10.0b1", "0.1.4")
+	runner := stubCandidateRunner{
+		run: func(_ context.Context, args []string, options uv.RunOptions) (uv.UVResult, error) {
+			switch args[0] {
+			case "lock":
+				_ = os.WriteFile(filepath.Join(options.ProjectDir, "uv.lock"), []byte(lockText), 0o600)
+				return uv.UVResult{ExitCode: 0}, nil
+			case "sync":
+				populateFakeCandidateVenvWithRequires(t, options.ProjectEnvDir, "auto-mas-maa-adapter", "0.1.4", []string{"auto-mas-core==5.10.0b1"}, "OK=1\n")
+				return uv.UVResult{ExitCode: 0}, nil
+			case "run":
+				return uv.UVResult{ExitCode: 0}, nil
+			default:
+				return uv.UVResult{ExitCode: 2}, fmt.Errorf("unexpected uv args: %v", args)
+			}
+		},
+	}
+	service, err := uv.NewCandidateService(layout, runner, &stubCandidateRemover{}, nil)
+	if err != nil {
+		t.Fatalf("NewCandidateService: %v", err)
+	}
+	if _, err := service.Solve(context.Background(), uv.CandidateSolveRequest{OperationID: opID}); err != nil {
+		t.Fatalf("Solve: %v", err)
+	}
+	prepared, err := service.Prepare(context.Background(), uv.CandidatePrepareRequest{OperationID: opID})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	// 1. 越界或非 venv 受管目录（如 repo）必须被 VenvDir 校验拒绝。
+	var uvErr *uv.Error
+	for _, badDir := range []string{layout.RepoDir(), t.TempDir()} {
+		if _, err := service.Verify(context.Background(), uv.CandidateVerifyRequest{OperationID: opID, VenvDir: badDir}); !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeInvalidArgument {
+			t.Fatalf("Verify(VenvDir=%q) = %v, want INVALID_ARGUMENT", badDir, err)
+		}
+	}
+
+	// 2. 模拟 T08 换入到现役 layout.VenvDir()，以同一 candidateDigest 复验通过。
+	candVenv, _ := layout.CandidateVenvDir(opID)
+	if err := os.MkdirAll(filepath.Dir(layout.VenvDir()), 0o700); err != nil {
+		t.Fatalf("mkdir env parent: %v", err)
+	}
+	if err := os.Rename(candVenv, layout.VenvDir()); err != nil {
+		t.Fatalf("rename candidate to active venv: %v", err)
+	}
+	verified, err := service.Verify(context.Background(), uv.CandidateVerifyRequest{
+		OperationID:    opID,
+		VenvDir:        layout.VenvDir(),
+		ExpectedDigest: prepared.CandidateDigest,
+	})
+	if err != nil || !verified.Verified || verified.CandidateDigest != prepared.CandidateDigest {
+		t.Fatalf("Verify(active VenvDir) = (%+v, %v), want verified digest %s", verified, err, prepared.CandidateDigest)
+	}
+
+	// 3. site-packages 顶层未登记在 RECORD 中的 .pth / sitecustomize.py 注入必须被拦截。
+	sitePackages := filepath.Join(layout.VenvDir(), "Lib", "site-packages")
+	if runtime.GOOS != "windows" {
+		sitePackages = filepath.Join(layout.VenvDir(), "lib", "python3.12", "site-packages")
+	}
+	for _, injected := range []string{"evil.pth", "sitecustomize.py", "usercustomize.py"} {
+		injectedPath := filepath.Join(sitePackages, injected)
+		if err := os.WriteFile(injectedPath, []byte("import os\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", injected, err)
+		}
+		if _, err := service.Verify(context.Background(), uv.CandidateVerifyRequest{OperationID: opID, VenvDir: layout.VenvDir()}); !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeCandidateVerifyFailed {
+			t.Fatalf("Verify() with injected %s = %v, want CANDIDATE_VERIFY_FAILED", injected, err)
+		}
+		_ = os.Remove(injectedPath)
+	}
+
+	// 4. POSIX 下校验 bin/python 软链归属 layout.PythonDir()。
+	if runtime.GOOS != "windows" {
+		pythonExe := config.PythonExecutableInVenv(layout.VenvDir())
+		managedTarget := filepath.Join(layout.PythonDir(), "cpython-3.12.13", "bin", "python3.12")
+		if err := os.MkdirAll(filepath.Dir(managedTarget), 0o700); err != nil {
+			t.Fatalf("mkdir managed python target: %v", err)
+		}
+		if err := os.WriteFile(managedTarget, []byte("managed-python"), 0o700); err != nil {
+			t.Fatalf("write managed python target: %v", err)
+		}
+		_ = os.Remove(pythonExe)
+		if err := os.Symlink(managedTarget, pythonExe); err != nil {
+			t.Fatalf("symlink managed python: %v", err)
+		}
+		if _, err := service.Verify(context.Background(), uv.CandidateVerifyRequest{OperationID: opID, VenvDir: layout.VenvDir(), ExpectedDigest: prepared.CandidateDigest}); err != nil {
+			t.Fatalf("Verify() with symlink inside PythonDir failed: %v", err)
+		}
+
+		outsideTarget := filepath.Join(t.TempDir(), "system-python")
+		if err := os.WriteFile(outsideTarget, []byte("system-python"), 0o700); err != nil {
+			t.Fatalf("write outside python target: %v", err)
+		}
+		_ = os.Remove(pythonExe)
+		if err := os.Symlink(outsideTarget, pythonExe); err != nil {
+			t.Fatalf("symlink outside python: %v", err)
+		}
+		if _, err := service.Verify(context.Background(), uv.CandidateVerifyRequest{OperationID: opID, VenvDir: layout.VenvDir()}); !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeCandidateVerifyFailed {
+			t.Fatalf("Verify() with symlink outside PythonDir = %v, want CANDIDATE_VERIFY_FAILED", err)
+		}
+	}
 }

@@ -231,6 +231,9 @@ func (i SolverInput) validateAndResolve() (resolvedTarget, error) {
 	if strings.TrimSpace(i.Target.SDKVersion) == "" {
 		return resolvedTarget{}, errors.New("solver input target.sdkVersion is required")
 	}
+	if _, err := parsePEP440(i.Target.SDKVersion); err != nil {
+		return resolvedTarget{}, fmt.Errorf("solver input target.sdkVersion: %w", err)
+	}
 	pyVer, err := parseExactPythonVersion(strings.TrimSpace(i.Target.PythonVersion))
 	if err != nil {
 		return resolvedTarget{}, fmt.Errorf("solver input target.pythonVersion: %w", err)

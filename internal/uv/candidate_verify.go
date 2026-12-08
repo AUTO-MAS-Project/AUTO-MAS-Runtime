@@ -28,8 +28,11 @@ import (
 )
 
 // CandidateVerifyRequest 描述一次独立候选只读重验请求。
+// VenvDir 为空时默认核验 CandidateVenvDir(OperationID)；非空时允许 T08 在换入后二次接管时
+// 指定受管现役 VenvDir，复用同一套只读校验与 candidateDigest。
 type CandidateVerifyRequest struct {
 	OperationID    string
+	VenvDir        string
 	ExpectedDigest string
 	Offline        bool
 	Line           LineFunc
@@ -61,9 +64,9 @@ func (s *CandidateService) Verify(
 	if err := s.validateOp(ctx, request.OperationID, protocol.StageCandidateVerify); err != nil {
 		return CandidateVerifyResult{}, err
 	}
-	venvDir, err := s.layout.CandidateVenvDir(request.OperationID)
+	venvDir, err := resolveVerifyVenvDir(s.layout, request.OperationID, request.VenvDir)
 	if err != nil {
-		return CandidateVerifyResult{}, err
+		return CandidateVerifyResult{}, newError(protocol.CodeInvalidArgument, protocol.StageCandidateVerify, "待核验的虚拟环境路径无效或超出受管范围", map[string]any{"operationId": request.OperationID, "field": "venvDir"}, err)
 	}
 	plan, mismatches, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidateVerify, request.Offline, false)
 	if err != nil {
@@ -460,6 +463,34 @@ func resolveManagedPath(layout *config.Layout, rawPath string) (string, error) {
 	return cleaned, nil
 }
 
+// resolveVerifyVenvDir 校验 CandidateVerifyRequest.VenvDir：为空时返回候选 venv，
+// 非空时仅允许受管根内的 CandidateVenvDir(operationID) 或现役 layout.VenvDir()。
+func resolveVerifyVenvDir(layout *config.Layout, operationID, requested string) (string, error) {
+	candidateVenv, err := layout.CandidateVenvDir(operationID)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(requested) == "" {
+		return candidateVenv, nil
+	}
+	resolved, err := resolveManagedPath(layout, requested)
+	if err != nil {
+		return "", err
+	}
+	if !sameManagedPath(resolved, candidateVenv) && !sameManagedPath(resolved, layout.VenvDir()) {
+		return "", fmt.Errorf("venvDir %q must be candidate venv or active managed venv", requested)
+	}
+	return resolved, nil
+}
+
+func sameManagedPath(left, right string) bool {
+	a, b := filepath.Clean(left), filepath.Clean(right)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 func verifyInstalledCandidate(venvDir string, input SolverInput, target resolvedTarget, markerEnv markerEnvironment, locked []LockedWheelRecord) (string, int, []string) {
 	pyVer, goos, goarch := target.pyVer, target.goos, target.goarch
 	sitePackages := filepath.Join(venvDir, "Lib", "site-packages")
@@ -506,6 +537,7 @@ func verifyInstalledCandidate(venvDir string, input SolverInput, target resolved
 		}
 	}
 	lockedSet := make(map[string]struct{}, len(locked))
+	recordedTopFiles := make(map[string]struct{})
 	var digestLines []string
 	for _, wheel := range locked {
 		lockedSet[wheel.Package] = struct{}{}
@@ -523,8 +555,11 @@ func verifyInstalledCandidate(venvDir string, input SolverInput, target resolved
 		if _, pinned := pinnedSDK[wheel.Package]; pinned && !requiresExactSDK(dist.requiresDist, input.Target.SDKVersion, markerEnv) {
 			mismatches = append(mismatches, fmt.Sprintf("package %s METADATA does not pin %s==%s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
 		}
-		lines, recErrs := verifyDistRecord(venvDir, sitePackages, dist.dirName, filepath.Join(dist.dirPath, "RECORD"))
+		lines, topFiles, recErrs := verifyDistRecord(venvDir, sitePackages, dist.dirName, filepath.Join(dist.dirPath, "RECORD"))
 		mismatches = append(mismatches, recErrs...)
+		for _, top := range topFiles {
+			recordedTopFiles[top] = struct{}{}
+		}
 		for _, line := range lines {
 			digestLines = append(digestLines, wheel.Package+"|"+line)
 		}
@@ -539,6 +574,41 @@ func verifyInstalledCandidate(venvDir string, input SolverInput, target resolved
 	sort.Strings(extraNames)
 	for _, extra := range extraNames {
 		mismatches = append(mismatches, fmt.Sprintf("unexpected unlocked package %s installed in candidate venv", extra))
+	}
+	// 拦截 site-packages 顶层未登记在任何已锁定包 RECORD 中的 Python 自动执行注入文件（.pth / sitecustomize.py / usercustomize.py）。
+	// uv 创建 venv 时自带的 _virtualenv.pth 仅在内容严格等于 "import _virtualenv" 且为普通文件时放行，
+	// 并将其与配套 _virtualenv.py 的哈希纳入候选摘要，防止安装后被篡改。
+	for _, entry := range entries {
+		lower := strings.ToLower(entry.Name())
+		if !strings.HasSuffix(lower, ".pth") && lower != "sitecustomize.py" && lower != "usercustomize.py" {
+			continue
+		}
+		if _, ok := recordedTopFiles[lower]; ok {
+			continue
+		}
+		if lower == "_virtualenv.pth" {
+			pthPath := filepath.Join(sitePackages, entry.Name())
+			pthInfo, statErr := os.Lstat(pthPath)
+			pthRaw, readErr := readManagedRegularFile(pthPath, 4096)
+			if statErr == nil && pthInfo.Mode().IsRegular() && pthInfo.Mode()&os.ModeSymlink == 0 &&
+				readErr == nil && strings.TrimSpace(string(pthRaw)) == "import _virtualenv" {
+				if h, n, err := hashFileBase64URL(pthPath); err == nil {
+					digestLines = append(digestLines, fmt.Sprintf("venv-hook|%s|%s|%d", lower, h, n))
+				}
+				pyPath := filepath.Join(sitePackages, "_virtualenv.py")
+				if pyInfo, pyErr := os.Lstat(pyPath); pyErr == nil {
+					if !pyInfo.Mode().IsRegular() || pyInfo.Mode()&os.ModeSymlink != 0 {
+						mismatches = append(mismatches, "site-packages _virtualenv.py is not a regular file")
+					} else if h, n, err := hashFileBase64URL(pyPath); err == nil {
+						digestLines = append(digestLines, fmt.Sprintf("venv-hook|_virtualenv.py|%s|%d", h, n))
+					} else {
+						mismatches = append(mismatches, fmt.Sprintf("hash site-packages _virtualenv.py: %v", err))
+					}
+				}
+				continue
+			}
+		}
+		mismatches = append(mismatches, fmt.Sprintf("unexpected unrecorded site-packages startup file %q", entry.Name()))
 	}
 
 	sort.Strings(digestLines)
@@ -809,19 +879,19 @@ func markerAppliesUnconditionallyToTarget(marker string, env markerEnvironment) 
 	return err == nil && reachable
 }
 
-func verifyDistRecord(venvDir, sitePackages, distInfoDirName, recordPath string) ([]string, []string) {
+func verifyDistRecord(venvDir, sitePackages, distInfoDirName, recordPath string) ([]string, []string, []string) {
 	file, err := os.Open(recordPath)
 	if err != nil {
-		return nil, []string{fmt.Sprintf("open %s/RECORD: %v", distInfoDirName, err)}
+		return nil, nil, []string{fmt.Sprintf("open %s/RECORD: %v", distInfoDirName, err)}
 	}
 	defer func() { _ = file.Close() }()
 	reader := csv.NewReader(file)
 	reader.FieldsPerRecord = 3
 	rows, err := reader.ReadAll()
 	if err != nil || len(rows) == 0 {
-		return nil, []string{fmt.Sprintf("invalid or empty %s/RECORD", distInfoDirName)}
+		return nil, nil, []string{fmt.Sprintf("invalid or empty %s/RECORD", distInfoDirName)}
 	}
-	var digestLines, mismatches []string
+	var digestLines, topFiles, mismatches []string
 	venvClean := filepath.Clean(venvDir)
 	recordSelf := filepath.ToSlash(filepath.Join(distInfoDirName, "RECORD"))
 	for i, row := range rows {
@@ -858,9 +928,12 @@ func verifyDistRecord(venvDir, sitePackages, distInfoDirName, recordPath string)
 			mismatches = append(mismatches, fmt.Sprintf("installed file %q integrity mismatch", relSlash))
 			continue
 		}
+		if siteRel, err := filepath.Rel(filepath.Clean(sitePackages), target); err == nil && !strings.ContainsRune(filepath.ToSlash(siteRel), '/') && siteRel != "." && siteRel != ".." {
+			topFiles = append(topFiles, strings.ToLower(siteRel))
+		}
 		digestLines = append(digestLines, fmt.Sprintf("%s|%s|%d", filepath.ToSlash(venvRel), gotHash, gotSize))
 	}
-	return digestLines, mismatches
+	return digestLines, topFiles, mismatches
 }
 
 func hashFileBase64URL(path string) (string, int64, error) {
@@ -894,13 +967,23 @@ func (s *CandidateService) verifyCandidateInterpreter(ctx context.Context, venvD
 	if target.goos == "windows" {
 		wantSysPlatform = "win32"
 	}
+	venvInfo, err := os.Lstat(venvDir)
+	if err != nil || !venvInfo.IsDir() || venvInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("candidate venv directory missing or invalid")
+	}
 	info, err := os.Lstat(filepath.Join(venvDir, "pyvenv.cfg"))
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("candidate pyvenv.cfg missing or invalid")
 	}
 	pythonExe := config.PythonExecutableInVenv(venvDir)
-	if exeInfo, err := os.Lstat(pythonExe); err != nil || exeInfo.IsDir() {
+	exeInfo, err := os.Lstat(pythonExe)
+	if err != nil || exeInfo.IsDir() {
 		return nil, errors.New("candidate python executable missing")
+	}
+	if runtime.GOOS != "windows" && exeInfo.Mode()&os.ModeSymlink != 0 {
+		if err := verifyPOSIXInterpreterSymlink(s.layout.PythonDir(), pythonExe); err != nil {
+			return nil, err
+		}
 	}
 	// 同时核验候选解释器真实 Python 精确版本、OS 平台（sys.platform）与 CPU 架构（platform.machine），
 	// 并回传真实 platform_release / platform_version 供 marker 求值，防止沿用写死值判反。
@@ -943,6 +1026,28 @@ func parseCandidateProbeEnv(stdout string) map[string]string {
 		if err := json.Unmarshal([]byte(payload), &parsed); err == nil {
 			return parsed
 		}
+	}
+	return nil
+}
+
+// verifyPOSIXInterpreterSymlink 在 POSIX 平台校验 venv 解释器软链最终落点位于受管 PythonDir 内且为普通文件，
+// 防止软链指向系统或其他非受管解释器。
+func verifyPOSIXInterpreterSymlink(pythonDir, pythonExe string) error {
+	resolvedExe, err := filepath.EvalSymlinks(pythonExe)
+	if err != nil {
+		return fmt.Errorf("resolve candidate python symlink: %w", err)
+	}
+	targetInfo, err := os.Stat(resolvedExe)
+	if err != nil || !targetInfo.Mode().IsRegular() {
+		return errors.New("candidate python symlink target is not a regular file")
+	}
+	resolvedPythonDir, err := filepath.EvalSymlinks(pythonDir)
+	if err != nil {
+		return fmt.Errorf("resolve managed python dir: %w", err)
+	}
+	rel, err := filepath.Rel(filepath.Clean(resolvedPythonDir), filepath.Clean(resolvedExe))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("candidate python symlink target %q escapes managed python dir", resolvedExe)
 	}
 	return nil
 }
