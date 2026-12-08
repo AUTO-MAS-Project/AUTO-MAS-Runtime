@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -183,6 +185,66 @@ func findHostManagedPython312(t *testing.T, uvExe string) string {
 	return pythonDir
 }
 
+// prepareTestManagedPythonDir 在 POSIX 上将宿主机托管的 cpython-3.12.13 复制到 layout.PythonDir()，
+// 使真实 uv 建出的 venv 软链真实落在受管 PythonDir 内；Windows 上直接复用宿主机目录。
+func prepareTestManagedPythonDir(t *testing.T, layout *config.Layout, hostPythonDir string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return hostPythonDir
+	}
+	matches, _ := filepath.Glob(filepath.Join(hostPythonDir, "cpython-3.12.13-*"))
+	if len(matches) == 0 {
+		t.Skipf("managed cpython-3.12.13 not installed under %s", hostPythonDir)
+	}
+	srcDir := matches[0]
+	dstDir := filepath.Join(layout.PythonDir(), filepath.Base(srcDir))
+	if err := copyTestTree(srcDir, dstDir); err != nil {
+		t.Fatalf("copy managed python into layout.PythonDir: %v", err)
+	}
+	return layout.PythonDir()
+}
+
+func copyTestTree(srcRoot, dstRoot string) error {
+	return filepath.WalkDir(srcRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcRoot, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstRoot, rel)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(linkTarget, target)
+		}
+		if info.IsDir() {
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		if err := os.Link(path, target); err == nil {
+			return nil
+		}
+		srcFile, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = srcFile.Close() }()
+		dstFile, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(dstFile, srcFile)
+		return errors.Join(copyErr, dstFile.Close())
+	})
+}
+
 func currentTargetPlatform() string {
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
 		return "linux-x64"
@@ -283,6 +345,7 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLayout: %v", err)
 	}
+	pythonDir = prepareTestManagedPythonDir(t, layout, pythonDir)
 	if err := os.MkdirAll(layout.VenvDir(), 0o700); err != nil {
 		t.Fatalf("mkdir active venv: %v", err)
 	}

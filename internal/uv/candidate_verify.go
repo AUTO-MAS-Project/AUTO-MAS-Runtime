@@ -977,8 +977,8 @@ func (s *CandidateService) verifyCandidateInterpreter(ctx context.Context, venvD
 	}
 	pythonExe := config.PythonExecutableInVenv(venvDir)
 	exeInfo, err := os.Lstat(pythonExe)
-	if err != nil || exeInfo.IsDir() {
-		return nil, errors.New("candidate python executable missing")
+	if err != nil || exeInfo.IsDir() || (runtime.GOOS == "windows" && !exeInfo.Mode().IsRegular()) {
+		return nil, errors.New("candidate python executable missing or invalid")
 	}
 	if runtime.GOOS != "windows" && exeInfo.Mode()&os.ModeSymlink != 0 {
 		if err := verifyPOSIXInterpreterSymlink(s.layout.PythonDir(), pythonExe); err != nil {
@@ -1030,9 +1030,13 @@ func parseCandidateProbeEnv(stdout string) map[string]string {
 	return nil
 }
 
-// verifyPOSIXInterpreterSymlink 在 POSIX 平台校验 venv 解释器软链最终落点位于受管 PythonDir 内且为普通文件，
-// 防止软链指向系统或其他非受管解释器。
+// verifyPOSIXInterpreterSymlink 在 POSIX 平台校验受管 PythonDir 自身非软链，且 venv 解释器软链最终落点
+// 位于受管 PythonDir 内并为普通文件，防止软链指向系统或其他非受管解释器。
 func verifyPOSIXInterpreterSymlink(pythonDir, pythonExe string) error {
+	pyDirInfo, err := os.Lstat(pythonDir)
+	if err != nil || !pyDirInfo.IsDir() || pyDirInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("managed python dir missing or invalid")
+	}
 	resolvedExe, err := filepath.EvalSymlinks(pythonExe)
 	if err != nil {
 		return fmt.Errorf("resolve candidate python symlink: %w", err)
