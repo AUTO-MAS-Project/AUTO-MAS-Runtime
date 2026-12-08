@@ -277,17 +277,40 @@ func TestJob_SnapshotAfterRootExitReportsEmptyTreeWithoutError(t *testing.T) {
 		if snapshotErr != nil {
 			t.Fatalf("attempt %d: Snapshot() right after root exit error = %v, want nil", attempt, snapshotErr)
 		}
+		// CREATE_NO_WINDOW 会由 Windows 为控制台根进程拉起同 Job 的 conhost.exe，
+		// 在根进程刚退出的微秒窗口内可能尚未完成异步退出；允许该过渡态，随后用 WaitEmpty 确认彻底清空。
 		for _, member := range members {
-			if member.PID == managed.PID() {
+			if member.PID == managed.PID() || isTransientConhostForRoot(member, managed.PID()) {
 				continue
 			}
 			t.Fatalf("attempt %d: snapshot after root exit = %#v, want no surviving descendant", attempt, members)
 		}
 		waitManagedSuccess(t, managed)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		waitEmptyErr := managed.WaitEmpty(ctx)
+		cancel()
+		if waitEmptyErr != nil {
+			t.Fatalf("attempt %d: WaitEmpty() after root exit error = %v", attempt, waitEmptyErr)
+		}
+		if remaining, err := managed.Snapshot(); err != nil || len(remaining) != 0 {
+			t.Fatalf("attempt %d: Snapshot() after WaitEmpty = (%#v, %v), want empty", attempt, remaining, err)
+		}
 		if err := managed.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
+}
+
+func isTransientConhostForRoot(member Info, rootPID uint32) bool {
+	if member.ParentPID != rootPID {
+		return false
+	}
+	systemRoot := os.Getenv("SystemRoot")
+	if systemRoot == "" {
+		systemRoot = `C:\Windows`
+	}
+	want := filepath.Join(systemRoot, "System32", "conhost.exe")
+	return strings.EqualFold(filepath.Clean(member.Executable), filepath.Clean(want))
 }
 
 func TestJobE2E_FastChildSpawnIsAlreadyInJob(t *testing.T) {
