@@ -300,8 +300,11 @@ func TestHandoffFixtures_WalkthroughsAndInterruptedCases(t *testing.T) {
 	if got := *suite.Cases["baselineDrifted"].ExpectedDecision.RetryStage; got != "preparing" {
 		t.Errorf("baselineDrifted retryStage got %q, want preparing", got)
 	}
-	if got := *suite.Cases["interruptedHandoffResume"].ExpectedDecision.RetryStage; got != "swapping" {
-		t.Errorf("interruptedHandoffResume retryStage got %q, want swapping", got)
+	if c := suite.Cases["interruptedHandoffResume"]; c.Record.Backup == nil ||
+		c.Record.Backup.Executor != "python_online" ||
+		!parseUTC(t, *c.Record.Backup.CompletedAt).Before(parseUTC(t, c.Record.ProcessHandoff.OldBackend.ExitedAt)) ||
+		c.ExpectedDecision.RetryStage == nil || *c.ExpectedDecision.RetryStage != "swapping" {
+		t.Error("interruptedHandoffResume requires valid python_online backup (completedAt < exitedAt) -> swapping")
 	}
 	if c := suite.Cases["fullUpgradeInstalledTakeover"]; c.ObservedAtRestart == nil ||
 		c.ObservedAtRestart.InstallerActive == nil || *c.ObservedAtRestart.InstallerActive ||
@@ -317,8 +320,11 @@ func TestHandoffFixtures_WalkthroughsAndInterruptedCases(t *testing.T) {
 		c.ExpectedDecision.RetryStage != nil {
 		t.Error("installerIncompleteBlocksTakeover must forbid backup/swap and backend start when install incomplete")
 	}
-	if d := suite.Cases["failedSwapRollback"].ExpectedDecision; d.RetryStage == nil || *d.RetryStage != "rolling_back" || d.RecordSkippedCommit == "" {
-		t.Errorf("failedSwapRollback invariants failed: %+v", d)
+	if c := suite.Cases["failedSwapRollback"]; c.Record.Backup == nil ||
+		c.Record.Backup.Executor != "runtime_startup" || c.Record.Backup.VerifiedAtStop != "created_quiescent" ||
+		c.ExpectedDecision.RetryStage == nil || *c.ExpectedDecision.RetryStage != "rolling_back" ||
+		c.ExpectedDecision.RecordSkippedCommit == "" {
+		t.Errorf("failedSwapRollback invariants failed: backup=%+v decision=%+v", c.Record.Backup, c.ExpectedDecision)
 	}
 	if c := suite.Cases["uvExitOneArtifactReadFailed"]; c.Record.FailureEvidence.Outcome != "query_incomplete" ||
 		c.ExpectedDecision.ForbidUnsolvableClassification == nil || !*c.ExpectedDecision.ForbidUnsolvableClassification {
