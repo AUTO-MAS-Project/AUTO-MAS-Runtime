@@ -21,6 +21,7 @@ func TestExecute_HelpListsArchitectureCommandTree(t *testing.T) {
 		"dependencies",
 		"candidate",
 		"backend",
+		"operation",
 		"repair",
 		"cleanup",
 	} {

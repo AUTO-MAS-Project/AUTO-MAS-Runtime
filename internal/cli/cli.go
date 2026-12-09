@@ -149,11 +149,12 @@ func applyOptions(values ...Option) (options, error) {
 
 // deps 保存单次 Execute 的执行状态；Execute 每次调用创建独立实例。
 type deps struct {
-	archive *uv.ArchiveObservation
-	ctx     context.Context
-	io      IO
-	options options
-	global  globalOptions
+	handoffID string
+	archive   *uv.ArchiveObservation
+	ctx       context.Context
+	io        IO
+	options   options
+	global    globalOptions
 	// opLog 绑定命令的操作日志器；命令收尾后它可能已关闭。
 	// 会话为有效失败创建终态日志器，再通过此绑定记录最终失败。
 	opLog      *workspaceLogBinding

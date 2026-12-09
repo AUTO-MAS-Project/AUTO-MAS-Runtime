@@ -1,0 +1,269 @@
+package oparchive
+
+import (
+	"archive/zip"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
+)
+
+const operationID = "01K9T1B000A1B2C3D4E5F6G7H8"
+
+type restoreAudit []filesystem.DeleteAuditRecord
+
+func (a *restoreAudit) RecordDeletion(_ context.Context, record filesystem.DeleteAuditRecord) error {
+	*a = append(*a, record)
+	return nil
+}
+
+func restoreLayout(t *testing.T, root string) *config.Layout {
+	t.Helper()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return layout
+}
+
+func testRestoreWorkspace(t *testing.T, root string, audit *restoreAudit) restoreWorkspace {
+	t.Helper()
+	op, err := filesystem.New(t.Context(), restoreLayout(t, t.TempDir()), audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return restoreWorkspace{restoreLayout(t, root), op, operationID}
+}
+
+func writeFile(t *testing.T, root, name, value string) {
+	t.Helper()
+	p := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(value), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQuiescentBackup_ChangesAfterOnlineSnapshot(t *testing.T) {
+	root := t.TempDir()
+	for _, file := range []string{"data/data.db", "data/data.db-wal", "data/data.db-shm", "config/frontend_config.json", "history/photos/attachment"} {
+		writeFile(t, root, file, "before")
+	}
+	if err := os.Mkdir(filepath.Join(root, "history/empty"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	online, err := Backup(t.Context(), root, operationID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	online.Executor = "python_online"
+	online.VerifiedAtStop = "pending"
+	reused, err := Backup(t.Context(), root, operationID, &online)
+	if err != nil || reused.VerifiedAtStop != "reused" || reused.ArchiveSHA256 != online.ArchiveSHA256 {
+		t.Fatalf("unchanged backup = %+v, %v", reused, err)
+	}
+	latest := map[string]string{"data/data.db-wal": "committed pages", "config/frontend_config.json": "last close", "history/photos/new": "new attachment"}
+	for name, content := range latest {
+		writeFile(t, root, name, content)
+	}
+	if err := VerifyAtStop(t.Context(), root, operationID, reused); err == nil {
+		t.Fatal("accepted stale batch")
+	}
+	refreshed, err := Backup(t.Context(), root, operationID, &online)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.VerifiedAtStop != "rebacked_up" || refreshed.CompletedAt != online.CompletedAt || refreshed.ArchiveSHA256 == online.ArchiveSHA256 {
+		t.Fatalf("unexpected rebackup: %+v", refreshed)
+	}
+	if err := VerifyAtStop(t.Context(), root, operationID, refreshed); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, root, "data/migrated", "discard")
+	for name := range latest {
+		writeFile(t, root, name, "partial migration")
+	}
+	var audit restoreAudit
+	if err := Restore(t.Context(), restoreLayout(t, t.TempDir()), root, operationID, refreshed, &audit); err != nil {
+		t.Fatal(err)
+	}
+	if len(audit) != 4 {
+		t.Fatalf("restore audit = %+v, want two started/finished pairs", audit)
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, pattern := range []string{".operation-displaced-*", ".operation-restore-*"} {
+		started, finished := audit[2*i], audit[2*i+1]
+		parentInfo, statErr := os.Stat(filepath.Dir(started.Target))
+		if ok, _ := filepath.Match(pattern, filepath.Base(started.Target)); !ok ||
+			statErr != nil || !os.SameFile(rootInfo, parentInfo) || started.OperationID != operationID ||
+			started.Kind != filesystem.DeleteOperationRestore || started.Phase != filesystem.DeleteAuditStarted ||
+			finished.Target != started.Target || finished.Phase != filesystem.DeleteAuditFinished || !finished.Removed {
+			t.Fatalf("unexpected restore audit: %+v / %+v", started, finished)
+		}
+	}
+	for name, value := range latest {
+		b, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil || string(b) != value {
+			t.Fatalf("restored %s = %q, %v", name, b, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "data/migrated")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("migration residue: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "history/empty")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRestore_RejectsInvalidArchiveBeforeSwitch(t *testing.T) {
+	for _, extra := range []string{"../escape", "data/../escape", "DATA/a", "config/a", "config/A", "data/link", "data/stream:name", "data/CON", "config/shadow/file", "zip-truncated", "sha-mismatch"} {
+		t.Run(extra, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, root, "config/a", "live")
+			r, err := Backup(t.Context(), root, operationID, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(root, r.ArchivePath)
+			f, err := os.Create(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			z := zip.NewWriter(f)
+			for _, name := range []string{"config/", "data/", "history/", "config/a", extra} {
+				hdr := zip.FileHeader{Name: name}
+				if name == "data/link" {
+					hdr.SetMode(os.ModeSymlink | 0777)
+				}
+				w, err := z.CreateHeader(&hdr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if name == extra {
+					if _, err := w.Write([]byte("bad")); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := errors.Join(z.Close(), f.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if extra == "zip-truncated" {
+				if err := os.Truncate(file, 30); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f, err = os.Open(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if extra != "sha-mismatch" {
+				r.ArchiveSHA256, err = digest(f)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.Close()
+			var audit restoreAudit
+			if err := Restore(t.Context(), restoreLayout(t, t.TempDir()), root, operationID, r, &audit); err == nil {
+				t.Fatal("accepted invalid archive")
+			}
+			b, err := os.ReadFile(filepath.Join(root, "config/a"))
+			if err != nil || string(b) != "live" {
+				t.Fatalf("modified original: %s %v", b, err)
+			}
+		})
+	}
+}
+func TestInstall_SecondDirectoryFailureIsRetryable(t *testing.T) {
+	root := t.TempDir()
+	var audit restoreAudit
+	workspace := testRestoreWorkspace(t, root, &audit)
+	staged := t.TempDir()
+	for _, d := range directories {
+		writeFile(t, root, d+"/original", "before")
+		writeFile(t, staged, d+"/restored", "after")
+	}
+	fault := errors.New("injected second directory sharing violation")
+	err := workspace.install(t.Context(), staged, func(a, b string) error {
+		if a == filepath.Join(staged, "data") {
+			return fault
+		}
+		return os.Rename(a, b)
+	})
+	if !errors.Is(err, fault) {
+		t.Fatalf("got %v, want injected failure", err)
+	}
+	for _, d := range directories {
+		if _, err := os.Stat(filepath.Join(root, d, "original")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := workspace.install(t.Context(), staged, os.Rename); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range directories {
+		if _, err := os.Stat(filepath.Join(root, d, "restored")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRestoreCleanup_RejectsReplacedDirectories(t *testing.T) {
+	for _, prefix := range []string{".operation-restore-", ".operation-displaced-"} {
+		for _, kind := range []string{"directory", "symlink"} {
+			t.Run(prefix+kind, func(t *testing.T) {
+				root := t.TempDir()
+				var audit restoreAudit
+				workspace := testRestoreWorkspace(t, root, &audit)
+				dir, clean, err := workspace.temporaryDirectory(t.Context(), prefix+operationID+"-")
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, dir, "original", "preserve")
+				if err := os.Rename(dir, dir+"-moved"); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "symlink" {
+					if err := os.Symlink(dir+"-moved", dir); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					writeFile(t, dir, "replacement", "preserve")
+				}
+				if err := clean(); err == nil || (kind == "directory" && !errors.Is(err, filesystem.ErrIdentityChanged)) {
+					t.Fatalf("cleanup error = %v, want identity or link rejection", err)
+				}
+				if _, err := os.Lstat(dir); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(filepath.Join(dir+"-moved", "original")); err != nil {
+					t.Fatal(err)
+				}
+				if len(audit) != 0 {
+					t.Fatalf("replacement was authorized for deletion: %+v", audit)
+				}
+			})
+		}
+	}
+}
+
+func TestQuiescentBackup_RejectsOrphanedWAL(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "data/data.db-wal", "unpaired")
+	if _, err := Backup(t.Context(), root, operationID, nil); err == nil {
+		t.Fatal("published an orphaned WAL")
+	}
+	if _, err := os.Stat(filepath.Join(root, archiveName(operationID))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published path: %v", err)
+	}
+}

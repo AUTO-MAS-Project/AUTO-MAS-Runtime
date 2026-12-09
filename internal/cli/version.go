@@ -22,7 +22,10 @@ func versionCommand(deps *deps) *cobra.Command {
 				deps,
 				commandPath(cmd),
 				protocol.StageRuntimeHandshake,
-				[]string{string(protocol.CapabilityCandidateSolveV1)},
+				[]string{
+					string(protocol.CapabilityCandidateSolveV1),
+					string(protocol.CapabilityOperationHandoff),
+				},
 				func(ctx context.Context, emitter *protocol.Emitter) (sessionSuccess, error) {
 					return runVersion(ctx, deps.options.versionSource, emitter)
 				},
@@ -77,6 +80,7 @@ func runVersion(
 			"alphaBackend":              "dev",
 			"bootstrapEnvironmentReuse": true,
 			"candidateSolve":            true,
+			"operationHandoff":          true,
 		},
 	}, nil
 }

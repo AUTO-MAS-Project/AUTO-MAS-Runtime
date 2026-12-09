@@ -49,7 +49,7 @@ func (s *Service) startupInputsMatch(ctx context.Context, commit string) (match 
 		if err != nil {
 			return false, err
 		}
-		if ok, err := trackedSourceMatches(ctx, reader, file, path); !ok || err != nil {
+		if ok, err := trackedSourceMatches(ctx, reader.Read, file, path); !ok || err != nil {
 			return false, err
 		}
 	}
@@ -88,7 +88,7 @@ func (s *Service) startupModulesMatch(ctx context.Context, repo *git.Repository,
 		if err != nil {
 			return false, err
 		}
-		if ok, err := trackedSourceMatches(ctx, reader, file, target); !ok || err != nil {
+		if ok, err := trackedSourceMatches(ctx, reader.Read, file, target); !ok || err != nil {
 			return false, err
 		}
 	}
