@@ -20,6 +20,7 @@ func versionCommand(deps *deps) *cobra.Command {
 			candidateCaps := candidateCapabilities()
 			operationCaps := operationCapabilities()
 			capabilities := append(append([]string(nil), candidateCaps...), operationCaps...)
+			capabilities = append(capabilities, hotUpdateStageCapabilities()...)
 			deps.exitCode = runOperationWithCapabilities(
 				deps.ctx,
 				deps,

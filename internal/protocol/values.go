@@ -171,6 +171,7 @@ const (
 	CapabilityStdinStatus      Capability = "stdin.status"
 	CapabilityStdinActivate    Capability = "stdin.activate"
 	CapabilityCandidateSolveV1 Capability = "candidate.solve.v1"
+	CapabilityHotUpdateStageV1 Capability = "workspace.stage.candidate.v1"
 )
 
 var knownCapabilities = []Capability{
@@ -183,6 +184,7 @@ var knownCapabilities = []Capability{
 	CapabilityStartupResources,
 	CapabilityCandidateSolveV1,
 	CapabilityOperationHandoff,
+	CapabilityHotUpdateStageV1,
 }
 
 // AllCapabilities 按文档顺序返回全部稳定能力标识的防御性副本。

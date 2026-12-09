@@ -521,6 +521,13 @@ func TestCandidateService_VerifyDetectsDriftAndStagedVersionMismatch(t *testing.
 		mutate func(t *testing.T, layout *config.Layout, input uv.SolverInput, stagedRepoDir string)
 	}{
 		{
+			name: "source directory belongs to another operation",
+			mutate: func(t *testing.T, layout *config.Layout, input uv.SolverInput, _ string) {
+				input.StagedSourceDir = "runtime/candidates/01K9T7V000A1B2C3D4E5F6G7H9/repo"
+				writeTestSolverInput(t, layout, input)
+			},
+		},
+		{
 			name: "same version replaced wheel hash in lock",
 			mutate: func(t *testing.T, layout *config.Layout, input uv.SolverInput, _ string) {
 				lockPath, _ := layout.OperationNativeLockFile(input.OperationID)

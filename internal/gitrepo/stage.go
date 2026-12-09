@@ -2,9 +2,16 @@ package gitrepo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
@@ -19,6 +26,10 @@ type StageResult struct {
 	Revision      Revision
 	Staged        bool
 	CommitMessage string
+	BaseCommit    string
+	StagedSource  string
+	NeedsUpgrade  bool
+	Skipped       bool
 }
 
 const maxStagedCommitMessageRunes = 1000
@@ -84,6 +95,9 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 	if nilSyncRuntime(runtime) {
 		return StageResult{}, serviceInternalError(protocol.StageWorkspaceClone, errInvalidService)
 	}
+	if request.StageCandidate {
+		return s.stageCandidate(ctx, request, current, runtime)
+	}
 	pending, err := runtime.ReadTransaction(ctx, state.TransactionUpdate)
 	if err == nil {
 		tx := pending.State()
@@ -139,6 +153,164 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 		return StageResult{}, err
 	}
 	return StageResult{Revision: prepared.Revision, Staged: true, CommitMessage: prepared.CommitMessage}, nil
+}
+
+func (s *Service) stageCandidate(ctx context.Context, request StageRequest, current CheckResult, runtime syncRuntime) (result StageResult, returnErr error) {
+	if !protocol.ValidOperationID(request.OperationID) {
+		return StageResult{}, serviceInvalidArgumentError(errors.New("candidate staging requires a canonical operation ID"))
+	}
+	parent, err := s.layout.CandidateDir(request.OperationID)
+	if err != nil {
+		return StageResult{}, serviceInvalidArgumentError(err)
+	}
+	lease, err := filesystem.EnsureManagedDirectory(ctx, s.layout, parent)
+	if err != nil {
+		return StageResult{}, serviceInternalError(protocol.StageWorkspaceClone, err)
+	}
+	defer func() { returnErr = errors.Join(returnErr, lease.Close()) }()
+	plan, err := s.buildPlan(ctx, request.Policy)
+	if err != nil {
+		return StageResult{}, servicePolicyArgumentError(err)
+	}
+	fetched, err := runtime.Fetch(ctx, FetchRequest{
+		Plan: plan, Target: request.Target, OperationID: request.OperationID, StageReporter: request.StageReporter, candidate: true,
+	})
+	if err != nil {
+		return StageResult{}, err
+	}
+	result = StageResult{Revision: fetched.Revision, BaseCommit: current.Commit}
+	keep := false
+	defer func() {
+		if keep {
+			return
+		}
+		cleanupCtx, cancel := serviceCleanupContext(ctx)
+		defer cancel()
+		operator, err := filesystem.New(cleanupCtx, s.layout, request.Auditor)
+		if err == nil {
+			var removed filesystem.DeleteResult
+			removed, err = operator.RemoveTree(cleanupCtx, filesystem.DeleteRequest{
+				Kind: filesystem.DeleteCandidateRepo, Target: fetched.RepositoryPath, OperationID: request.OperationID,
+				Reason: "discard unaccepted hot-update source", ExpectedIdentity: fetched.DirectoryIdentity,
+			})
+			if err == nil && (removed.Partial || !removed.AuditCompleted) {
+				err = errors.New("candidate source cleanup is incomplete")
+			}
+		}
+		if err != nil {
+			returnErr = errors.Join(returnErr, serviceInternalError(protocol.StageWorkspaceCleanup, err))
+		}
+	}()
+	if fetched.Revision.Commit() == current.Commit {
+		return result, nil
+	}
+	skipped, err := s.skippedHotUpdate(ctx, fetched.Revision.Commit())
+	if err != nil {
+		return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "hot_update_skip_list_unreadable", err)
+	}
+	if skipped {
+		result.Skipped = true
+		return result, nil
+	}
+	active, _, err := s.hotUpdateContract(ctx, s.layout.RepoDir(), current.Commit, current.directoryIdentity)
+	if err != nil {
+		return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "active_sdk_contract_unreadable", err)
+	}
+	candidate, message, err := s.hotUpdateContract(ctx, fetched.RepositoryPath, fetched.Revision.Commit(), fetched.DirectoryIdentity)
+	if err != nil {
+		return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "candidate_sdk_contract_unreadable", err)
+	}
+	if !slices.Equal(active, candidate) {
+		result.NeedsUpgrade = true
+		return result, nil
+	}
+	keep = true
+	result.Staged = true
+	result.CommitMessage = message
+	result.StagedSource = filepath.ToSlash(filepath.Join("runtime", "candidates", request.OperationID, "repo"))
+	return result, nil
+}
+
+func (s *Service) skippedHotUpdate(ctx context.Context, commit string) (bool, error) {
+	path := filepath.Join(s.layout.OperationsDir(), "skipped-commits.json")
+	raw, err := filesystem.ReadExternalFile(ctx, path, filesystem.MaxStateFileBytes+1)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var ledger struct {
+		SchemaVersion int      `json:"schemaVersion"`
+		Commits       []string `json:"commits"`
+	}
+	if int64(len(raw)) > filesystem.MaxStateFileBytes || json.Unmarshal(raw, &ledger) != nil ||
+		ledger.SchemaVersion != 1 || ledger.Commits == nil {
+		return false, errors.New("invalid hot-update skip list")
+	}
+	for _, skipped := range ledger.Commits {
+		if !validCommit(skipped) {
+			return false, errors.New("invalid commit in hot-update skip list")
+		}
+	}
+	return slices.Contains(ledger.Commits, commit), nil
+}
+
+// hotUpdateContract 按实际提交比较 SDK 包及其直接复用的宿主契约代码。
+// 热更期间不加载目标代码，也不以版本号相等代替契约核验。
+func (s *Service) hotUpdateContract(ctx context.Context, repoPath, expectedCommit string, expectedIdentity *filesystem.DirectoryIdentity) (fingerprint []plumbing.Hash, message string, returnErr error) {
+	lease, err := filesystem.PinManagedDirectory(ctx, s.layout, repoPath)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { returnErr = errors.Join(returnErr, lease.Close()) }()
+	if !expectedIdentity.Equal(lease.Identity()) {
+		return nil, "", errors.New("repository identity changed during hot-update preparation")
+	}
+	repo, files, err := openGitRepository(ctx, repositoryAccess{path: repoPath, lease: lease})
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { returnErr = errors.Join(returnErr, files.close()) }()
+	head, err := repo.Head()
+	if err != nil {
+		return nil, "", err
+	}
+	if head.Hash().String() != expectedCommit {
+		return nil, "", errors.New("repository HEAD changed during hot-update preparation")
+	}
+	commit, err := repo.CommitObject(head.Hash())
+	if err != nil {
+		return nil, "", err
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		return nil, "", err
+	}
+	// 以下宿主实现由 auto_mas_core 直接导出或承担配置、生命周期与服务契约。
+	contractPaths := []string{
+		"plugins/auto_mas_core/src/auto_mas_core", "plugins/auto_mas_core/src/auto_mas_core/_version.py",
+		"plugins/auto_mas_core/pyproject.toml",
+		"app/config", "app/models", "app/plugin/base", "app/plugin/errors.py", "app/plugin/http.py",
+		"app/plugin/services.py", "app/plugin/types.py", "app/plugin/ws_relay.py", "app/task",
+		"app/core/__init__.py", "app/core/config", "app/core/desktop_session", "app/core/downloads.py", "app/core/background_tasks.py",
+		"app/core/history.py", "app/core/plugin", "app/core/ws", "app/utils",
+	}
+	fingerprint = make([]plumbing.Hash, len(contractPaths))
+	for i, name := range contractPaths {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		entry, err := tree.FindEntry(name)
+		if i > 2 && (errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound)) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		fingerprint[i] = entry.Hash
+	}
+	return fingerprint, stagedCommitMessage(commit.Message), nil
 }
 
 func (s *Service) readPreparedFetch(ctx context.Context, transaction state.TransactionState, target Target) (FetchResult, error) {

@@ -4,10 +4,17 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/lock"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
@@ -102,6 +109,129 @@ func stagingFixtureWithLegacy(t *testing.T, version string, legacy bool, sameCom
 	}
 	req := componentServiceSyncRequest(layout, componentTarget(t, version), policy, componentOperationID(70), &recordingServiceEmitter{})
 	return service, layout, req, calls
+}
+
+func TestService_StageHotUpdateCandidate(t *testing.T) {
+	cases := []struct {
+		name, sdk, contract string
+		needsUpgrade, skip  bool
+	}{
+		{name: "same SDK and contract", sdk: "1.0.0.dev1", contract: "x"},
+		{name: "adjacent SDK revision", sdk: "1.0.0.dev2", contract: "x", needsUpgrade: true},
+		{name: "same SDK with changed contract", sdk: "1.0.0.dev1", contract: "y", needsUpgrade: true},
+		{name: "previous boot failure", sdk: "1.0.0.dev1", contract: "x", skip: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, layout, request, _ := stagingFixture(t)
+			request.StageCandidate = true
+			base := commitHotUpdateFixture(t, layout.RepoDir(), "1.0.0.dev1", "x", "old")
+			candidatePath, err := layout.CandidateRepoDir(request.OperationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.newRuntime = func(ctx context.Context, layout *config.Layout, req SyncRequest, logger OperationLogger) (syncRuntime, error) {
+				production, err := newProductionRuntime(ctx, layout, req, logger)
+				if err != nil {
+					return nil, err
+				}
+				return stagedTestRuntime{syncRuntime: production, fetch: func(ctx context.Context, fetch FetchRequest) (FetchResult, error) {
+					if !fetch.candidate || fetch.OperationID != request.OperationID {
+						t.Fatalf("fetch request = %+v, want independent candidate", fetch)
+					}
+					writeRecoveryRepository(t, candidatePath, "v1.0.0", recoverySourceURL(t), "candidate")
+					head := commitHotUpdateFixture(t, candidatePath, tc.sdk, tc.contract, "new")
+					if tc.skip {
+						if err := os.MkdirAll(layout.OperationsDir(), 0o700); err != nil {
+							t.Fatal(err)
+						}
+						data := []byte(`{"schemaVersion":1,"commits":["` + head + `"]}`)
+						if err := os.WriteFile(filepath.Join(layout.OperationsDir(), "skipped-commits.json"), data, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					lease, err := filesystem.PinManagedDirectory(ctx, layout, candidatePath)
+					if err != nil {
+						return FetchResult{}, err
+					}
+					identity := lease.Identity()
+					if err := lease.Close(); err != nil {
+						return FetchResult{}, err
+					}
+					revision, err := NewRevision("v1.0.0", "release/v1.0.0", head, "cnb")
+					return FetchResult{RepositoryPath: candidatePath, Revision: revision, DirectoryIdentity: identity}, err
+				}}, nil
+			}
+			result, err := s.Stage(t.Context(), request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.BaseCommit != base || result.Revision.Commit() == base ||
+				result.NeedsUpgrade != tc.needsUpgrade || result.Skipped != tc.skip ||
+				result.Staged == (tc.needsUpgrade || tc.skip) {
+				t.Fatalf("unexpected stage result: %+v", result)
+			}
+			if tc.needsUpgrade || tc.skip {
+				if _, err := os.Stat(candidatePath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("incompatible source remains or could not be checked: %v", err)
+				}
+			} else if result.StagedSource != "runtime/candidates/"+request.OperationID+"/repo" {
+				t.Fatalf("wrong staged path: %s", result.StagedSource)
+			}
+			store, err := state.NewStore(t.Context(), layout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = store.Close() })
+			if _, err := store.ReadTransaction(t.Context(), state.TransactionUpdate); !errors.Is(err, state.ErrNotFound) {
+				t.Fatalf("candidate must never create a legacy update transaction: %v", err)
+			}
+			current, err := s.Check(t.Context())
+			if err != nil || current.Commit != base {
+				t.Fatalf("active source changed: %+v, %v", current, err)
+			}
+		})
+	}
+}
+
+func commitHotUpdateFixture(t *testing.T, root, sdk, contract, change string) string {
+	t.Helper()
+	repo, err := git.PlainOpen(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktree, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []struct{ name, content string }{
+		{"plugins/auto_mas_core/pyproject.toml", "[project]\nname = \"auto-mas-core\"\n"},
+		{"plugins/auto_mas_core/src/auto_mas_core/_version.py", "__version__ = \"" + sdk + "\"\n"},
+		{"app/plugin/base/example.py", "PublicContract = \"" + contract + "\"\n"},
+		{"app/services/example.py", "InternalBehavior = \"" + change + "\"\n"},
+	}
+	for _, file := range files {
+		destination := filepath.Join(root, file.name)
+		if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(destination, []byte(file.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := worktree.Add(file.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head, err := worktree.Commit("hot update fixture", &git.CommitOptions{Author: &object.Signature{
+		Name: "AUTO-MAS test", Email: "test@example.invalid", When: time.Unix(1, 0).UTC(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Storer.SetShallow([]plumbing.Hash{head}); err != nil {
+		t.Fatal(err)
+	}
+	return head.String()
 }
 
 func TestService_StageAndActivateOffline(t *testing.T) {
