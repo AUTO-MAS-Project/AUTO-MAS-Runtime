@@ -288,14 +288,15 @@ func (s *Service) hotUpdateContract(ctx context.Context, repoPath, expectedCommi
 	if err != nil {
 		return nil, "", err
 	}
-	// 以下宿主实现由 auto_mas_core 直接导出或承担配置、生命周期与服务契约。
+	// SDK 的 host.core、host.services 和 host.tools 转发宿主公开入口；
+	// 这些入口还会惰性加载子模块，因此按目录比较，包含具体实现。
 	contractPaths := []string{
 		"plugins/auto_mas_core/src/auto_mas_core", "plugins/auto_mas_core/src/auto_mas_core/_version.py",
 		"plugins/auto_mas_core/pyproject.toml",
-		"app/config", "app/models", "app/plugin/base", "app/plugin/errors.py", "app/plugin/http.py",
-		"app/plugin/services.py", "app/plugin/types.py", "app/plugin/ws_relay.py", "app/task",
-		"app/core/__init__.py", "app/core/config", "app/core/desktop_session", "app/core/downloads.py", "app/core/background_tasks.py",
-		"app/core/history.py", "app/core/plugin", "app/core/ws", "app/utils",
+		"app/__init__.py", "app/config", "app/core", "app/models",
+		"app/plugin/__init__.py", "app/plugin/base", "app/plugin/errors.py", "app/plugin/http.py",
+		"app/plugin/services.py", "app/plugin/types.py", "app/plugin/ws_relay.py",
+		"app/services", "app/task", "app/tools", "app/utils",
 	}
 	fingerprint = make([]plumbing.Hash, len(contractPaths))
 	for i, name := range contractPaths {

@@ -113,21 +113,23 @@ func stagingFixtureWithLegacy(t *testing.T, version string, legacy bool, sameCom
 
 func TestService_StageHotUpdateCandidate(t *testing.T) {
 	cases := []struct {
-		name, sdk, contract string
-		needsUpgrade, skip  bool
-		limit               bool
+		name, sdk, changedFile, contents string
+		needsUpgrade, skip, limit        bool
 	}{
-		{name: "same SDK and contract", sdk: "1.0.0.dev1", contract: "x"},
-		{name: "adjacent SDK revision", sdk: "1.0.0.dev2", contract: "x", needsUpgrade: true},
-		{name: "same SDK with changed contract", sdk: "1.0.0.dev1", contract: "y", needsUpgrade: true},
-		{name: "previous boot failure", sdk: "1.0.0.dev1", contract: "x", skip: true},
-		{name: "skip list reaches the read limit", sdk: "1.0.0.dev1", contract: "x", limit: true},
+		{name: "same SDK and contract", sdk: "1.0.0.dev1", changedFile: "app/api/example.py", contents: "updated = True\n"},
+		{name: "adjacent SDK revision", sdk: "1.0.0.dev2", needsUpgrade: true},
+		{name: "same SDK with changed plugin contract", sdk: "1.0.0.dev1", changedFile: "app/plugin/base/example.py", contents: "PublicContract = 'y'\n", needsUpgrade: true},
+		{name: "same SDK with changed notification signature", sdk: "1.0.0.dev1", changedFile: "app/core/notify/manager.py", contents: "async def push_proxy_result(*, include_platform=True): pass\n", needsUpgrade: true},
+		{name: "same SDK with changed host service", sdk: "1.0.0.dev1", changedFile: "app/services/script_install.py", contents: "def install_script(*, source): pass\n", needsUpgrade: true},
+		{name: "same SDK with changed host tool", sdk: "1.0.0.dev1", changedFile: "app/tools/common/ocr/__init__.py", contents: "def ocr_image(*, image): pass\n", needsUpgrade: true},
+		{name: "previous boot failure", sdk: "1.0.0.dev1", changedFile: "app/api/example.py", contents: "updated = True\n", skip: true},
+		{name: "skip list reaches the read limit", sdk: "1.0.0.dev1", changedFile: "app/api/example.py", contents: "updated = True\n", limit: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, layout, request, _ := stagingFixture(t)
 			request.StageCandidate = true
-			base := commitHotUpdateFixture(t, layout.RepoDir(), "1.0.0.dev1", "x", "old")
+			base := commitHotUpdateFixture(t, layout.RepoDir(), "1.0.0.dev1", "", "")
 			candidatePath, err := layout.CandidateRepoDir(request.OperationID)
 			if err != nil {
 				t.Fatal(err)
@@ -142,7 +144,7 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 						t.Fatalf("fetch request = %+v, want independent candidate", fetch)
 					}
 					writeRecoveryRepository(t, candidatePath, "v1.0.0", recoverySourceURL(t), "candidate")
-					head := commitHotUpdateFixture(t, candidatePath, tc.sdk, tc.contract, "new")
+					head := commitHotUpdateFixture(t, candidatePath, tc.sdk, tc.changedFile, tc.contents)
 					if tc.skip || tc.limit {
 						if err := os.MkdirAll(layout.OperationsDir(), 0o700); err != nil {
 							t.Fatal(err)
@@ -206,7 +208,7 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 	}
 }
 
-func commitHotUpdateFixture(t *testing.T, root, sdk, contract, change string) string {
+func commitHotUpdateFixture(t *testing.T, root, sdk, changedFile, contents string) string {
 	t.Helper()
 	repo, err := git.PlainOpen(root)
 	if err != nil {
@@ -219,8 +221,13 @@ func commitHotUpdateFixture(t *testing.T, root, sdk, contract, change string) st
 	files := []struct{ name, content string }{
 		{"plugins/auto_mas_core/pyproject.toml", "[project]\nname = \"auto-mas-core\"\n"},
 		{"plugins/auto_mas_core/src/auto_mas_core/_version.py", "__version__ = \"" + sdk + "\"\n"},
-		{"app/plugin/base/example.py", "PublicContract = \"" + contract + "\"\n"},
-		{"app/services/example.py", "InternalBehavior = \"" + change + "\"\n"},
+		{"app/plugin/base/example.py", "PublicContract = 'x'\n"},
+		{"app/core/notify/manager.py", "async def push_proxy_result(*, include_system=True): pass\n"},
+		{"app/services/script_install.py", "def install_script(source): pass\n"},
+		{"app/tools/common/ocr/__init__.py", "def ocr_image(image): pass\n"},
+	}
+	if changedFile != "" {
+		files = append(files, struct{ name, content string }{changedFile, contents})
 	}
 	for _, file := range files {
 		destination := filepath.Join(root, file.name)
