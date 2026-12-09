@@ -233,7 +233,7 @@ func (s *Service) stageCandidate(ctx context.Context, request StageRequest, curr
 
 func (s *Service) skippedHotUpdate(ctx context.Context, commit string) (bool, error) {
 	path := filepath.Join(s.layout.OperationsDir(), "skipped-commits.json")
-	raw, err := filesystem.ReadExternalFile(ctx, path, filesystem.MaxStateFileBytes+1)
+	raw, err := filesystem.ReadExternalFile(ctx, path, filesystem.MaxStateFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -244,7 +244,8 @@ func (s *Service) skippedHotUpdate(ctx context.Context, commit string) (bool, er
 		SchemaVersion int      `json:"schemaVersion"`
 		Commits       []string `json:"commits"`
 	}
-	if int64(len(raw)) > filesystem.MaxStateFileBytes || json.Unmarshal(raw, &ledger) != nil ||
+	// 某些平台达到上限时只返回前缀，拒绝等长结果以免把截断记录当作有效 JSON。
+	if int64(len(raw)) >= filesystem.MaxStateFileBytes || json.Unmarshal(raw, &ledger) != nil ||
 		ledger.SchemaVersion != 1 || ledger.Commits == nil {
 		return false, errors.New("invalid hot-update skip list")
 	}

@@ -115,11 +115,13 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 	cases := []struct {
 		name, sdk, contract string
 		needsUpgrade, skip  bool
+		limit               bool
 	}{
 		{name: "same SDK and contract", sdk: "1.0.0.dev1", contract: "x"},
 		{name: "adjacent SDK revision", sdk: "1.0.0.dev2", contract: "x", needsUpgrade: true},
 		{name: "same SDK with changed contract", sdk: "1.0.0.dev1", contract: "y", needsUpgrade: true},
 		{name: "previous boot failure", sdk: "1.0.0.dev1", contract: "x", skip: true},
+		{name: "skip list reaches the read limit", sdk: "1.0.0.dev1", contract: "x", limit: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -141,11 +143,14 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 					}
 					writeRecoveryRepository(t, candidatePath, "v1.0.0", recoverySourceURL(t), "candidate")
 					head := commitHotUpdateFixture(t, candidatePath, tc.sdk, tc.contract, "new")
-					if tc.skip {
+					if tc.skip || tc.limit {
 						if err := os.MkdirAll(layout.OperationsDir(), 0o700); err != nil {
 							t.Fatal(err)
 						}
 						data := []byte(`{"schemaVersion":1,"commits":["` + head + `"]}`)
+						if tc.limit {
+							data = append(data, []byte(strings.Repeat(" ", int(filesystem.MaxStateFileBytes)-len(data)))...)
+						}
 						if err := os.WriteFile(filepath.Join(layout.OperationsDir(), "skipped-commits.json"), data, 0o600); err != nil {
 							t.Fatal(err)
 						}
@@ -163,6 +168,13 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 				}}, nil
 			}
 			result, err := s.Stage(t.Context(), request)
+			if tc.limit {
+				assertGitrepoCode(t, err, protocol.CodeUpdateStateAmbiguous)
+				if _, err := os.Stat(candidatePath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("candidate remains after the skip list could not be read: %v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
