@@ -1430,15 +1430,8 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 		args = []string{"run", "--no-project", "--no-python-downloads", "--python", s.layout.VenvPythonExecutable(), "python", entryArgument}
 		runOptions.Environment = map[string]string{"PYTHONDONTWRITEBYTECODE": "1"}
 	}
-	if restarting {
-		if runOptions.Environment == nil {
-			runOptions.Environment = map[string]string{}
-		}
-		// 恢复还原与定时补跑游标仅作用于首次交接启动，自动重拉回归普通重启语义。
-		runOptions.Environment["AUTO_MAS_RESTORE_MANIFEST"] = ""
-		runOptions.Environment["AUTO_MAS_START_REASON"] = "restart"
-		runOptions.Environment["AUTO_MAS_TIMED_RESUME_FROM"] = ""
-	}
+	// 交接字段经 LaunchContext 注入且属于监督键，宿主同名变量不会被继承；
+	// 重拉时由 superviseControlled 换成 restart 并清空恢复清单与补跑基准。
 	proc, err := s.deps.UV.StartManaged(ctx, args, uv.ManagedOptions{
 		DeferBusinessStart: request.DeferBusinessStart,
 		RunOptions:         runOptions,

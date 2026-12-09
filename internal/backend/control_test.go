@@ -1073,13 +1073,19 @@ func TestBackend_ControlledManagedUsesAppRootAndAbsoluteEntry(t *testing.T) {
 	second := &fakeProcess{pid: 4343, keepAlive: true}
 	f.uv.procSequence = []ManagedProcess{f.proc, second}
 	mailbox := NewControlMailbox(8)
+	req := f.request()
+	req.Control = mailbox
+	req.StartReason = "update_restart"
+	req.TimedResumeFrom = "2026-12-09T10:00:00Z"
+	req.RestoreManifest = filepath.Join(t.TempDir(), "active.json")
 	done := make(chan error, 1)
 	go func() {
-		req := f.request()
-		req.Control = mailbox
 		done <- f.supervisor().Supervise(t.Context(), req)
 	}()
 	waitFor(t, f.emitter.running)
+	if got := f.uv.options.LaunchContext; got == nil || got.OperationID != req.OperationID || got.StartReason != "update_restart" || got.TimedResumeFrom != req.TimedResumeFrom || got.RestoreManifest != req.RestoreManifest {
+		t.Fatalf("initial launch context = %#v, want the requested handoff", got)
+	}
 	wantArgs := []string{"run", "--project", f.layout.RepoDir(), "--no-sync", f.layout.BackendEntryFile()}
 	if !equalStrings(f.uv.args, wantArgs) {
 		t.Fatalf("uv args = %#v, want %#v", f.uv.args, wantArgs)
