@@ -337,8 +337,8 @@ func wheelScoreFor(fileName string, pythonVersion PythonVersion, target wheelTar
 		default:
 			if target.goos == "linux" {
 				platformScore = max(platformScore, linuxWheelPlatformScore(tag, target.goarch))
-			} else if target.goos == "darwin" && matchesMacOSWheel(tag, target) {
-				platformScore = max(platformScore, 2)
+			} else if target.goos == "darwin" {
+				platformScore = max(platformScore, macOSWheelPlatformScore(tag, target))
 			}
 		case "any":
 			platformScore = max(platformScore, 1)
@@ -381,6 +381,9 @@ func wheelScoreFor(fileName string, pythonVersion PythonVersion, target wheelTar
 	}
 	if target.goos == "linux" {
 		return abiScore*10000 + pythonScore*1000 + platformScore
+	}
+	if target.goos == "darwin" {
+		return abiScore*1000000 + pythonScore*100000 + platformScore
 	}
 	return platformScore*100 + abiScore*10 + pythonScore
 }
@@ -468,26 +471,42 @@ func linuxWheelPlatformScore(tag, goarch string) int {
 }
 
 func matchesMacOSWheel(tag string, target wheelTarget) bool {
+	return macOSWheelPlatformScore(tag, target) > 0
+}
+
+// macOSWheelPlatformScore 按原生架构 > universal2 > 旧版通用架构及部署版本降序拉开梯度分，
+// 避免 uv.lock 同时含 arm64 与 universal2 或多版本 wheel 时平分退回无进度直连。
+func macOSWheelPlatformScore(tag string, target wheelTarget) int {
 	parts := strings.SplitN(tag, "_", 4)
 	if len(parts) != 4 || parts[0] != "macosx" {
-		return false
+		return 0
 	}
 	minimum := parseMacOSVersion(parts[1], parts[2])
 	if minimum.major < 10 || minimum.major > target.macOS.major ||
 		minimum.major >= 11 && minimum.minor != 0 ||
 		minimum.major == target.macOS.major && minimum.minor > target.macOS.minor {
-		return false
+		return 0
 	}
+	versionScore := min(int(minimum.major), 99)*100 + min(int(minimum.minor), 99)
 	switch target.goarch {
 	case "arm64":
-		return parts[3] == "universal2" || minimum.major >= 11 && parts[3] == "arm64"
+		if minimum.major >= 11 && parts[3] == "arm64" {
+			return 20000 + versionScore
+		}
+		if parts[3] == "universal2" {
+			return 10000 + versionScore
+		}
 	case "amd64":
 		switch parts[3] {
-		case "x86_64", "universal2", "intel", "universal", "fat3", "fat64":
-			return true
+		case "x86_64":
+			return 20000 + versionScore
+		case "universal2":
+			return 10000 + versionScore
+		case "intel", "universal", "fat3", "fat64":
+			return 5000 + versionScore
 		}
 	}
-	return false
+	return 0
 }
 
 func parseMacOSVersion(majorPart, minorPart string) macOSVersion {

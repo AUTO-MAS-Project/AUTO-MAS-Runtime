@@ -288,9 +288,9 @@ func TestPlanLock_DarwinUnresolvedSelection(t *testing.T) {
 		{name: "no matching artifact", wheels: `
     { url = "https://files.pythonhosted.org/packages/fixture-1-py3-none-macosx_26_0_arm64.whl", hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", size = 200 },
 `},
-		{name: "tied native and universal2", wheels: `
-    { url = "https://files.pythonhosted.org/packages/fixture-1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", size = 200 },
-    { url = "https://files.pythonhosted.org/packages/fixture-1-py3-none-macosx_11_0_universal2.whl", hash = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", size = 100 },
+		{name: "tied identical score wheels", wheels: `
+    { url = "https://files.pythonhosted.org/packages/a/fixture-1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", size = 200 },
+    { url = "https://files.pythonhosted.org/packages/b/fixture-1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", size = 100 },
 `},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -308,6 +308,43 @@ wheels = [` + test.wheels + `]
 				t.Fatalf("plan = %+v, error = %v, want no estimate", plan, err)
 			}
 		})
+	}
+}
+
+func TestPlanLock_DarwinPrefersNativeAndNewerDeploymentTarget(t *testing.T) {
+	target := wheelTarget{goos: "darwin", goarch: "arm64", macOS: macOSVersion{major: 15}}
+	version := PythonVersion{Major: 3, Minor: 12, Patch: 13}
+	lock := lockHeader() + `
+[[package]]
+name = "root"
+source = { virtual = "." }
+dependencies = [{ name = "native-vs-universal" }, { name = "multi-sdk" }]
+
+[[package]]
+name = "native-vs-universal"
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/native_vs_universal-1-cp312-cp312-macosx_10_9_universal2.whl", hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", size = 100 },
+    { url = "https://files.pythonhosted.org/packages/native_vs_universal-1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", size = 200 },
+]
+
+[[package]]
+name = "multi-sdk"
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/multi_sdk-1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", size = 300 },
+    { url = "https://files.pythonhosted.org/packages/multi_sdk-1-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", size = 400 },
+    { url = "https://files.pythonhosted.org/packages/multi_sdk-1-cp312-cp312-macosx_26_0_arm64.whl", hash = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", size = 500 },
+]
+`
+	plan, err := planLockFor(lock, version, target)
+	if err != nil {
+		t.Fatalf("planLockFor() error = %v", err)
+	}
+	if len(plan.Items) != 2 || plan.TotalBytes != 600 {
+		t.Fatalf("plan = %+v, want 2 items totaling 600 bytes", plan)
+	}
+	if plan.Items[0].Path != "multi_sdk-1-cp312-cp312-macosx_14_0_arm64.whl" ||
+		plan.Items[1].Path != "native_vs_universal-1-cp312-cp312-macosx_11_0_arm64.whl" {
+		t.Fatalf("selected items = %+v, want macosx_14_0_arm64 and macosx_11_0_arm64", plan.Items)
 	}
 }
 
