@@ -140,6 +140,18 @@ func TestSystemPIDProbe_POSIXExitedHelperIsDead(t *testing.T) {
 	if err := stdin.Close(); err != nil {
 		t.Fatalf("helper stdin Close() error = %v", err)
 	}
+	// 等待子进程退出但尚未 Wait（zombie 阶段），确认 Alive 返回 false。
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		alive, err = probe.Alive(t.Context(), pid)
+		if err == nil && !alive {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Alive(zombie helper) = %t, %v, want false/nil", alive, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := command.Wait(); err != nil {
 		t.Fatalf("helper Wait() error = %v", err)
 	}
