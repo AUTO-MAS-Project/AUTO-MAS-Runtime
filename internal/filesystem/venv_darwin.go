@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -43,19 +44,13 @@ func ValidateManagedVenvPython(ctx context.Context, layout *config.Layout, execu
 	return ValidateDarwinExecutable(ctx, interpreter)
 }
 
-func (o *Operator) authorizeDarwinVenvLink(ctx context.Context, directory *darwinDirectory, name, target string) error {
-	// 重建只删本次 venv 的链接，同样允许清除已经确认归属的旧架构链接。
-	_, err := o.darwinVenvLinkTarget(ctx, directory, name, target)
-	return err
-}
-
 func (o *Operator) darwinVenvLinkTarget(ctx context.Context, directory *darwinDirectory, name, target string) (string, error) {
 	path := filepath.Join(directory.path, name)
 	bin, err := Canonicalize(filepath.Join(o.layout.VenvDir(), "bin"))
 	if err != nil {
 		return "", err
 	}
-	if directory.path != bin.path {
+	if !darwinSameDirectoryPath(directory.path, bin.path) {
 		return "", unsafeDarwinLink(path)
 	}
 	primary := target
@@ -81,8 +76,8 @@ func (o *Operator) darwinVenvLinkTarget(ctx context.Context, directory *darwinDi
 	if err != nil {
 		return "", err
 	}
-	relative, err := filepath.Rel(install.path, base.path)
-	if err != nil || !install.Contains(base) {
+	relative, ok := darwinRelativeUnder(install, base)
+	if !ok {
 		return "", unsafeDarwinLink(path)
 	}
 	parts := strings.Split(relative, string(filepath.Separator))
@@ -105,4 +100,41 @@ func (o *Operator) darwinVenvLinkTarget(ctx context.Context, directory *darwinDi
 		probeErr = unsafeDarwinLink(path)
 	}
 	return base.path, joinOperationCleanup(probeErr, parent.file.Close())
+}
+
+// darwinSameDirectoryPath 在默认大小写不敏感 APFS 上用 os.SameFile 对齐目录大小写差异。
+func darwinSameDirectoryPath(left, right string) bool {
+	if left == right {
+		return true
+	}
+	if !strings.EqualFold(left, right) {
+		return false
+	}
+	leftInfo, err := os.Lstat(left)
+	if err != nil {
+		return false
+	}
+	rightInfo, err := os.Lstat(right)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(leftInfo, rightInfo)
+}
+
+// darwinRelativeUnder 返回 target 相对于 base 的子路径；在大小写不敏感 APFS 上允许前缀大小写对齐。
+func darwinRelativeUnder(base, target CanonicalPath) (string, bool) {
+	if base.Contains(target) {
+		rel, err := filepath.Rel(base.path, target.path)
+		return rel, err == nil
+	}
+	prefix := strings.TrimSuffix(base.path, "/")
+	if len(target.path) <= len(prefix)+1 || target.path[len(prefix)] != '/' {
+		return "", false
+	}
+	candidatePrefix := target.path[:len(prefix)]
+	if !darwinSameDirectoryPath(prefix, candidatePrefix) {
+		return "", false
+	}
+	rel, err := filepath.Rel(candidatePrefix, target.path)
+	return rel, err == nil
 }

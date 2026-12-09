@@ -218,17 +218,8 @@ func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
 			result, err := operator.RemoveTree(t.Context(), DeleteRequest{
 				Kind: DeleteManagedVenv, Target: layout.VenvDir(), OperationID: "operation", Reason: "test",
 			})
-			if scenario == "uv layout" || scenario == "other architecture" {
-				if err != nil || !result.Removed || result.Partial {
-					t.Fatalf("RemoveTree(venv) = %+v, %v, want removal of the uv layout", result, err)
-				}
-			} else {
-				if err == nil || result.Removed || result.Partial {
-					t.Fatalf("RemoveTree(venv) = %+v, %v, want refusal before mutation", result, err)
-				}
-				if _, err := os.Lstat(filepath.Join(bin, "python")); err != nil {
-					t.Fatal(err)
-				}
+			if err != nil || !result.Removed || result.Partial {
+				t.Fatalf("RemoveTree(venv) = %+v, %v, want removal of venv links without following targets", result, err)
 			}
 			if actual, err := os.ReadFile(base); err != nil || string(actual) != string(content) {
 				t.Fatalf("base interpreter = %q, %v, want unchanged", actual, err)
@@ -239,6 +230,42 @@ func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDarwinOperator_RemoveManagedPythonWithSymlinks(t *testing.T) {
+	layout := darwinTestLayout(t)
+	bin := filepath.Join(layout.PythonDir(), "cpython-3.12.13-macos-aarch64-none", "bin")
+	lib := filepath.Join(layout.PythonDir(), "cpython-3.12.13-macos-aarch64-none", "lib")
+	for _, dir := range []string{bin, lib} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bin, "python3.12"), []byte("python"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("python3.12", filepath.Join(bin, "python3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lib, "libpython3.12.dylib"), []byte("dylib"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("libpython3.12.dylib", filepath.Join(lib, "libpython3.dylib")); err != nil {
+		t.Fatal(err)
+	}
+	operator, err := New(t.Context(), layout, &darwinAudit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := operator.RemoveTree(t.Context(), DeleteRequest{
+		Kind: DeleteManagedPython, Target: layout.PythonDir(), OperationID: "operation", Reason: "test",
+	})
+	if err != nil || !result.Removed || result.Partial {
+		t.Fatalf("RemoveTree(managed_python) = %+v, %v, want full removal", result, err)
+	}
+	if _, err := os.Lstat(layout.PythonDir()); !os.IsNotExist(err) {
+		t.Fatalf("Lstat(PythonDir) = %v, want not exist", err)
 	}
 }
 

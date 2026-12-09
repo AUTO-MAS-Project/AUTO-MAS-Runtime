@@ -45,6 +45,7 @@ func Canonicalize(path string) (CanonicalPath, error) {
 	for _, alias := range []struct{ from, to string }{
 		{from: "/tmp", to: "/private/tmp"},
 		{from: "/var", to: "/private/var"},
+		{from: "/etc", to: "/private/etc"},
 	} {
 		if path != alias.from && !strings.HasPrefix(path, alias.from+"/") {
 			continue
