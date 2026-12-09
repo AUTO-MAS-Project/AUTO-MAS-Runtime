@@ -11,8 +11,11 @@ if ((${#go_files[@]} == 0)); then
   echo "no Go files found" >&2
   exit 1
 fi
-gofmt -w "${go_files[@]}"
-git diff --exit-code -- '*.go'
+unformatted="$(gofmt -l "${go_files[@]}")"
+if [[ -n "$unformatted" ]]; then
+  printf 'unformatted Go files:\n%s\n' "$unformatted" >&2
+  exit 1
+fi
 go version
 go vet ./...
 go build -buildvcs=false ./...
@@ -29,4 +32,7 @@ fi
 go test ./... -count=1
 go test -race ./... -count=1
 go test ./internal/protocol ./internal/lock ./internal/state ./internal/process -count=100
+if [[ "${AUTO_MAS_SKIP_GOVULNCHECK:-}" != "1" ]]; then
+  go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+fi
 git diff --check

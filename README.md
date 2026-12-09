@@ -22,7 +22,7 @@ Windows 文件名和 Authenticode 签名链保持原样。POSIX 文件名为
 
 普通 worker/Agent 随后端回收；游戏、模拟器必须显式建立新 session 才可脱离。
 仅改变进程组仍在回收范围内。真实 AUTO-MAS 的脱离启动接线另行联调。
-POSIX 租约协调要求本机文件系统支持目录 `flock` 与扩展属性；不支持时失败关闭。
+Linux 租约协调要求本机文件系统支持目录 `flock` 与扩展属性；macOS 在 `runtime-state/` 下使用受管锁文件与 `flock` 协调；不支持时失败关闭。
 
 ## Code signing policy
 

@@ -18,7 +18,7 @@ func TestVerificationScripts_CheckFormattingPortably(t *testing.T) {
 		{name: "ci.yml", path: filepath.Join(root, ".github", "workflows", "ci.yml"),
 			required: []string{`git ls-files -- "*.go" | ForEach-Object`, "gofmt -l -- $_", "if ($formatDiff)"}},
 		{name: "verify-posix.sh", path: filepath.Join(root, "scripts", "verify-posix.sh"),
-			required: []string{"gofmt -w", "git diff --exit-code -- '*.go'"}},
+			required: []string{`gofmt -l "${go_files[@]}"`, `if [[ -n "$unformatted" ]]`}},
 	}
 	for _, script := range sources {
 		data, err := os.ReadFile(script.path)

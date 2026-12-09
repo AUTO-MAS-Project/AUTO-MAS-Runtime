@@ -614,7 +614,7 @@ jobs:
           UV_ASSET: ${{ matrix.uv_asset }}
         run: |
           set -euo pipefail
-          curl --fail --location "https://github.com/astral-sh/uv/releases/download/0.12.3/$UV_ASSET" --output "$RUNNER_TEMP/$UV_ASSET"
+          curl --fail --location --proto '=https' --proto-redir '=https' "https://github.com/astral-sh/uv/releases/download/0.12.3/$UV_ASSET" --output "$RUNNER_TEMP/$UV_ASSET"
       - name: Verify native platform and test
         env:
           EXPECTED_OS: ${{ matrix.os }}
@@ -761,7 +761,7 @@ jobs:
           mkdir github cnb
           gh release download "$RELEASE_TAG" --repo "$REPOSITORY" --pattern SHA256SUMS.txt --dir github
           for asset in SHA256SUMS.txt "$name"; do
-            curl --fail --silent --show-error --location --proto '=https' --retry 3 --max-time 120 \
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --max-time 120 \
               --output "cnb/$asset" "$base/$asset"
           done
           cmp github/SHA256SUMS.txt cnb/SHA256SUMS.txt

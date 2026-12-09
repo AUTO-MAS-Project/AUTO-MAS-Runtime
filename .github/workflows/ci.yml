@@ -161,7 +161,7 @@ jobs:
           UV_ASSET: ${{ matrix.uv_asset }}
         run: |
           set -euo pipefail
-          curl --fail --location "https://github.com/astral-sh/uv/releases/download/0.12.3/$UV_ASSET" --output "$RUNNER_TEMP/$UV_ASSET"
+          curl --fail --location --proto '=https' --proto-redir '=https' "https://github.com/astral-sh/uv/releases/download/0.12.3/$UV_ASSET" --output "$RUNNER_TEMP/$UV_ASSET"
       - name: Verify formatting, vet, build, tests, race and repeated concurrency tests
         env:
           AUTO_MAS_UV_INTEGRATION_ARCHIVE: ${{ runner.temp }}/${{ matrix.uv_asset }}
