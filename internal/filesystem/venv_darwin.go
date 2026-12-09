@@ -45,7 +45,7 @@ func ValidateManagedVenvPython(ctx context.Context, layout *config.Layout, execu
 }
 
 // authorizeDarwinVenvLink 在删除受管 venv 时仅放行目标词法落在 VenvDir 或 PythonDir 内的链接
-//（含悬空旧解释器链接与第三方 dylib/framework 相对链接），仍拒绝指向受管根外部的越界链接。
+// （含悬空旧解释器链接与第三方 dylib/framework 相对链接），仍拒绝指向受管根外部的越界链接。
 func (o *Operator) authorizeDarwinVenvLink(_ context.Context, directory *darwinDirectory, name, target string) error {
 	path := filepath.Join(directory.path, name)
 	if target == "" || strings.ContainsRune(target, '\x00') {
