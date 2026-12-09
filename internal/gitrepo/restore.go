@@ -39,6 +39,7 @@ type sourceFileSnapshot struct {
 
 type sourceRestoreFiles struct {
 	read    func(context.Context, string, int64) (sourceFileSnapshot, error)
+	verify  func(context.Context, string, int64) (sourceFileSnapshot, error)
 	replace func(context.Context, sourceRestore) (filesystem.PublishResult, error)
 	close   func() error
 }
@@ -139,6 +140,8 @@ func (goGitRepositoryReader) Restore(ctx context.Context, layout *config.Layout,
 		pending = append(pending, sourceRestore{path: path, payload: payload, perm: perm, expected: actual.identity})
 		return nil
 	})
+	// 修复可能创建缺失目录或替换文件，不能保留扫描中的目录句柄。
+	err = errors.Join(err, sourceFiles.close())
 	if err != nil {
 		return 0, fmt.Errorf("inspect tracked source: %w", err)
 	}
@@ -166,7 +169,7 @@ func (goGitRepositoryReader) Restore(ctx context.Context, layout *config.Layout,
 		if err != nil {
 			return count, err
 		}
-		actual, err := sourceFiles.read(ctx, file.path, int64(len(file.payload))+1)
+		actual, err := sourceFiles.verify(ctx, file.path, int64(len(file.payload))+1)
 		if err != nil {
 			return count, err
 		}

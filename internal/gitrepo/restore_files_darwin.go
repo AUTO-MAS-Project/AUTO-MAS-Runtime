@@ -14,19 +14,21 @@ func restoreFilesFor(_ context.Context, files gitFiles, layout *config.Layout) (
 	if !ok {
 		return sourceRestoreFiles{}, errDirectoryIdentityMissing
 	}
+	read := func(ctx context.Context, target string, limit int64) (snapshot sourceFileSnapshot, returnErr error) {
+		name, err := filepath.Rel(layout.RepoDir(), target)
+		if err != nil {
+			return snapshot, err
+		}
+		returnErr = volume.withPath(name, func(ctx context.Context, full string) error {
+			data, identity, err := volume.owner.root.ReadSource(ctx, full, limit)
+			snapshot = sourceFileSnapshot{data: data, identity: identity, exists: identity != nil}
+			return err
+		})
+		return snapshot, returnErr
+	}
 	return sourceRestoreFiles{
-		read: func(ctx context.Context, target string, limit int64) (snapshot sourceFileSnapshot, returnErr error) {
-			name, err := filepath.Rel(layout.RepoDir(), target)
-			if err != nil {
-				return snapshot, err
-			}
-			returnErr = volume.withPath(name, func(ctx context.Context, full string) error {
-				data, identity, err := volume.owner.root.ReadSource(ctx, full, limit)
-				snapshot = sourceFileSnapshot{data: data, identity: identity, exists: identity != nil}
-				return err
-			})
-			return snapshot, returnErr
-		},
+		read:   read,
+		verify: read,
 		replace: func(ctx context.Context, target sourceRestore) (result filesystem.PublishResult, returnErr error) {
 			name, err := filepath.Rel(layout.RepoDir(), target.path)
 			if err != nil {
