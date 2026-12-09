@@ -25,9 +25,15 @@ type Request struct {
 	AllowLegacyBusinessStart bool
 	startupDeadline          time.Time
 	OperationID              string
-	RuntimePID               uint32
-	Mode                     Mode
-	DevelopmentRepo          string
+	// StartReason 标识后端为何被本次 Runtime 监督启动。
+	StartReason string
+	// TimedResumeFrom 是定时任务恢复基准，空值表示本次启动不做停接单补算。
+	TimedResumeFrom string
+	// RestoreManifest 指向操作记录，后端在读取业务配置前按需还原数据。
+	RestoreManifest string
+	RuntimePID      uint32
+	Mode            Mode
+	DevelopmentRepo string
 	// ReuseManagedEnvironment 使用同一 app-root 已存在的受管 venv 启动开发源码。
 	ReuseManagedEnvironment bool
 	// ShutdownTimeout 是从发出 POST /api/core/close 到进程退出的等待上限，

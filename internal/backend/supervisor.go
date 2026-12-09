@@ -345,7 +345,13 @@ func (s *ManagedSupervisor) Supervise(ctx context.Context, request Request) (ret
 			ProjectDir: s.layout.RepoDir(),
 			Line:       nil,
 		},
-		Identity:       &uv.SupervisionIdentity{Version: revision.Version, Commit: revision.Commit},
+		Identity: &uv.SupervisionIdentity{Version: revision.Version, Commit: revision.Commit},
+		LaunchContext: &uv.SupervisionLaunchContext{
+			OperationID:     request.OperationID,
+			StartReason:     defaultStartReason(request.StartReason),
+			TimedResumeFrom: request.TimedResumeFrom,
+			RestoreManifest: request.RestoreManifest,
+		},
 		Infrastructure: s.infrastructure,
 		Port:           request.Port,
 	}, sink)
@@ -470,6 +476,13 @@ func (s *ManagedSupervisor) Supervise(ctx context.Context, request Request) (ret
 		}
 		return cleanup.failure(withFailureDetailsExtra(primary, logger, proc, cleanup.details))
 	}
+}
+
+func defaultStartReason(reason string) string {
+	if reason == "" {
+		return "normal"
+	}
+	return reason
 }
 
 func (s *ManagedSupervisor) recoverStaleTransaction(ctx context.Context) error {

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/process"
@@ -17,6 +18,14 @@ import (
 type SupervisionIdentity struct {
 	Version string
 	Commit  string
+}
+
+// SupervisionLaunchContext 保存一次后端启动的跨进程交接上下文。
+type SupervisionLaunchContext struct {
+	OperationID     string
+	StartReason     string
+	TimedResumeFrom string
+	RestoreManifest string
 }
 
 // SupervisionInfrastructure 描述按增补 1 C11 下发给后端的受管基础设施事实。
@@ -40,6 +49,7 @@ type ManagedOptions struct {
 	DeferBusinessStart bool
 	RunOptions
 	Identity       *SupervisionIdentity
+	LaunchContext  *SupervisionLaunchContext
 	Infrastructure SupervisionInfrastructure
 	// Port 是按增补 1 C12 注入的受监督后端端口（AUTO_MAS_SUPERVISED_PORT）。
 	// 为零时不注入：本包是通用启动器，不替调用方决定端口；backend 保证任何模式
@@ -80,6 +90,19 @@ func (r *UVRunner) StartManaged(
 		autoMASUVExecutable: r.Executable,
 		autoMASProtocol:     "1",
 		autoMASSupervised:   "1",
+	}
+	if options.LaunchContext != nil {
+		if err := validateSupervisionLaunchContext(*options.LaunchContext); err != nil {
+			return nil, newError(protocol.CodeUVExecFailed, options.Stage, "uv 执行失败", map[string]any{}, err)
+		}
+		supervision[autoMASOperationID] = options.LaunchContext.OperationID
+		supervision[autoMASStartReason] = options.LaunchContext.StartReason
+		if options.LaunchContext.TimedResumeFrom != "" {
+			supervision[autoMASTimedResumeFrom] = options.LaunchContext.TimedResumeFrom
+		}
+		if options.LaunchContext.RestoreManifest != "" {
+			supervision[autoMASRestoreManifest] = options.LaunchContext.RestoreManifest
+		}
 	}
 	if options.DeferBusinessStart {
 		supervision[autoMASDeferBusinessStart] = "1"
@@ -267,4 +290,27 @@ func validSupervisionVersion(version string) bool {
 		return false
 	}
 	return true
+}
+
+func validateSupervisionLaunchContext(context SupervisionLaunchContext) error {
+	if !protocol.ValidOperationID(context.OperationID) {
+		return errors.New("supervised operation id must be a canonical ULID")
+	}
+	switch context.StartReason {
+	case "normal", "restart", "update_restart":
+	default:
+		return errors.New("supervised start reason is invalid")
+	}
+	if context.TimedResumeFrom != "" {
+		if _, err := time.Parse(time.RFC3339, context.TimedResumeFrom); err != nil {
+			return fmt.Errorf("supervised timed resume timestamp is invalid: %w", err)
+		}
+	}
+	if context.RestoreManifest != "" {
+		cleaned := filepath.Clean(context.RestoreManifest)
+		if !filepath.IsAbs(cleaned) || strings.ContainsRune(cleaned, '\x00') {
+			return errors.New("supervised restore manifest must be an absolute path")
+		}
+	}
+	return nil
 }

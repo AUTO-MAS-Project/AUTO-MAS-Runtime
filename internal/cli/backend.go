@@ -39,6 +39,10 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 	var port string
 	var deferBusinessStart bool
 	var reuseManagedEnvironment bool
+	var startReason string
+	var timedResumeFrom string
+	var restoreManifest string
+	var operationID string
 	command := &cobra.Command{
 		Use:   "supervise",
 		Short: "启动并监督后端进程",
@@ -49,6 +53,7 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 				deps,
 				commandPath(cmd),
 				protocol.StageBackendSpawn,
+				operationID,
 				func(ctx context.Context, emitter *protocol.Emitter, mailbox *backend.ControlMailbox, control *backendControl) (sessionSuccess, error) {
 					if mode == "" {
 						return sessionSuccess{}, &commandError{
@@ -137,6 +142,9 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 					}
 					if err := service.Supervise(ctx, backend.Request{
 						OperationID:              emitter.OperationID(),
+						StartReason:              startReason,
+						TimedResumeFrom:          timedResumeFrom,
+						RestoreManifest:          restoreManifest,
 						RuntimePID:               uint32(pid),
 						Mode:                     backend.Mode(mode),
 						DevelopmentRepo:          repo,
@@ -165,6 +173,10 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 	command.Flags().StringVar(&mode, "mode", "", "后端运行模式：managed 或 development")
 	command.Flags().StringVar(&repo, "repo", "", "development 模式源码目录")
 	command.Flags().BoolVar(&reuseManagedEnvironment, "reuse-managed-environment", false, "development 模式复用 app-root 已初始化的受管虚拟环境")
+	command.Flags().StringVar(&startReason, "start-reason", "normal", "后端启动原因：normal、restart 或 update_restart")
+	command.Flags().StringVar(&timedResumeFrom, "timed-resume-from", "", "定时任务恢复基准时间（RFC3339）")
+	command.Flags().StringVar(&restoreManifest, "restore-manifest", "", "配置恢复操作记录的绝对路径")
+	command.Flags().StringVar(&operationID, "operation-id", "", "复用已有的 26 位规范 ULID 操作编号")
 	command.Flags().BoolVar(&deferBusinessStart, "defer-business-start", false, "等待桌面确认后放行自动业务")
 	command.Flags().StringVar(
 		&shutdownTimeout,
@@ -240,6 +252,7 @@ func runBackendSuperviseSession(
 	deps *deps,
 	command string,
 	stage protocol.Stage,
+	operationID string,
 	run func(context.Context, *protocol.Emitter, *backend.ControlMailbox, *backendControl) (sessionSuccess, error),
 ) (exitCode int) {
 	runtimeVersion, versionPanicked, versionPanicFrames := helloRuntimeVersionSafely(ctx, deps.options.versionSource)
@@ -265,6 +278,13 @@ func runBackendSuperviseSession(
 	if err != nil {
 		return sessionSetupFailure(deps, err)
 	}
+	emitterOptions := []protocol.Option{protocol.WithClock(deps.options.clock)}
+	if operationID != "" {
+		if !protocol.ValidOperationID(operationID) {
+			return sessionSetupFailure(deps, &commandError{code: protocol.CodeInvalidArgument, stage: stage, message: "操作编号无效", details: map[string]any{"field": "operation-id"}, cause: errors.New("operation-id is invalid")})
+		}
+		emitterOptions = append(emitterOptions, protocol.WithOperationID(operationID))
+	}
 	emitter, err = output.NewEmitter(
 		runtimeVersion,
 		command,
@@ -278,7 +298,7 @@ func runBackendSuperviseSession(
 			string(protocol.CapabilityStdinStatus),
 			string(protocol.CapabilityStdinActivate),
 		}),
-		protocol.WithClock(deps.options.clock),
+		emitterOptions...,
 	)
 	if err != nil {
 		return sessionSetupFailure(deps, err)

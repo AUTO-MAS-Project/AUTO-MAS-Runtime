@@ -1428,8 +1428,14 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 		DeferBusinessStart: request.DeferBusinessStart,
 		RunOptions:         runOptions,
 		Identity:           identity,
-		Infrastructure:     s.infrastructure,
-		Port:               request.Port,
+		LaunchContext: &uv.SupervisionLaunchContext{
+			OperationID:     request.OperationID,
+			StartReason:     defaultStartReason(request.StartReason),
+			TimedResumeFrom: request.TimedResumeFrom,
+			RestoreManifest: request.RestoreManifest,
+		},
+		Infrastructure: s.infrastructure,
+		Port:           request.Port,
 	}, s.streamSink(request, logger, gate))
 	if err != nil || proc == nil {
 		fault := gate.Fault()
