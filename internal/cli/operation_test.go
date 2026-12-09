@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -11,7 +12,15 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 )
 
+func requireOperationTestPlatform(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("operation handoff commands require Windows or Linux")
+	}
+}
+
 func TestOperationCommandProtocol(t *testing.T) {
+	requireOperationTestPlatform(t)
 	root := t.TempDir()
 	data := t.TempDir()
 	dir := filepath.Join(root, "runtime-state", "operations")
@@ -54,6 +63,7 @@ func TestOperationCommandProtocol(t *testing.T) {
 }
 
 func TestOperationCommand_MutationLockConflict(t *testing.T) {
+	requireOperationTestPlatform(t)
 	root := t.TempDir()
 	data := t.TempDir()
 	layout, err := config.NewLayout(root, root)

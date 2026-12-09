@@ -3,12 +3,20 @@ package cli
 import (
 	"context"
 	"errors"
+	"runtime"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/handoff"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 	"github.com/spf13/cobra"
 )
+
+func operationCapabilities() []string {
+	if platformCommandError(runtime.GOOS, runtime.GOARCH, "operation swap", protocol.StageWorkspaceSwap) != nil {
+		return nil
+	}
+	return []string{string(protocol.CapabilityOperationHandoff)}
+}
 
 func operationGroup(deps *deps) *cobra.Command {
 	group := &cobra.Command{Use: "operation", Short: "受管候选换入与数据恢复"}
@@ -27,7 +35,7 @@ func operationGroup(deps *deps) *cobra.Command {
 			case "settle":
 				stage = protocol.StageWorkspaceCleanup
 			}
-			deps.exitCode = runOperationWithStdinCancel(deps.ctx, deps, commandPath(cmd), stage, []string{string(protocol.CapabilityOperationHandoff), string(protocol.CapabilityStdinCancel)}, func(ctx context.Context, _ *protocol.Emitter) (sessionSuccess, error) {
+			deps.exitCode = runOperationWithStdinCancel(deps.ctx, deps, commandPath(cmd), stage, append(operationCapabilities(), string(protocol.CapabilityStdinCancel)), func(ctx context.Context, _ *protocol.Emitter) (sessionSuccess, error) {
 				if action == "baseline-digest" {
 					layout := deps.global.layout
 					digest, err := uv.EnvironmentDigest(ctx, layout, layout.VenvDir(), nil)

@@ -18,7 +18,8 @@ func versionCommand(deps *deps) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			candidateCaps := candidateCapabilities()
-			capabilities := append(append([]string(nil), candidateCaps...), string(protocol.CapabilityOperationHandoff))
+			operationCaps := operationCapabilities()
+			capabilities := append(append([]string(nil), candidateCaps...), operationCaps...)
 			deps.exitCode = runOperationWithCapabilities(
 				deps.ctx,
 				deps,
@@ -26,7 +27,7 @@ func versionCommand(deps *deps) *cobra.Command {
 				protocol.StageRuntimeHandshake,
 				capabilities,
 				func(ctx context.Context, emitter *protocol.Emitter) (sessionSuccess, error) {
-					return runVersion(ctx, deps.options.versionSource, emitter, len(candidateCaps) > 0)
+					return runVersion(ctx, deps.options.versionSource, emitter, len(candidateCaps) > 0, len(operationCaps) > 0)
 				},
 			)
 			return nil
@@ -40,6 +41,7 @@ func runVersion(
 	source versionSourceFunc,
 	emitter *protocol.Emitter,
 	candidateSolve bool,
+	operationHandoff bool,
 ) (sessionSuccess, error) {
 	info, err := source(ctx)
 	if err != nil {
@@ -80,7 +82,7 @@ func runVersion(
 			"alphaBackend":              "dev",
 			"bootstrapEnvironmentReuse": true,
 			"candidateSolve":            candidateSolve,
-			"operationHandoff":          true,
+			"operationHandoff":          operationHandoff,
 		},
 	}, nil
 }
