@@ -140,7 +140,7 @@ func (f *RuntimeLogFiles) List(ctx context.Context) ([]RuntimeLogFile, error) {
 		if err != nil {
 			return nil, errors.Join(err, file.Close())
 		}
-		digest, complete, err := runtimeLogDigest(ctx, file, st.Size)
+		digest, err := runtimeLogSampleDigest(ctx, file, st.Size)
 		err = errors.Join(err, file.Close())
 		if err != nil {
 			return nil, err
@@ -155,8 +155,8 @@ func (f *RuntimeLogFiles) List(ctx context.Context) ([]RuntimeLogFile, error) {
 			changeTimeSeconds:     id.changeTimeSeconds,
 			changeTimeNanoseconds: id.changeTimeNanoseconds,
 			generation:            id.generation,
+			size:                  st.Size,
 			contentDigest:         digest,
-			hasContentDigest:      complete,
 		})
 	}
 	return result, nil
@@ -199,14 +199,15 @@ func (f *RuntimeLogFiles) removePOSIXLog(ctx context.Context, token RuntimeLogFi
 		id.directory.numberOfLinks != 1 ||
 		id.changeTimeSeconds != token.changeTimeSeconds ||
 		id.changeTimeNanoseconds != token.changeTimeNanoseconds ||
-		id.generation != token.generation || !token.hasContentDigest {
+		id.generation != token.generation ||
+		before.Size != token.size {
 		return RemoveResult{}, ErrIdentityChanged
 	}
-	digest, complete, err := runtimeLogDigest(ctx, file, before.Size)
+	digest, err := runtimeLogSampleDigest(ctx, file, before.Size)
 	if err != nil {
 		return RemoveResult{}, err
 	}
-	if !complete || digest != token.contentDigest {
+	if digest != token.contentDigest {
 		return RemoveResult{}, ErrIdentityChanged
 	}
 	c := f.pins[0].chain
@@ -228,26 +229,40 @@ func (f *RuntimeLogFiles) removePOSIXLog(ctx context.Context, token RuntimeLogFi
 	return RemoveResult{MutationApplied: err == nil}, err
 }
 
-// runtimeLogDigest 补充 Linux 时间戳精度不足时的内容身份。
-// 保留超限或读取时长度变化的日志条目供卷编号分配，但不给它们签发可删除令牌。
-func runtimeLogDigest(ctx context.Context, file *os.File, size int64) ([32]byte, bool, error) {
+const runtimeLogSampleBytes = 4096
+
+// runtimeLogSampleDigest 对日志文件首尾各最多 4 KiB 计算 O(1) 指纹，
+// 既能在 Linux 粗粒度时间戳下识别同 inode 覆盖，又避免枚举时全量读取大日志，
+// 且允许超过 MaxRuntimeLogBytes 的遗留日志继续被保留策略清理。
+func runtimeLogSampleDigest(ctx context.Context, file *os.File, size int64) ([32]byte, error) {
 	var digest [32]byte
 	if err := ctx.Err(); err != nil {
-		return digest, false, err
-	}
-	if size > MaxRuntimeLogBytes {
-		return digest, false, nil
+		return digest, err
 	}
 	hash := sha256.New()
-	read, err := io.Copy(hash, io.LimitReader(file, size+1))
-	if err != nil {
-		return digest, false, err
+	if size <= 0 {
+		copy(digest[:], hash.Sum(nil))
+		return digest, nil
+	}
+	var buf [runtimeLogSampleBytes]byte
+	headLen := min(size, int64(len(buf)))
+	if _, err := io.ReadFull(io.NewSectionReader(file, 0, headLen), buf[:headLen]); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return digest, err
+	}
+	_, _ = hash.Write(buf[:headLen])
+	if size > int64(len(buf)) {
+		tailLen := min(size-int64(len(buf)), int64(len(buf)))
+		tailOffset := size - tailLen
+		if _, err := io.ReadFull(io.NewSectionReader(file, tailOffset, tailLen), buf[:tailLen]); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return digest, err
+		}
+		_, _ = hash.Write(buf[:tailLen])
 	}
 	if err := ctx.Err(); err != nil {
-		return digest, false, err
+		return digest, err
 	}
 	copy(digest[:], hash.Sum(nil))
-	return digest, read == size, nil
+	return digest, nil
 }
 
 // Close 幂等关闭日志目录能力。

@@ -55,8 +55,8 @@ type RuntimeLogFile struct {
 	changeTimeSeconds     int64
 	changeTimeNanoseconds int32
 	generation            uint32
+	size                  int64
 	contentDigest         [32]byte
-	hasContentDigest      bool
 }
 
 // RemoveResult 报告日志删除副作用是否已经发生。
