@@ -59,7 +59,12 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 				commandPath(cmd),
 				mode,
 				protocol.StageBackendSpawn,
-				operationID,
+				supervisionHandoff{
+					operationID:     operationID,
+					startReason:     startReason,
+					timedResumeFrom: timedResumeFrom,
+					restoreManifest: restoreManifest,
+				},
 				func(ctx context.Context, emitter *protocol.Emitter, mailbox *backend.ControlMailbox, control *backendControl) (sessionSuccess, error) {
 					if mode == "" {
 						return sessionSuccess{}, &commandError{
@@ -78,6 +83,9 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 							details: map[string]any{"mode": mode},
 							cause:   errors.New("backend mode is unsupported"),
 						}
+					}
+					if err := (supervisionHandoff{startReason: startReason, timedResumeFrom: timedResumeFrom, restoreManifest: restoreManifest}).validate(protocol.StageBackendSpawn); err != nil {
+						return sessionSuccess{}, err
 					}
 					if mode == backendModeDevelopment {
 						if strings.TrimSpace(repo) == "" {
@@ -199,6 +207,39 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 	return command
 }
 
+// supervisionHandoff 是宿主交给本次监督会话的一次性交接字段（参数优先，环境变量兜底）。
+type supervisionHandoff struct {
+	operationID     string
+	startReason     string
+	timedResumeFrom string
+	restoreManifest string
+}
+
+// validate 在启动后端前校验交接字段，非法时按 INVALID_ARGUMENT 报出具体字段，
+// 不拖到 StartManaged 才以 uv 执行失败的名义暴露。操作编号另在建 emitter 前校验。
+func (h supervisionHandoff) validate(stage protocol.Stage) error {
+	invalid := func(field, message string, cause error) error {
+		return &commandError{code: protocol.CodeInvalidArgument, stage: stage, message: message, details: map[string]any{"field": field}, cause: cause}
+	}
+	switch h.startReason {
+	case "", "normal", "restart", "update_restart":
+	default:
+		return invalid("start-reason", "启动原因无效", errors.New("start-reason is invalid"))
+	}
+	if h.timedResumeFrom != "" {
+		if _, err := time.Parse(time.RFC3339, h.timedResumeFrom); err != nil {
+			return invalid("timed-resume-from", "定时恢复基准时间无效", fmt.Errorf("timed-resume-from is invalid: %w", err))
+		}
+	}
+	if h.restoreManifest != "" {
+		cleaned := filepath.Clean(h.restoreManifest)
+		if !filepath.IsAbs(cleaned) || strings.ContainsRune(cleaned, '\x00') {
+			return invalid("restore-manifest", "恢复清单路径无效", errors.New("restore-manifest must be an absolute path"))
+		}
+	}
+	return nil
+}
+
 func supervisionOption(flagValue, environmentKey string) string {
 	if flagValue != "" {
 		return flagValue
@@ -265,7 +306,7 @@ func runBackendSuperviseSession(
 	deps *deps,
 	command, mode string,
 	stage protocol.Stage,
-	operationID string,
+	handoff supervisionHandoff,
 	run func(context.Context, *protocol.Emitter, *backend.ControlMailbox, *backendControl) (sessionSuccess, error),
 ) (exitCode int) {
 	runtimeVersion, versionPanicked, versionPanicFrames := helloRuntimeVersionSafely(ctx, deps.options.versionSource)
@@ -292,11 +333,13 @@ func runBackendSuperviseSession(
 		return sessionSetupFailure(deps, err)
 	}
 	emitterOptions := []protocol.Option{protocol.WithClock(deps.options.clock)}
-	if operationID != "" {
-		if !protocol.ValidOperationID(operationID) {
+	if handoff.operationID != "" {
+		// 操作编号决定 emitter 身份，只能在建 emitter 前校验；其余交接字段在会话内校验，
+		// 以 INVALID_ARGUMENT result 报出。
+		if !protocol.ValidOperationID(handoff.operationID) {
 			return sessionSetupFailure(deps, &commandError{code: protocol.CodeInvalidArgument, stage: stage, message: "操作编号无效", details: map[string]any{"field": "operation-id"}, cause: errors.New("operation-id is invalid")})
 		}
-		emitterOptions = append(emitterOptions, protocol.WithOperationID(operationID))
+		emitterOptions = append(emitterOptions, protocol.WithOperationID(handoff.operationID))
 	}
 	emitter, err = output.NewEmitter(
 		runtimeVersion,

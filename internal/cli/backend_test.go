@@ -159,6 +159,86 @@ func TestBackendSupervise_ShutdownTimeoutArgument(t *testing.T) {
 	}
 }
 
+// TestBackendSupervise_HandoffFieldsValidatedBeforeSession 锁定交接字段在会话建立前就按
+// INVALID_ARGUMENT 报出具体字段，不拖到启动后端时以 uv 执行失败暴露；环境变量兜底同样校验。
+func TestBackendSupervise_HandoffFieldsValidatedBeforeSession(t *testing.T) {
+	rejected := []struct {
+		name  string
+		flag  string
+		env   string
+		value string
+	}{
+		{name: "start reason", flag: "--start-reason", env: "AUTO_MAS_START_REASON", value: "boot"},
+		{name: "timed resume without zone", flag: "--timed-resume-from", env: "AUTO_MAS_TIMED_RESUME_FROM", value: "2026-12-09T10:00:00"},
+		{name: "relative restore manifest", flag: "--restore-manifest", env: "AUTO_MAS_RESTORE_MANIFEST", value: "active.json"},
+	}
+	for _, test := range rejected {
+		for _, source := range []string{"flag", "env"} {
+			t.Run(source+"/"+test.name, func(t *testing.T) {
+				args := []string{"--app-root", t.TempDir(), "--output", "ndjson", "backend", "supervise", "--mode", "managed"}
+				if source == "flag" {
+					args = append(args, test.flag, test.value)
+				} else {
+					t.Setenv(test.env, test.value)
+				}
+				var factoryCalls int
+				var stdout, stderr bytes.Buffer
+				code := Execute(
+					context.Background(),
+					args,
+					IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr},
+					WithBackendFactory(func(context.Context, *config.Layout, io.Writer, func() time.Time, mirror.Policy) (backendService, error) {
+						factoryCalls++
+						return backendServiceFunc(func(context.Context, backend.Request) error { return nil }), nil
+					}),
+				)
+				if factoryCalls != 0 {
+					t.Fatalf("backend factory calls = %d, want 0", factoryCalls)
+				}
+				definition, _ := protocol.LookupErrorDefinition(protocol.CodeInvalidArgument)
+				if code != definition.ExitCode {
+					t.Fatalf("exit code = %d, want %d; stderr=%q", code, definition.ExitCode, stderr.String())
+				}
+				events := parseNDJSON(t, stdout.String())
+				result := events[len(events)-1]
+				if got := eventString(result, "code"); got != string(protocol.CodeInvalidArgument) {
+					t.Fatalf("result code = %q, want INVALID_ARGUMENT", got)
+				}
+				details, ok := result.object["details"].(map[string]any)
+				if want := strings.TrimPrefix(test.flag, "--"); !ok || details["field"] != want {
+					t.Fatalf("result details = %#v, want field=%s", result.object["details"], want)
+				}
+			})
+		}
+	}
+
+	t.Run("env fallback reaches request", func(t *testing.T) {
+		manifest := filepath.Join(t.TempDir(), "active.json")
+		t.Setenv("AUTO_MAS_START_REASON", "update_restart")
+		t.Setenv("AUTO_MAS_TIMED_RESUME_FROM", "2026-12-09T10:00:00Z")
+		t.Setenv("AUTO_MAS_RESTORE_MANIFEST", manifest)
+		var captured backend.Request
+		var stdout, stderr bytes.Buffer
+		code := Execute(
+			context.Background(),
+			[]string{"--app-root", t.TempDir(), "--output", "ndjson", "backend", "supervise", "--mode", "managed"},
+			IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr},
+			WithBackendFactory(func(context.Context, *config.Layout, io.Writer, func() time.Time, mirror.Policy) (backendService, error) {
+				return backendServiceFunc(func(_ context.Context, request backend.Request) error {
+					captured = request
+					return nil
+				}), nil
+			}),
+		)
+		if code != protocol.ExitCodeSuccess {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if captured.StartReason != "update_restart" || captured.TimedResumeFrom != "2026-12-09T10:00:00Z" || captured.RestoreManifest != manifest {
+			t.Fatalf("request handoff = %q/%q/%q, want env values", captured.StartReason, captured.TimedResumeFrom, captured.RestoreManifest)
+		}
+	})
+}
+
 func TestBackendDevelopment_CLIResolvesExplicitRepoFromCWD(t *testing.T) {
 	cwd := t.TempDir()
 	var captured backend.Request
