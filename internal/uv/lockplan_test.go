@@ -311,20 +311,27 @@ wheels = [` + test.wheels + `]
 	}
 }
 
-func TestPlanLock_DarwinPrefersNativeAndNewerDeploymentTarget(t *testing.T) {
+func TestPlanLock_DarwinPrefersNewerDeploymentTargetThenNativeArch(t *testing.T) {
 	target := wheelTarget{goos: "darwin", goarch: "arm64", macOS: macOSVersion{major: 15}}
 	version := PythonVersion{Major: 3, Minor: 12, Patch: 13}
 	lock := lockHeader() + `
 [[package]]
 name = "root"
 source = { virtual = "." }
-dependencies = [{ name = "native-vs-universal" }, { name = "multi-sdk" }]
+dependencies = [{ name = "same-sdk-native" }, { name = "newer-universal" }, { name = "multi-sdk" }]
 
 [[package]]
-name = "native-vs-universal"
+name = "same-sdk-native"
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/native_vs_universal-1-cp312-cp312-macosx_10_9_universal2.whl", hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", size = 100 },
-    { url = "https://files.pythonhosted.org/packages/native_vs_universal-1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", size = 200 },
+    { url = "https://files.pythonhosted.org/packages/same_sdk_native-1-cp312-cp312-macosx_11_0_universal2.whl", hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", size = 100 },
+    { url = "https://files.pythonhosted.org/packages/same_sdk_native-1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", size = 200 },
+]
+
+[[package]]
+name = "newer-universal"
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/newer_universal-1-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:1111111111111111111111111111111111111111111111111111111111111111", size = 150 },
+    { url = "https://files.pythonhosted.org/packages/newer_universal-1-cp312-cp312-macosx_14_0_universal2.whl", hash = "sha256:2222222222222222222222222222222222222222222222222222222222222222", size = 250 },
 ]
 
 [[package]]
@@ -339,12 +346,13 @@ wheels = [
 	if err != nil {
 		t.Fatalf("planLockFor() error = %v", err)
 	}
-	if len(plan.Items) != 2 || plan.TotalBytes != 600 {
-		t.Fatalf("plan = %+v, want 2 items totaling 600 bytes", plan)
+	if len(plan.Items) != 3 || plan.TotalBytes != 850 {
+		t.Fatalf("plan = %+v, want 3 items totaling 850 bytes", plan)
 	}
 	if plan.Items[0].Path != "multi_sdk-1-cp312-cp312-macosx_14_0_arm64.whl" ||
-		plan.Items[1].Path != "native_vs_universal-1-cp312-cp312-macosx_11_0_arm64.whl" {
-		t.Fatalf("selected items = %+v, want macosx_14_0_arm64 and macosx_11_0_arm64", plan.Items)
+		plan.Items[1].Path != "newer_universal-1-cp312-cp312-macosx_14_0_universal2.whl" ||
+		plan.Items[2].Path != "same_sdk_native-1-cp312-cp312-macosx_11_0_arm64.whl" {
+		t.Fatalf("selected items = %+v, want macosx_14_0_arm64, macosx_14_0_universal2, macosx_11_0_arm64", plan.Items)
 	}
 }
 

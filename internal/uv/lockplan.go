@@ -474,8 +474,8 @@ func matchesMacOSWheel(tag string, target wheelTarget) bool {
 	return macOSWheelPlatformScore(tag, target) > 0
 }
 
-// macOSWheelPlatformScore 按原生架构 > universal2 > 旧版通用架构及部署版本降序拉开梯度分，
-// 避免 uv.lock 同时含 arm64 与 universal2 或多版本 wheel 时平分退回无进度直连。
+// macOSWheelPlatformScore 对齐 uv 0.12.3 的 macOS 标签优先级：部署版本高者优先，
+// 同部署版本下再按原生架构 > universal2 > 旧版通用架构排序。
 func macOSWheelPlatformScore(tag string, target wheelTarget) int {
 	parts := strings.SplitN(tag, "_", 4)
 	if len(parts) != 4 || parts[0] != "macosx" {
@@ -488,25 +488,28 @@ func macOSWheelPlatformScore(tag string, target wheelTarget) int {
 		return 0
 	}
 	versionScore := min(int(minimum.major), 99)*100 + min(int(minimum.minor), 99)
+	archRank := 0
 	switch target.goarch {
 	case "arm64":
 		if minimum.major >= 11 && parts[3] == "arm64" {
-			return 20000 + versionScore
-		}
-		if parts[3] == "universal2" {
-			return 10000 + versionScore
+			archRank = 3
+		} else if parts[3] == "universal2" {
+			archRank = 2
 		}
 	case "amd64":
 		switch parts[3] {
 		case "x86_64":
-			return 20000 + versionScore
+			archRank = 3
 		case "universal2":
-			return 10000 + versionScore
+			archRank = 2
 		case "intel", "universal", "fat3", "fat64":
-			return 5000 + versionScore
+			archRank = 1
 		}
 	}
-	return 0
+	if archRank == 0 {
+		return 0
+	}
+	return versionScore*10 + archRank
 }
 
 func parseMacOSVersion(majorPart, minorPart string) macOSVersion {
