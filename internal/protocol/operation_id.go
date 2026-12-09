@@ -44,6 +44,11 @@ func newRandomOperationID(now time.Time) (string, error) {
 	return newOperationID(now, rand.Reader)
 }
 
+// ValidOperationID 报告 value 是否为符合协议要求的 26 位规范 ULID。
+func ValidOperationID(value string) bool {
+	return validOperationID(value)
+}
+
 func validOperationID(value string) bool {
 	if len(value) != operationIDLength || value[0] > '7' {
 		return false

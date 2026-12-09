@@ -18,3 +18,12 @@ func inspectManagedFile(
 ) (FileInspection, error) {
 	return FileInspection{}, errManagedFileUnsupported
 }
+
+func writeManagedFile(
+	context.Context,
+	*config.Layout,
+	string,
+	[]byte,
+) error {
+	return errManagedFileUnsupported
+}

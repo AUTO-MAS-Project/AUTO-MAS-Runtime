@@ -1,0 +1,1057 @@
+package uv
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/csv"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+	git "github.com/go-git/go-git/v5"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+)
+
+// CandidateVerifyRequest 描述一次独立候选只读重验请求。
+// VenvDir 为空时默认核验 CandidateVenvDir(OperationID)；非空时允许 T08 在换入后二次接管时
+// 指定受管现役 VenvDir，复用同一套只读校验与 candidateDigest。
+type CandidateVerifyRequest struct {
+	OperationID    string
+	VenvDir        string
+	ExpectedDigest string
+	Offline        bool
+	Line           LineFunc
+}
+
+// CandidateVerifyResult 保存独立候选核验通过后的稳定摘要。
+type CandidateVerifyResult struct {
+	OperationID        string
+	Verified           bool
+	LockSHA256         string
+	CandidateDigest    string
+	SelectedSource     string
+	SelectedIndexURL   string
+	Platform           string
+	PythonVersion      string
+	SDKVersion         string
+	TargetSourceCommit string
+	StagedSourceDir    string
+	Wheels             []LockedWheelRecord
+	InstalledDistCount int
+}
+
+// Verify 直接对着磁盘真实产物（solver-input.json、evidence.json、native.uv.lock、候选 venv 与可选暂存源码）
+// 执行只读全量重验，不依赖额外自造侧车文件；任何字节篡改、输入变更、换源、换提交、换平台、换 SDK 或换基线均立即拒绝。
+func (s *CandidateService) Verify(
+	ctx context.Context,
+	request CandidateVerifyRequest,
+) (CandidateVerifyResult, error) {
+	if err := s.validateOp(ctx, request.OperationID, protocol.StageCandidateVerify); err != nil {
+		return CandidateVerifyResult{}, err
+	}
+	venvDir, err := resolveVerifyVenvDir(s.layout, request.OperationID, request.VenvDir)
+	if err != nil {
+		return CandidateVerifyResult{}, newError(protocol.CodeInvalidArgument, protocol.StageCandidateVerify, "待核验的虚拟环境路径无效或超出受管范围", map[string]any{"operationId": request.OperationID, "field": "venvDir"}, err)
+	}
+	plan, mismatches, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidateVerify, request.Offline, false)
+	if err != nil {
+		return CandidateVerifyResult{}, err
+	}
+	candidateDigest, distCount, venvMismatches, err := s.verifyPreparedVenv(ctx, venvDir, plan, request.ExpectedDigest, request.Line)
+	if err != nil {
+		return CandidateVerifyResult{}, err
+	}
+	mismatches = append(mismatches, venvMismatches...)
+	if len(mismatches) > 0 {
+		return CandidateVerifyResult{}, newError(
+			protocol.CodeCandidateVerifyFailed,
+			protocol.StageCandidateVerify,
+			"候选环境核验未通过，需要重新求解或准备候选",
+			map[string]any{"operationId": request.OperationID, "lockSha256": plan.lockSHA, "mismatchReasons": mismatches},
+			errors.New(strings.Join(mismatches, "; ")),
+		)
+	}
+
+	return CandidateVerifyResult{
+		OperationID:        request.OperationID,
+		Verified:           true,
+		LockSHA256:         plan.lockSHA,
+		CandidateDigest:    candidateDigest,
+		SelectedSource:     plan.selectedSource.Key,
+		SelectedIndexURL:   plan.selectedSource.SimpleURL,
+		Platform:           plan.input.Target.Platform,
+		PythonVersion:      plan.input.Target.PythonVersion,
+		SDKVersion:         plan.input.Target.SDKVersion,
+		TargetSourceCommit: plan.input.Target.TargetSourceCommit,
+		StagedSourceDir:    normalizedRelativeOrEmpty(s.layout, plan.input.StagedSourceDir),
+		Wheels:             plan.lockedWheels,
+		InstalledDistCount: distCount,
+	}, nil
+}
+
+type validatedCandidatePlan struct {
+	input          SolverInput
+	target         resolvedTarget
+	lockBytes      []byte
+	lockSHA        string
+	selectedSource SolverSource
+	lockedWheels   []LockedWheelRecord
+}
+
+// loadCandidateArtifacts 供 Prepare 与 Verify 共用：读取并核验 solver-input.json、native.uv.lock、
+// evidence.json、原生锁依赖与可选暂存源码；failFast=true 时遇错立即返回对应阶段错误码。
+func (s *CandidateService) loadCandidateArtifacts(
+	operationID string,
+	stage protocol.Stage,
+	offline bool,
+	failFast bool,
+) (validatedCandidatePlan, []string, error) {
+	input, target, err := s.loadSolverInput(operationID, stage)
+	if err != nil {
+		return validatedCandidatePlan{}, nil, err
+	}
+	lockPath, err := s.layout.OperationNativeLockFile(operationID)
+	if err != nil {
+		return validatedCandidatePlan{}, nil, err
+	}
+	lockBytes, err := readManagedRegularFile(lockPath, maxUVLockFileBytes)
+	if err != nil {
+		code := protocol.CodeCandidateVerifyFailed
+		if failFast {
+			code = protocol.CodeLockfileMissing
+		}
+		return validatedCandidatePlan{}, nil, newError(code, stage, "原生锁文件缺失或不可读取", map[string]any{"operationId": operationID, "mismatchReasons": []string{err.Error()}}, err)
+	}
+	lockSHA := sha256Hex(lockBytes)
+
+	evidence, err := s.readEvidence(operationID)
+	if err != nil {
+		return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "求解尝试证据缺失或损坏，需要重新求解", map[string]any{"operationId": operationID, "mismatchReasons": []string{err.Error()}}, err)
+	}
+	selectedSource := SolverSource{Key: evidence.SelectedSource, SimpleURL: evidence.SelectedIndexURL}
+	mismatches := validateEvidenceForInput(evidence, input, lockSHA, offline)
+	if failFast && len(mismatches) > 0 {
+		return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "求解输入、锁或基线已相对求解证据变化，需要重新求解", map[string]any{"operationId": operationID, "mismatchReasons": mismatches}, errors.New(strings.Join(mismatches, "; ")))
+	}
+
+	allowedSources := allowedSourcesForLock(selectedSource, offline)
+	lockedWheels, lockErr := verifyLockForInput(lockBytes, input, target, allowedSources)
+	if lockErr != nil {
+		if failFast {
+			return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "原生锁前置校验未通过，拒绝准备候选", map[string]any{"operationId": operationID}, lockErr)
+		}
+		mismatches = append(mismatches, fmt.Sprintf("lock verification failed: %v", lockErr))
+	}
+	if input.StagedSourceDir != "" {
+		if err := verifyStagedSource(s.layout, input.StagedSourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
+			if failFast {
+				return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "暂存源码提交或 SDK 与目标不一致，拒绝准备候选", map[string]any{"operationId": operationID}, err)
+			}
+			mismatches = append(mismatches, fmt.Sprintf("staged source verification failed: %v", err))
+		}
+	}
+
+	return validatedCandidatePlan{
+		input:          input,
+		target:         target,
+		lockBytes:      lockBytes,
+		lockSHA:        lockSHA,
+		selectedSource: selectedSource,
+		lockedWheels:   lockedWheels,
+	}, mismatches, nil
+}
+
+// verifyPreparedVenv 供 Prepare 与 Verify 共用：核验候选 venv 解释器、已安装包与 RECORD 完整性并计算候选摘要。
+func (s *CandidateService) verifyPreparedVenv(
+	ctx context.Context,
+	venvDir string,
+	plan validatedCandidatePlan,
+	expectedDigest string,
+	line LineFunc,
+) (string, int, []string, error) {
+	var mismatches []string
+	probedEnv, err := s.verifyCandidateInterpreter(ctx, venvDir, plan.input.Target.PythonVersion, plan.target, line)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", 0, nil, err
+		}
+		mismatches = append(mismatches, fmt.Sprintf("candidate interpreter check failed: %v", err))
+	}
+	markerEnv := strictTargetMarkerEnvironment(plan.target, probedEnv)
+	recordDigest, distCount, installMismatches := verifyInstalledCandidate(venvDir, plan.input, plan.target, markerEnv, plan.lockedWheels)
+	mismatches = append(mismatches, installMismatches...)
+	candidateDigest := computeCandidateDigest(plan.input, plan.lockSHA, plan.selectedSource.Key, plan.selectedSource.SimpleURL, plan.lockedWheels, recordDigest)
+	if expectedDigest != "" && candidateDigest != strings.TrimSpace(expectedDigest) {
+		mismatches = append(mismatches, fmt.Sprintf("candidate digest %s mismatches expected %s", candidateDigest, expectedDigest))
+	}
+	return candidateDigest, distCount, mismatches, nil
+}
+
+// verifyLockForInput 核验原生 uv.lock 是否严格满足目标 Python、平台、SDK、源与撤包排除约束。
+func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarget, allowedSources []SolverSource) ([]LockedWheelRecord, error) {
+	if len(lockBytes) == 0 || len(lockBytes) > maxUVLockFileBytes {
+		return nil, errors.New("lockfile is empty or exceeds size limit")
+	}
+	var doc lockDocument
+	if _, err := toml.Decode(string(lockBytes), &doc); err != nil {
+		return nil, fmt.Errorf("parse lockfile: %w", err)
+	}
+	pyVer, goos, goarch := target.pyVer, target.goos, target.goarch
+	if strings.TrimSpace(doc.RequiresPython) != "" {
+		if err := requirementMatches(pyVer, doc.RequiresPython); err != nil {
+			return nil, fmt.Errorf("target python %s incompatible with lock requires-python %q: %w", pyVer, doc.RequiresPython, err)
+		}
+	}
+
+	root, index, err := indexLockPackages(&doc)
+	if err != nil {
+		return nil, fmt.Errorf("lockfile %w", err)
+	}
+
+	walker := newLockWalker(index, targetMarkerEnvironment(pyVer, goos, goarch))
+	walker.visit(root, "", root.Dependencies)
+	if len(walker.missing) > 0 {
+		return nil, fmt.Errorf("lockfile missing exact dependency %s", strings.Join(walker.missing, ", "))
+	}
+
+	reachedList := walker.reachedPackages()
+	var corePkg *lockPackage
+	for _, entry := range reachedList {
+		if normalizePackageName(entry.Name) == coreDistributionName {
+			corePkg = entry
+			break
+		}
+	}
+	if corePkg == nil || !samePEP440Version(corePkg.Version, input.Target.SDKVersion) {
+		return nil, fmt.Errorf("lockfile %s version mismatches target sdk %q", coreDistributionName, input.Target.SDKVersion)
+	}
+
+	excluded := make(map[string]map[string]struct{}, len(input.ExcludedVersions))
+	for pkg, vers := range input.ExcludedVersions {
+		canon := normalizePackageName(pkg)
+		if excluded[canon] == nil {
+			excluded[canon] = make(map[string]struct{}, len(vers))
+		}
+		for _, v := range vers {
+			excluded[canon][strings.TrimSpace(v)] = struct{}{}
+		}
+	}
+	pinnedSDK := make(map[string]struct{}, len(input.SDKPinnedPackages))
+	for _, pkg := range input.SDKPinnedPackages {
+		if canon := normalizePackageName(pkg); canon != "" {
+			pinnedSDK[canon] = struct{}{}
+		}
+	}
+	allowedRegistries := make(map[string]struct{}, len(allowedSources))
+	for _, src := range allowedSources {
+		if base := normalizeIndexBase(src.SimpleURL); base != "" {
+			allowedRegistries[base] = struct{}{}
+		}
+	}
+
+	reachedCanonical := make(map[string]struct{}, len(reachedList))
+	wheels := make([]LockedWheelRecord, 0, len(reachedList))
+	for _, entry := range reachedList {
+		canon := normalizePackageName(entry.Name)
+		reachedCanonical[canon] = struct{}{}
+		if blocked, ok := excluded[canon]; ok {
+			if _, hit := blocked[strings.TrimSpace(entry.Version)]; hit {
+				return nil, fmt.Errorf("locked package %s==%s is excluded", entry.Name, entry.Version)
+			}
+		}
+		if _, pinned := pinnedSDK[canon]; pinned {
+			hasCoreDep := false
+			for _, dep := range entry.Dependencies {
+				if normalizePackageName(dep.Name) == coreDistributionName {
+					hasCoreDep = true
+					break
+				}
+			}
+			if !hasCoreDep {
+				return nil, fmt.Errorf("sdk-pinned package %s missing dependency on %s", entry.Name, coreDistributionName)
+			}
+		}
+		registry, isRegistry := entry.Source["registry"]
+		if !isRegistry {
+			continue
+		}
+		if len(allowedRegistries) > 0 {
+			if _, ok := allowedRegistries[normalizeIndexBase(registry)]; !ok {
+				return nil, fmt.Errorf("package %s registry %q is not in allowed sources", entry.Name, registry)
+			}
+		}
+		_, isPinnedPlugin := pinnedSDK[canon]
+		wheel, err := selectLockedArtifactRecord(entry, pyVer, goos, goarch, registry, isPinnedPlugin)
+		if err != nil {
+			return nil, err
+		}
+		wheels = append(wheels, wheel)
+	}
+	for reqPkg := range pinnedSDK {
+		if _, ok := reachedCanonical[reqPkg]; !ok {
+			return nil, fmt.Errorf("sdk-pinned package %s missing from lockfile", reqPkg)
+		}
+	}
+	return wheels, nil
+}
+
+// validateEvidenceForInput 统一核对 evidence.json 与本轮 solver-input.json 及 native.uv.lock 的一致性，
+// 供 Prepare 与 Verify 共用，防止输入变更或证据漂移后沿用旧锁。
+func validateEvidenceForInput(evidence SolveEvidence, input SolverInput, actualLockSHA string, offline bool) []string {
+	var mismatches []string
+	if evidence.Outcome != "solved" {
+		mismatches = append(mismatches, fmt.Sprintf("evidence outcome %q is not solved", evidence.Outcome))
+	}
+	if evidence.LockSHA256 != actualLockSHA {
+		mismatches = append(mismatches, fmt.Sprintf("native.uv.lock sha256 %s mismatches evidence %s", actualLockSHA, evidence.LockSHA256))
+	}
+	wantInputDigest := input.Digest()
+	if evidence.SolverInputDigest == "" || evidence.SolverInputDigest != wantInputDigest {
+		mismatches = append(mismatches, fmt.Sprintf("solver-input digest %s mismatches evidence %s", wantInputDigest, evidence.SolverInputDigest))
+	}
+	if !offline && len(input.Sources) > 0 && !sourceAllowedByInput(evidence.SelectedSource, evidence.SelectedIndexURL, input.Sources) {
+		mismatches = append(mismatches, fmt.Sprintf("evidence source %q (%s) is not allowed by current solver input", evidence.SelectedSource, evidence.SelectedIndexURL))
+	}
+	return mismatches
+}
+
+// selectLockedArtifactRecord 为锁内包选择并核验目标平台制品：
+// 维护范围内插件（requireWheel=true）必须命中兼容发布 wheel；宿主/传递依赖（如 pyautogui==0.9.54）优先选 wheel，无 wheel 时允许校验后的 sdist。
+func selectLockedArtifactRecord(entry *lockPackage, pyVer PythonVersion, goos, goarch, registry string, requireWheel bool) (LockedWheelRecord, error) {
+	bestScore := 0
+	var best *lockArtifactEntry
+	kind := "wheel"
+	for i := range entry.Wheels {
+		w := &entry.Wheels[i]
+		if score := wheelScoreFor(artifactFileName(w.URL), pyVer, wheelTarget{goos: goos, goarch: goarch}); score > bestScore {
+			bestScore, best = score, w
+		}
+	}
+	if best == nil {
+		if requireWheel {
+			return LockedWheelRecord{}, fmt.Errorf("sdk-pinned package %s==%s has no compatible wheel for %s/%s python %s", entry.Name, entry.Version, goos, goarch, pyVer)
+		}
+		if entry.Sdist == nil || strings.TrimSpace(entry.Sdist.URL) == "" {
+			return LockedWheelRecord{}, fmt.Errorf("package %s==%s has no compatible wheel or sdist for %s/%s python %s", entry.Name, entry.Version, goos, goarch, pyVer)
+		}
+		best = entry.Sdist
+		kind = "sdist"
+	}
+	parsed, err := url.Parse(strings.TrimSpace(best.URL))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return LockedWheelRecord{}, fmt.Errorf("package %s %s url %q is invalid", entry.Name, kind, best.URL)
+	}
+	digest, ok := strings.CutPrefix(strings.TrimSpace(best.Hash), "sha256:")
+	if !ok || len(digest) != 64 {
+		return LockedWheelRecord{}, fmt.Errorf("package %s %s %q missing sha256", entry.Name, kind, best.URL)
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		return LockedWheelRecord{}, fmt.Errorf("package %s %s %q invalid sha256", entry.Name, kind, best.URL)
+	}
+	if best.Size < 0 {
+		return LockedWheelRecord{}, fmt.Errorf("package %s %s %q has negative size", entry.Name, kind, best.URL)
+	}
+	return LockedWheelRecord{
+		Package:      normalizePackageName(entry.Name),
+		Version:      strings.TrimSpace(entry.Version),
+		ArtifactKind: kind,
+		Filename:     artifactFileName(best.URL),
+		URL:          strings.TrimSpace(best.URL),
+		SHA256:       strings.ToLower(digest),
+		Size:         best.Size,
+		Registry:     normalizeIndexBase(registry),
+	}, nil
+}
+
+var pythonVersionAssignPattern = regexp.MustCompile(
+	`^__version__(?:\s*:\s*[^=]+)?\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')\s*(?:#.*)?$`,
+)
+
+func parseCoreVersionPy(raw []byte) (string, error) {
+	text := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
+	var found string
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimRight(rawLine, " \t\r")
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+			continue
+		}
+		match := pythonVersionAssignPattern.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		version := match[1]
+		if version == "" {
+			version = match[2]
+		}
+		if found != "" {
+			return "", errors.New("multiple __version__ assignments in auto_mas_core/_version.py")
+		}
+		found = strings.TrimSpace(version)
+	}
+	if found == "" {
+		return "", errors.New("missing __version__ assignment in auto_mas_core/_version.py")
+	}
+	if _, err := parsePEP440(found); err != nil {
+		return "", fmt.Errorf("invalid __version__ in auto_mas_core/_version.py: %w", err)
+	}
+	return found, nil
+}
+
+func verifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expectedSDK string) error {
+	resolved, err := resolveManagedPath(layout, stagedDir)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(resolved)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("staged source path is not a regular managed directory")
+	}
+	repo, err := git.PlainOpen(resolved)
+	if err != nil {
+		return fmt.Errorf("open staged source git repo: %w", err)
+	}
+	head, err := repo.Head()
+	if err != nil {
+		return fmt.Errorf("read staged source HEAD: %w", err)
+	}
+	if !strings.EqualFold(head.Hash().String(), strings.TrimSpace(expectedCommit)) {
+		return fmt.Errorf("staged source commit %q mismatches target %q", head.Hash().String(), expectedCommit)
+	}
+	versionPath := filepath.Join(resolved, "plugins", "auto_mas_core", "src", "auto_mas_core", "_version.py")
+	raw, err := readManagedRegularFile(versionPath, maxPyProjectFileBytes)
+	if err != nil {
+		return fmt.Errorf("read staged source auto_mas_core/_version.py: %w", err)
+	}
+	actualSDK, err := parseCoreVersionPy(raw)
+	if err != nil {
+		return fmt.Errorf("parse staged source auto_mas_core/_version.py: %w", err)
+	}
+	if !samePEP440Version(actualSDK, expectedSDK) {
+		return fmt.Errorf("staged source sdk %q mismatches target %q", actualSDK, expectedSDK)
+	}
+	return nil
+}
+
+func resolveManagedPath(layout *config.Layout, rawPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || containsNUL(trimmed) {
+		return "", errors.New("path is empty or invalid")
+	}
+	if !filepath.IsAbs(trimmed) {
+		trimmed = filepath.Join(layout.AppRoot(), trimmed)
+	}
+	cleaned := filepath.Clean(trimmed)
+	rel, err := filepath.Rel(filepath.Clean(layout.AppRoot()), cleaned)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q is outside managed root", rawPath)
+	}
+	return cleaned, nil
+}
+
+// resolveVerifyVenvDir 校验 CandidateVerifyRequest.VenvDir：为空时返回候选 venv，
+// 非空时仅允许受管根内的 CandidateVenvDir(operationID) 或现役 layout.VenvDir()。
+func resolveVerifyVenvDir(layout *config.Layout, operationID, requested string) (string, error) {
+	candidateVenv, err := layout.CandidateVenvDir(operationID)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(requested) == "" {
+		return candidateVenv, nil
+	}
+	resolved, err := resolveManagedPath(layout, requested)
+	if err != nil {
+		return "", err
+	}
+	if !sameManagedPath(resolved, candidateVenv) && !sameManagedPath(resolved, layout.VenvDir()) {
+		return "", fmt.Errorf("venvDir %q must be candidate venv or active managed venv", requested)
+	}
+	return resolved, nil
+}
+
+func sameManagedPath(left, right string) bool {
+	a, b := filepath.Clean(left), filepath.Clean(right)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func verifyInstalledCandidate(venvDir string, input SolverInput, target resolvedTarget, markerEnv markerEnvironment, locked []LockedWheelRecord) (string, int, []string) {
+	pyVer, goos, goarch := target.pyVer, target.goos, target.goarch
+	sitePackages := filepath.Join(venvDir, "Lib", "site-packages")
+	if runtime.GOOS != "windows" {
+		sitePackages = filepath.Join(venvDir, "lib", fmt.Sprintf("python%d.%d", pyVer.Major, pyVer.Minor), "site-packages")
+	}
+	entries, err := os.ReadDir(sitePackages)
+	if err != nil {
+		return "", 0, []string{fmt.Sprintf("read candidate site-packages: %v", err)}
+	}
+
+	type distEntry struct {
+		dirName, dirPath, version string
+		requiresDist              []string
+	}
+	installed := make(map[string]distEntry)
+	var mismatches []string
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".dist-info") {
+			continue
+		}
+		fullPath := filepath.Join(sitePackages, entry.Name())
+		if info, err := os.Lstat(fullPath); err != nil || info.Mode()&os.ModeSymlink != 0 {
+			mismatches = append(mismatches, fmt.Sprintf("dist-info %s is invalid or symlink", entry.Name()))
+			continue
+		}
+		name, ver, reqs, err := parseDistMetadata(filepath.Join(fullPath, "METADATA"))
+		if err != nil {
+			mismatches = append(mismatches, fmt.Sprintf("dist-info %s metadata invalid: %v", entry.Name(), err))
+			continue
+		}
+		canon := normalizePackageName(name)
+		if _, dup := installed[canon]; dup {
+			mismatches = append(mismatches, fmt.Sprintf("duplicate dist-info for %s", canon))
+			continue
+		}
+		installed[canon] = distEntry{dirName: entry.Name(), dirPath: fullPath, version: ver, requiresDist: reqs}
+	}
+
+	pinnedSDK := make(map[string]struct{}, len(input.SDKPinnedPackages))
+	for _, pkg := range input.SDKPinnedPackages {
+		if canon := normalizePackageName(pkg); canon != "" {
+			pinnedSDK[canon] = struct{}{}
+		}
+	}
+	lockedSet := make(map[string]struct{}, len(locked))
+	recordedTopFiles := make(map[string]struct{})
+	var digestLines []string
+	for _, wheel := range locked {
+		lockedSet[wheel.Package] = struct{}{}
+		dist, ok := installed[wheel.Package]
+		if !ok {
+			mismatches = append(mismatches, fmt.Sprintf("installed package %s==%s missing", wheel.Package, wheel.Version))
+			continue
+		}
+		if dist.version != wheel.Version && !samePEP440Version(dist.version, wheel.Version) {
+			mismatches = append(mismatches, fmt.Sprintf("installed %s version %q mismatches locked %q", wheel.Package, dist.version, wheel.Version))
+		}
+		if err := verifyWheelTags(filepath.Join(dist.dirPath, "WHEEL"), pyVer, goos, goarch); err != nil {
+			mismatches = append(mismatches, fmt.Sprintf("package %s wheel tags incompatible: %v", wheel.Package, err))
+		}
+		if _, pinned := pinnedSDK[wheel.Package]; pinned && !requiresExactSDK(dist.requiresDist, input.Target.SDKVersion, markerEnv) {
+			mismatches = append(mismatches, fmt.Sprintf("package %s METADATA does not pin %s==%s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
+		}
+		lines, topFiles, recErrs := verifyDistRecord(venvDir, sitePackages, dist.dirName, filepath.Join(dist.dirPath, "RECORD"))
+		mismatches = append(mismatches, recErrs...)
+		for _, top := range topFiles {
+			recordedTopFiles[top] = struct{}{}
+		}
+		for _, line := range lines {
+			digestLines = append(digestLines, wheel.Package+"|"+line)
+		}
+	}
+	// 拒绝 site-packages 中残留或注入的未锁定发行包。
+	extraNames := make([]string, 0)
+	for canon := range installed {
+		if _, ok := lockedSet[canon]; !ok {
+			extraNames = append(extraNames, canon)
+		}
+	}
+	sort.Strings(extraNames)
+	for _, extra := range extraNames {
+		mismatches = append(mismatches, fmt.Sprintf("unexpected unlocked package %s installed in candidate venv", extra))
+	}
+	// 拦截 site-packages 顶层未登记在任何已锁定包 RECORD 中的 Python 自动执行注入文件（.pth / sitecustomize.py / usercustomize.py）。
+	// uv 创建 venv 时自带的 _virtualenv.pth 仅在内容严格等于 "import _virtualenv" 且为普通文件时放行，
+	// 并将其与配套 _virtualenv.py 的哈希纳入候选摘要，防止安装后被篡改。
+	for _, entry := range entries {
+		lower := strings.ToLower(entry.Name())
+		if !strings.HasSuffix(lower, ".pth") && lower != "sitecustomize.py" && lower != "usercustomize.py" {
+			continue
+		}
+		if _, ok := recordedTopFiles[lower]; ok {
+			continue
+		}
+		if lower == "_virtualenv.pth" {
+			pthPath := filepath.Join(sitePackages, entry.Name())
+			pthInfo, statErr := os.Lstat(pthPath)
+			pthRaw, readErr := readManagedRegularFile(pthPath, 4096)
+			if statErr == nil && pthInfo.Mode().IsRegular() && pthInfo.Mode()&os.ModeSymlink == 0 &&
+				readErr == nil && strings.TrimSpace(string(pthRaw)) == "import _virtualenv" {
+				if h, n, err := hashFileBase64URL(pthPath); err == nil {
+					digestLines = append(digestLines, fmt.Sprintf("venv-hook|%s|%s|%d", lower, h, n))
+				}
+				pyPath := filepath.Join(sitePackages, "_virtualenv.py")
+				if pyInfo, pyErr := os.Lstat(pyPath); pyErr == nil {
+					if !pyInfo.Mode().IsRegular() || pyInfo.Mode()&os.ModeSymlink != 0 {
+						mismatches = append(mismatches, "site-packages _virtualenv.py is not a regular file")
+					} else if h, n, err := hashFileBase64URL(pyPath); err == nil {
+						digestLines = append(digestLines, fmt.Sprintf("venv-hook|_virtualenv.py|%s|%d", h, n))
+					} else {
+						mismatches = append(mismatches, fmt.Sprintf("hash site-packages _virtualenv.py: %v", err))
+					}
+				}
+				continue
+			}
+		}
+		mismatches = append(mismatches, fmt.Sprintf("unexpected unrecorded site-packages startup file %q", entry.Name()))
+	}
+
+	sort.Strings(digestLines)
+	h := sha256.New()
+	for _, line := range digestLines {
+		_, _ = io.WriteString(h, line+"\n")
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), len(installed), mismatches
+}
+
+func parseDistMetadata(path string) (name, version string, requiresDist []string, err error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", "", nil, err
+	}
+	defer func() { _ = file.Close() }()
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			break
+		}
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "name":
+			if name == "" {
+				name = strings.TrimSpace(v)
+			}
+		case "version":
+			if version == "" {
+				version = strings.TrimSpace(v)
+			}
+		case "requires-dist":
+			requiresDist = append(requiresDist, strings.TrimSpace(v))
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", "", nil, err
+	}
+	if name == "" || version == "" {
+		return "", "", nil, errors.New("missing Name or Version")
+	}
+	return name, version, requiresDist, nil
+}
+
+func verifyWheelTags(path string, pyVer PythonVersion, goos, goarch string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	var tags []string
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			break
+		}
+		if k, v, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "Tag") {
+			tags = append(tags, strings.TrimSpace(v))
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	for _, tag := range tags {
+		if wheelScoreFor("pkg-0-"+tag+".whl", pyVer, wheelTarget{goos: goos, goarch: goarch}) > 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("no WHEEL tag in %v matches %s/%s python %s", tags, goos, goarch, pyVer)
+}
+
+// strictTargetMarkerEnvironment 构造候选核验使用的严格 marker 环境：
+// 绝不沿用进度估算环境里写死的 Windows platform_release/platform_version，
+// 仅在候选解释器探针返回真实值时填入；缺失真实值时删除对应键以失败关闭。
+func strictTargetMarkerEnvironment(target resolvedTarget, probedEnv map[string]string) markerEnvironment {
+	env := targetMarkerEnvironment(target.pyVer, target.goos, target.goarch)
+	delete(env.values, "platform_release")
+	delete(env.values, "platform_version")
+	for _, key := range []string{"platform_release", "platform_version"} {
+		if val := strings.TrimSpace(probedEnv[key]); val != "" {
+			env.values[key] = val
+		}
+	}
+	return env
+}
+
+func requiresExactSDK(requiresDist []string, sdkVersion string, env markerEnvironment) bool {
+	targetVer, err := parsePEP440(sdkVersion)
+	if err != nil {
+		return false
+	}
+	for _, raw := range requiresDist {
+		reqPart, markerPart, hasMarker := strings.Cut(raw, ";")
+		reqPart = strings.TrimSpace(reqPart)
+		splitAt := strings.IndexAny(reqPart, " \t<>!=~([@")
+		if splitAt <= 0 || normalizePackageName(reqPart[:splitAt]) != coreDistributionName {
+			continue
+		}
+		rest := strings.TrimSpace(reqPart[splitAt:])
+		if strings.HasPrefix(rest, "[") {
+			closeIdx := strings.IndexByte(rest, ']')
+			if closeIdx < 0 {
+				continue
+			}
+			rest = strings.TrimSpace(rest[closeIdx+1:])
+		}
+		if strings.HasPrefix(rest, "@") {
+			continue
+		}
+		if strings.HasPrefix(rest, "(") {
+			if !strings.HasSuffix(rest, ")") {
+				continue
+			}
+			rest = strings.TrimSpace(rest[1 : len(rest)-1])
+		}
+		if hasMarker {
+			marker := strings.TrimSpace(markerPart)
+			if marker != "" && !markerAppliesUnconditionallyToTarget(marker, env) {
+				continue
+			}
+		}
+		if specifierPinsExactSDK(rest, targetVer, strings.TrimSpace(sdkVersion)) {
+			return true
+		}
+	}
+	return false
+}
+
+// specifierPinsExactSDK 按 PEP 440 版本说明符规范核验所有逗号分隔子句：
+// 必须至少有一条精确锁定子句（==V 或 ===V，非通配），且其余全部子句（含 !=V.*、有序比较、~=）均不得排除目标 SDK。
+func specifierPinsExactSDK(specifier string, target pep440Version, rawSDK string) bool {
+	compact := strings.ReplaceAll(strings.ReplaceAll(specifier, " ", ""), "\t", "")
+	if compact == "" {
+		return false
+	}
+	hasExactPin := false
+	for _, clause := range strings.Split(compact, ",") {
+		if clause == "" {
+			return false
+		}
+		switch {
+		case strings.HasPrefix(clause, "==="):
+			if clause[3:] != rawSDK {
+				return false
+			}
+			hasExactPin = true
+		case strings.HasPrefix(clause, "=="):
+			v := clause[2:]
+			if prefixRaw, wildcard := strings.CutSuffix(v, ".*"); wildcard {
+				prefix, err := parsePEP440(prefixRaw)
+				if err != nil || len(prefix.local) > 0 || !target.matchesPrefix(prefix) {
+					return false
+				}
+			} else {
+				spec, err := parsePEP440(v)
+				if err != nil || !target.matchesExact(spec) {
+					return false
+				}
+				hasExactPin = true
+			}
+		case strings.HasPrefix(clause, "!="):
+			v := clause[2:]
+			if prefixRaw, wildcard := strings.CutSuffix(v, ".*"); wildcard {
+				prefix, err := parsePEP440(prefixRaw)
+				if err != nil || len(prefix.local) > 0 || target.matchesPrefix(prefix) {
+					return false
+				}
+			} else {
+				spec, err := parsePEP440(v)
+				if err != nil || target.matchesExact(spec) {
+					return false
+				}
+			}
+		case strings.HasPrefix(clause, "~="):
+			spec, err := parsePEP440(clause[2:])
+			if err != nil || len(spec.release) < 2 || len(spec.local) > 0 {
+				return false
+			}
+			if !matchesOrderedClause(target, ">=", spec) {
+				return false
+			}
+			prefix := pep440Version{epoch: spec.epoch, release: spec.release[:len(spec.release)-1]}
+			if !target.matchesPrefix(prefix) {
+				return false
+			}
+		case strings.HasPrefix(clause, "<="):
+			spec, err := parsePEP440(clause[2:])
+			if err != nil || len(spec.local) > 0 || !matchesOrderedClause(target, "<=", spec) {
+				return false
+			}
+		case strings.HasPrefix(clause, ">="):
+			spec, err := parsePEP440(clause[2:])
+			if err != nil || len(spec.local) > 0 || !matchesOrderedClause(target, ">=", spec) {
+				return false
+			}
+		case strings.HasPrefix(clause, "<"):
+			spec, err := parsePEP440(clause[1:])
+			if err != nil || len(spec.local) > 0 || !matchesOrderedClause(target, "<", spec) {
+				return false
+			}
+		case strings.HasPrefix(clause, ">"):
+			spec, err := parsePEP440(clause[1:])
+			if err != nil || len(spec.local) > 0 || !matchesOrderedClause(target, ">", spec) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return hasExactPin
+}
+
+// matchesOrderedClause 实现 PEP 440 有序比较（<=、>=、<、>），包含 <V 排除 V 的预发布、>V 排除 V 的后发布规则。
+func matchesOrderedClause(candidate pep440Version, op string, spec pep440Version) bool {
+	pub := candidate
+	pub.local = nil
+	cmp := pub.compare(spec)
+	switch op {
+	case "<=":
+		return cmp <= 0
+	case ">=":
+		return cmp >= 0
+	case "<":
+		if cmp >= 0 {
+			return false
+		}
+		// PEP 440: <V 不得匹配同发布号上的 pre-release（除非 V 自身是 pre/dev 版本）。
+		if spec.preKind == "" && !spec.hasDev && !spec.hasPost &&
+			(pub.preKind != "" || pub.hasDev) &&
+			pub.epoch == spec.epoch && pub.compareRelease(spec) == 0 {
+			return false
+		}
+		return true
+	case ">":
+		if cmp <= 0 {
+			return false
+		}
+		// PEP 440: >V 不得匹配同发布号上的 post-release（除非 V 自身是 post 版本）。
+		if !spec.hasPost && pub.hasPost &&
+			pub.epoch == spec.epoch && pub.compareRelease(spec) == 0 &&
+			pub.preKind == spec.preKind && pub.preNum == spec.preNum &&
+			pub.hasDev == spec.hasDev && pub.devNum == spec.devNum {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// markerAppliesUnconditionallyToTarget 拒绝带 extra 变量、无法求值或不匹配目标平台的 marker。
+func markerAppliesUnconditionallyToTarget(marker string, env markerEnvironment) bool {
+	tokens, err := tokenizeMarker(marker)
+	if err != nil {
+		return false
+	}
+	for _, tok := range tokens {
+		if tok.kind == markerTokenIdentifier && tok.value == "extra" {
+			return false
+		}
+	}
+	reachable, err := evaluateMarker(marker, env)
+	return err == nil && reachable
+}
+
+func verifyDistRecord(venvDir, sitePackages, distInfoDirName, recordPath string) ([]string, []string, []string) {
+	file, err := os.Open(recordPath)
+	if err != nil {
+		return nil, nil, []string{fmt.Sprintf("open %s/RECORD: %v", distInfoDirName, err)}
+	}
+	defer func() { _ = file.Close() }()
+	reader := csv.NewReader(file)
+	reader.FieldsPerRecord = 3
+	rows, err := reader.ReadAll()
+	if err != nil || len(rows) == 0 {
+		return nil, nil, []string{fmt.Sprintf("invalid or empty %s/RECORD", distInfoDirName)}
+	}
+	var digestLines, topFiles, mismatches []string
+	venvClean := filepath.Clean(venvDir)
+	recordSelf := filepath.ToSlash(filepath.Join(distInfoDirName, "RECORD"))
+	for i, row := range rows {
+		rawRel := strings.TrimSpace(row[0])
+		relSlash := filepath.ToSlash(rawRel)
+		if relSlash == "" || strings.HasPrefix(relSlash, "/") || strings.Contains(relSlash, "\x00") || filepath.IsAbs(rawRel) || filepath.VolumeName(rawRel) != "" {
+			mismatches = append(mismatches, fmt.Sprintf("%s/RECORD row %d invalid path %q", distInfoDirName, i+1, row[0]))
+			continue
+		}
+		// PEP 376 允许 console_scripts 等条目以相对上级路径落在 venv/Scripts 或 venv/bin，
+		// 解析后的真实落点必须严格位于候选 venv 内，严禁逃逸。
+		target := filepath.Clean(filepath.Join(sitePackages, filepath.FromSlash(relSlash)))
+		venvRel, relErr := filepath.Rel(venvClean, target)
+		if relErr != nil || venvRel == "." || venvRel == ".." || strings.HasPrefix(venvRel, ".."+string(os.PathSeparator)) || filepath.IsAbs(venvRel) {
+			mismatches = append(mismatches, fmt.Sprintf("%s/RECORD row %d path escapes candidate venv %q", distInfoDirName, i+1, row[0]))
+			continue
+		}
+		if strings.EqualFold(relSlash, recordSelf) || strings.HasSuffix(strings.ToLower(relSlash), ".pyc") {
+			continue
+		}
+		wantHash, ok := strings.CutPrefix(strings.TrimSpace(row[1]), "sha256=")
+		wantSize, sizeErr := strconv.ParseInt(strings.TrimSpace(row[2]), 10, 64)
+		if !ok || wantHash == "" || sizeErr != nil || wantSize < 0 {
+			mismatches = append(mismatches, fmt.Sprintf("%s/RECORD entry %q missing valid sha256/size", distInfoDirName, relSlash))
+			continue
+		}
+		info, err := os.Lstat(target)
+		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			mismatches = append(mismatches, fmt.Sprintf("installed file %q missing or not regular", relSlash))
+			continue
+		}
+		gotHash, gotSize, err := hashFileBase64URL(target)
+		if err != nil || gotSize != wantSize || gotHash != wantHash {
+			mismatches = append(mismatches, fmt.Sprintf("installed file %q integrity mismatch", relSlash))
+			continue
+		}
+		if siteRel, err := filepath.Rel(filepath.Clean(sitePackages), target); err == nil && !strings.ContainsRune(filepath.ToSlash(siteRel), '/') && siteRel != "." && siteRel != ".." {
+			topFiles = append(topFiles, strings.ToLower(siteRel))
+		}
+		digestLines = append(digestLines, fmt.Sprintf("%s|%s|%d", filepath.ToSlash(venvRel), gotHash, gotSize))
+	}
+	return digestLines, topFiles, mismatches
+}
+
+func hashFileBase64URL(path string) (string, int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() { _ = file.Close() }()
+	h := sha256.New()
+	n, err := io.Copy(h, file)
+	if err != nil {
+		return "", 0, err
+	}
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func sourceAllowedByInput(selectedKey, selectedIndexURL string, allowed []SolverSource) bool {
+	want := normalizeIndexBase(selectedIndexURL)
+	for _, src := range allowed {
+		if src.Key == selectedKey && normalizeIndexBase(src.SimpleURL) == want {
+			return true
+		}
+	}
+	return false
+}
+
+const candidateProbeEnvPrefix = "MAS_PROBE_ENV="
+
+func (s *CandidateService) verifyCandidateInterpreter(ctx context.Context, venvDir, pythonVersion string, target resolvedTarget, line LineFunc) (map[string]string, error) {
+	wantSysPlatform := "linux"
+	if target.goos == "windows" {
+		wantSysPlatform = "win32"
+	}
+	venvInfo, err := os.Lstat(venvDir)
+	if err != nil || !venvInfo.IsDir() || venvInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("candidate venv directory missing or invalid")
+	}
+	info, err := os.Lstat(filepath.Join(venvDir, "pyvenv.cfg"))
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("candidate pyvenv.cfg missing or invalid")
+	}
+	pythonExe := config.PythonExecutableInVenv(venvDir)
+	exeInfo, err := os.Lstat(pythonExe)
+	if err != nil || exeInfo.IsDir() || (runtime.GOOS == "windows" && !exeInfo.Mode().IsRegular()) {
+		return nil, errors.New("candidate python executable missing or invalid")
+	}
+	if runtime.GOOS != "windows" && exeInfo.Mode()&os.ModeSymlink != 0 {
+		if err := verifyPOSIXInterpreterSymlink(s.layout.PythonDir(), pythonExe); err != nil {
+			return nil, err
+		}
+	}
+	// 同时核验候选解释器真实 Python 精确版本、OS 平台（sys.platform）与 CPU 架构（platform.machine），
+	// 并回传真实 platform_release / platform_version 供 marker 求值，防止沿用写死值判反。
+	const probeScript = "import json, platform, sys; " +
+		"ver = '.'.join(map(str, sys.version_info[:3])); " +
+		"m = platform.machine().lower(); " +
+		"arch = 'amd64' if m in ('amd64', 'x86_64', 'x64') else ('arm64' if m in ('arm64', 'aarch64') else m); " +
+		"sys.exit(1) if not (ver == sys.argv[1] and sys.platform == sys.argv[2] and arch == sys.argv[3]) else " +
+		"print('MAS_PROBE_ENV=' + json.dumps({'platform_release': platform.release(), 'platform_version': platform.version()}))"
+	res, err := s.runner.Run(ctx, []string{
+		"run", "--no-project", "--no-python-downloads", "--python", pythonExe,
+		pythonExe, "-I", "-S", "-c", probeScript,
+		pythonVersion, wantSysPlatform, target.goarch,
+	}, withOfflineUV(RunOptions{
+		Stage:            protocol.StageCandidateVerify,
+		ProjectDir:       venvDir,
+		ProjectEnvDir:    venvDir,
+		PythonInstallDir: s.layout.PythonDir(),
+		CacheDir:         s.layout.UVCacheDir(),
+		PythonVersion:    pythonVersion,
+		Line:             line,
+	}))
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("candidate python version/platform probe exited with %d", res.ExitCode)
+	}
+	return parseCandidateProbeEnv(res.Stdout), nil
+}
+
+func parseCandidateProbeEnv(stdout string) map[string]string {
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		payload, ok := strings.CutPrefix(line, candidateProbeEnvPrefix)
+		if !ok {
+			continue
+		}
+		var parsed map[string]string
+		if err := json.Unmarshal([]byte(payload), &parsed); err == nil {
+			return parsed
+		}
+	}
+	return nil
+}
+
+// verifyPOSIXInterpreterSymlink 在 POSIX 平台校验受管 PythonDir 自身非软链，且 venv 解释器软链最终落点
+// 位于受管 PythonDir 内并为普通文件，防止软链指向系统或其他非受管解释器。
+func verifyPOSIXInterpreterSymlink(pythonDir, pythonExe string) error {
+	pyDirInfo, err := os.Lstat(pythonDir)
+	if err != nil || !pyDirInfo.IsDir() || pyDirInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("managed python dir missing or invalid")
+	}
+	resolvedExe, err := filepath.EvalSymlinks(pythonExe)
+	if err != nil {
+		return fmt.Errorf("resolve candidate python symlink: %w", err)
+	}
+	targetInfo, err := os.Stat(resolvedExe)
+	if err != nil || !targetInfo.Mode().IsRegular() {
+		return errors.New("candidate python symlink target is not a regular file")
+	}
+	resolvedPythonDir, err := filepath.EvalSymlinks(pythonDir)
+	if err != nil {
+		return fmt.Errorf("resolve managed python dir: %w", err)
+	}
+	rel, err := filepath.Rel(filepath.Clean(resolvedPythonDir), filepath.Clean(resolvedExe))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("candidate python symlink target %q escapes managed python dir", resolvedExe)
+	}
+	return nil
+}

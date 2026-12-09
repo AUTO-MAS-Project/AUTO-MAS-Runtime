@@ -283,6 +283,7 @@ func TestPlanLock_DarwinUnresolvedSelection(t *testing.T) {
 		name, marker, wheels, extra string
 	}{
 		{name: "unknown marker", marker: `, marker = "platform_release >= '24'"`},
+		{name: "missing exact revision", marker: `, version = "2"`},
 		{name: "duplicate revision", extra: "[[package]]\nname = \"fixture\"\nversion = \"2\""},
 		{name: "no matching artifact", wheels: `
     { url = "https://files.pythonhosted.org/packages/fixture-1-py3-none-macosx_26_0_arm64.whl", hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", size = 200 },

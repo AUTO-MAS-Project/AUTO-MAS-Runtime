@@ -51,6 +51,22 @@ func inspectManagedFile(ctx context.Context, layout *config.Layout, path string)
 	return FileInspection{Exists: true}, nil
 }
 
+func writeManagedFile(ctx context.Context, layout *config.Layout, path string, data []byte) error {
+	_, relative, err := darwinManagedRelative(ctx, layout, path)
+	if err != nil {
+		return err
+	}
+	if relative == "." {
+		return ErrIdentityChanged
+	}
+	parent, err := openDarwinManagedDirectory(ctx, layout, filepath.Join(layout.AppRoot(), filepath.Dir(relative)))
+	if err != nil {
+		return err
+	}
+	_, err = replaceDarwin(ctx, parent, filepath.Base(relative), data, func(string) {})
+	return errors.Join(err, parent.file.Close())
+}
+
 func (d *darwinDirectory) openFile(ctx context.Context, name string, flags int, perm os.FileMode) (*os.File, DirectoryIdentity, error) {
 	if ctx == nil || name == "" || name == "." || name == ".." || filepath.Base(name) != name {
 		return nil, DirectoryIdentity{}, ErrInvalidArgument

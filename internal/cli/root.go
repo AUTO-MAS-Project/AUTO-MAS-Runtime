@@ -57,6 +57,7 @@ func newRoot(deps *deps) *cobra.Command {
 		workspaceGroup(deps),
 		environmentGroup(deps),
 		dependenciesGroup(deps),
+		candidateGroup(deps),
 		backendGroup(deps),
 		newM5RepairCommand(deps, "repair", "重验 uv、重装受管 Python，并重建 venv 与锁定依赖"),
 		cleanupCommand(deps),

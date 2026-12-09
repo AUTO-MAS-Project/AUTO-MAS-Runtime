@@ -1,9 +1,11 @@
 # AUTO-MAS Runtime
 
 AUTO-MAS Runtime 是 AUTO-MAS 的 Windows 本机运行时管理程序。它负责准备
-受管环境、同步后端仓库、管理 uv/Python 与项目依赖，并启动和监督后端进程。
+受管环境、同步后端仓库、管理 uv/Python 与项目依赖、按 [增补 3 C23](doc/契约补充-v1-增补3.md) 承接
+受管 uv 联合求解、独立候选环境准备/换入/回滚与停稳态备份复核，并启动和监督后端进程。
 
-Runtime 不代理业务 HTTP/WebSocket，不管理 Python 插件依赖，也不负责自身更新。
+Runtime 不代理业务 HTTP/WebSocket，不解读插件业务语义或市场规则，不替用户决定插件卸载、
+不修改业务配置，也不负责自身更新。
 正式发布首版只支持 Windows；实现进度以 [任务拆分](doc/任务拆分.md) 为准。
 
 
@@ -329,6 +331,7 @@ $exitCode = $LASTEXITCODE
 - [文档导航](doc/README.md)
 - [架构设计](doc/架构设计.md)：命令树、NDJSON、错误码、目录和生命周期契约
 - [协议补充 v1](doc/契约补充-v1.md)：固定端口、身份校验和 development 边界
+- [协议补充 v1 增补 3](doc/契约补充-v1-增补3.md)：插件环境联合求解、独立候选换入与跨进程交接（C23~C28）
 - [任务拆分](doc/任务拆分.md)：实现进度与任务验收项
 - [代码审查清单](doc/代码审查清单.md)
 - [AGENTS.md](AGENTS.md)：仓库开发规范

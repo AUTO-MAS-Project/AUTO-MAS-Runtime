@@ -12,7 +12,7 @@ import (
 
 func platformCommands() []string {
 	return []string{
-		"backend supervise", "bootstrap", "cleanup",
+		"backend supervise", "bootstrap", "candidate prepare", "candidate solve", "candidate verify", "cleanup",
 		"dependencies check", "dependencies rebuild", "dependencies sync",
 		"doctor", "environment check", "environment ensure", "environment repair",
 		"repair", "version", "workspace check", "workspace stage", "workspace sync",
@@ -47,7 +47,8 @@ func TestPlatformCommandError(t *testing.T) {
 			for _, command := range append(platformCommands(), "workspace check --remote", "backend supervise development") {
 				t.Run(goos+"/"+arch+"/"+command, func(t *testing.T) {
 					err := platformCommandError(goos, arch, command, protocol.StageBootstrap)
-					if goos == "windows" || goos == "linux" || command == "version" || goos == "darwin" && (arch == "arm64" || arch == "amd64") {
+					darwinSupported := goos == "darwin" && (arch == "arm64" || arch == "amd64") && !strings.HasPrefix(command, "candidate ")
+					if goos == "windows" || goos == "linux" || command == "version" || darwinSupported {
 						if err != nil {
 							t.Fatalf("got %v, want nil", err)
 						}

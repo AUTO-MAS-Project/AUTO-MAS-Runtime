@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"golang.org/x/sys/windows"
@@ -77,4 +78,73 @@ func managedFilePinSpec() openSpec {
 		options:   windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		directory: false,
 	}
+}
+
+func writeManagedFile(
+	ctx context.Context,
+	layout *config.Layout,
+	path string,
+	data []byte,
+) (returnErr error) {
+	if ctx == nil || layout == nil || path == "" {
+		return ErrInvalidArgument
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	root, err := Canonicalize(layout.AppRoot())
+	if err != nil {
+		return err
+	}
+	target, err := Canonicalize(path)
+	if err != nil {
+		return err
+	}
+	if !root.Contains(target) {
+		return outsidePathError("write-managed-file", target.String(), ErrIdentityChanged)
+	}
+	parent, err := EnsureManagedDirectory(ctx, layout, filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer func() { returnErr = errors.Join(returnErr, parent.Close()) }()
+	if _, err := InspectManagedFile(ctx, layout, path); err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(parent.Path(), ".runtime-write-*")
+	if err != nil {
+		return fmt.Errorf("create managed temporary: %w", err)
+	}
+	name := temporary.Name()
+	closed := false
+	defer func() {
+		if !closed {
+			returnErr = errors.Join(returnErr, temporary.Close())
+		}
+		if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			returnErr = errors.Join(returnErr, err)
+		}
+	}()
+	if _, err := temporary.Write(data); err != nil {
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		return err
+	}
+	err = temporary.Close()
+	closed = true
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// 父目录租约禁止路径替换；rename 替换叶子本身，不跟随其链接目标。
+	if _, err := InspectManagedFile(ctx, layout, path); err != nil {
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		return fmt.Errorf("replace managed file: %w", err)
+	}
+	return nil
 }
