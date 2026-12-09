@@ -164,13 +164,19 @@ func TestBackend_ExitCleanupHonorsPendingCancelBeforeRestart(t *testing.T) {
 	f.proc.cleanupStarted = make(chan struct{})
 	f.proc.cleanupRelease = make(chan struct{})
 	mailbox := NewControlMailbox(8)
+	req := f.request()
+	req.Control = mailbox
+	req.StartReason = "update_restart"
+	req.TimedResumeFrom = "2026-12-09T10:00:00Z"
+	req.RestoreManifest = filepath.Join(t.TempDir(), "active.json")
 	done := make(chan error, 1)
 	go func() {
-		req := f.request()
-		req.Control = mailbox
 		done <- f.supervisor().Supervise(t.Context(), req)
 	}()
 	waitFor(t, f.emitter.running)
+	if got := f.uv.options.LaunchContext; got == nil || got.StartReason != "update_restart" || got.TimedResumeFrom != req.TimedResumeFrom || got.RestoreManifest != req.RestoreManifest {
+		t.Fatalf("initial launch context = %#v, want the requested handoff", got)
+	}
 	f.proc.Exit()
 	waitFor(t, f.proc.cleanupStarted)
 	if err := mailbox.Submit(context.Background(), protocol.ControlCommand{Command: protocol.ControlCancel, CommandID: "cancel-during-exit-cleanup"}); err != nil {
@@ -1094,6 +1100,9 @@ func TestBackend_ControlledManagedUsesAppRootAndAbsoluteEntry(t *testing.T) {
 	}
 	if got, want := f.uv.options.WorkingDir, f.layout.AppRoot(); got != want {
 		t.Fatalf("managed working dir after restart = %q, want app root %q", got, want)
+	}
+	if got := f.uv.options.LaunchContext; got == nil || got.OperationID != req.OperationID || got.StartReason != "restart" || got.TimedResumeFrom != "" || got.RestoreManifest != "" {
+		t.Fatalf("restart launch context = %#v, want a one-time handoff reset", got)
 	}
 	if err := mailbox.Submit(context.Background(), protocol.ControlCommand{Command: protocol.ControlCancel, CommandID: "cancel-after-workdir-check"}); err != nil {
 		t.Fatalf("Submit(cancel) error = %v", err)

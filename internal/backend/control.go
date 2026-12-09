@@ -891,11 +891,15 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				return s.emitControlFailure(request, stateSnapshot, newError(protocol.CodeBackendExitedBeforeReady, protocol.StageBackendHealth, "后端在自动业务放行前退出", cleanup.details, nil))
 			}
 			restartUsed = true
+			restartRequest := request
+			restartRequest.StartReason = "restart"
+			restartRequest.TimedResumeFrom = ""
+			restartRequest.RestoreManifest = ""
 			stateSnapshot.set(protocol.StageBackendRestart, protocol.StateRestarting, map[string]any{})
 			if err := s.emitState(request.Emitter, protocol.StageBackendRestart, protocol.StateRestarting, "后端正在重启", map[string]any{}); err != nil {
 				return err
 			}
-			if err := s.waitRestart(ctx, request, stateSnapshot, results); err != nil {
+			if err := s.waitRestart(ctx, restartRequest, stateSnapshot, results); err != nil {
 				var interrupted *controlInterruptError
 				if errors.As(err, &interrupted) {
 					if interrupted.command.Command == protocol.ControlCancel {
@@ -917,8 +921,8 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				}
 				return s.emitControlFailure(request, stateSnapshot, newError(protocol.CodeBackendRestartFailed, protocol.StageBackendRestart, "后端重启等待失败", restartFailureDetails(restartFacts, err), err))
 			}
-			request.startupDeadline = s.deps.Clock().Add(startupWorkBudget)
-			environment, revision, err = s.awaitStartupPreflight(ctx, request, stateSnapshot, results)
+			restartRequest.startupDeadline = s.deps.Clock().Add(startupWorkBudget)
+			environment, revision, err = s.awaitStartupPreflight(ctx, restartRequest, stateSnapshot, results)
 			if err != nil {
 				var interrupted *controlInterruptError
 				if errors.As(err, &interrupted) {
@@ -948,7 +952,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				}
 				return s.emitControlFailure(request, stateSnapshot, newError(protocol.CodeBackendRestartFailed, protocol.StageBackendRestart, "后端重启前置检查失败", restartFailureDetails(restartFacts, err), err))
 			}
-			attempt, err = s.startControlAttempt(ctx, request, environment, revision, stateSnapshot, true, results)
+			attempt, err = s.startControlAttempt(ctx, restartRequest, environment, revision, stateSnapshot, true, results)
 			if err != nil {
 				var interrupted *controlInterruptError
 				if errors.As(err, &interrupted) {

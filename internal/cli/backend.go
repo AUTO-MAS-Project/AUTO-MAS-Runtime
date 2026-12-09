@@ -48,6 +48,10 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 		Short: "启动并监督后端进程",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			startReason = supervisionOption(startReason, "AUTO_MAS_START_REASON")
+			timedResumeFrom = supervisionOption(timedResumeFrom, "AUTO_MAS_TIMED_RESUME_FROM")
+			restoreManifest = supervisionOption(restoreManifest, "AUTO_MAS_RESTORE_MANIFEST")
+			operationID = supervisionOption(operationID, "AUTO_MAS_OPERATION_ID")
 			deps.exitCode = runBackendSuperviseSession(
 				deps.ctx,
 				deps,
@@ -173,7 +177,7 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 	command.Flags().StringVar(&mode, "mode", "", "后端运行模式：managed 或 development")
 	command.Flags().StringVar(&repo, "repo", "", "development 模式源码目录")
 	command.Flags().BoolVar(&reuseManagedEnvironment, "reuse-managed-environment", false, "development 模式复用 app-root 已初始化的受管虚拟环境")
-	command.Flags().StringVar(&startReason, "start-reason", "normal", "后端启动原因：normal、restart 或 update_restart")
+	command.Flags().StringVar(&startReason, "start-reason", "", "后端启动原因：normal、restart 或 update_restart")
 	command.Flags().StringVar(&timedResumeFrom, "timed-resume-from", "", "定时任务恢复基准时间（RFC3339）")
 	command.Flags().StringVar(&restoreManifest, "restore-manifest", "", "配置恢复操作记录的绝对路径")
 	command.Flags().StringVar(&operationID, "operation-id", "", "复用已有的 26 位规范 ULID 操作编号")
@@ -191,6 +195,13 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 		"受监督后端监听端口，取值 1024~65535；缺省 managed 36163、development 36164",
 	)
 	return command
+}
+
+func supervisionOption(flagValue, environmentKey string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return os.Getenv(environmentKey)
 }
 
 // parseBackendPort 校验 --port（增补 1 C12）：整数、合法范围 1024~65535，未显式给出时
