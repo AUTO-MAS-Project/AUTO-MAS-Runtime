@@ -124,6 +124,69 @@ func TestPOSIXProcess_DetachedSession(t *testing.T) {
 		t.Fatalf("detached child not alive: %v", err)
 	}
 }
+
+func TestPOSIXProcess_SetpgidHelper(t *testing.T) {
+	if os.Getenv("M11_SETPGID_HELPER") != "1" {
+		return
+	}
+	child := exec.CommandContext(context.Background(), "/bin/sleep", "60")
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println(child.Process.Pid)
+	<-time.NewTimer(time.Minute).C
+}
+
+func TestPOSIXProcess_ChangedProcessGroupStillReaped(t *testing.T) {
+	pidCh := make(chan int, 1)
+	proc, err := process.StartManaged(t.Context(), process.StartSpec{
+		Executable: os.Args[0],
+		Dir:        t.TempDir(),
+		Env:        append(os.Environ(), "M11_SETPGID_HELPER=1"),
+		Args:       []string{"-test.run=^TestPOSIXProcess_SetpgidHelper$"},
+		Sink: func(_ context.Context, r process.StreamRecord) error {
+			if pid, e := strconv.Atoi(r.Event); e == nil {
+				pidCh <- pid
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proc.Close() }()
+	var pid int
+	select {
+	case pid = <-pidCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("setpgid child readiness timed out")
+	}
+	defer func() { _ = unix.Kill(pid, unix.SIGKILL) }()
+	members, err := proc.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, member := range members {
+		if int(member.PID) == pid {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("Snapshot() = %+v, want setpgid child pid %d included", members, pid)
+	}
+	if err = proc.Terminate(1); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err = proc.WaitEmpty(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitPOSIXGone(t, pid)
+}
 func waitPOSIXGone(t *testing.T, pid int) {
 	t.Helper()
 	deadline := time.NewTimer(5 * time.Second)
