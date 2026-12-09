@@ -35,10 +35,11 @@ func (s *Service) startupInputsMatch(ctx context.Context, lease directoryLease, 
 	if err := verifySourceObject(ctx, repo, plumbing.TreeObject, tree.Hash); err != nil {
 		return false, err
 	}
-	reader, err := restoreFilesFor(gitFiles, s.layout)
+	reader, err := restoreFilesFor(ctx, gitFiles, s.layout)
 	if err != nil {
 		return false, err
 	}
+	defer func() { returnErr = errors.Join(returnErr, reader.close()) }()
 	// 旧提交可没有能力声明；已声明的不能因磁盘文件损坏而跳过业务放行。
 	res, err := tree.Tree(path.Dir(config.BackendCapabilitiesPath))
 	if err != nil {

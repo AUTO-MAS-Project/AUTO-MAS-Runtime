@@ -40,6 +40,7 @@ type sourceFileSnapshot struct {
 type sourceRestoreFiles struct {
 	read    func(context.Context, string, int64) (sourceFileSnapshot, error)
 	replace func(context.Context, sourceRestore) (filesystem.PublishResult, error)
+	close   func() error
 }
 
 func trackedSourceMatches(ctx context.Context, read func(context.Context, string, int64) (sourceFileSnapshot, error), file *object.File, path string) (bool, error) {
@@ -69,10 +70,11 @@ func (goGitRepositoryReader) Restore(ctx context.Context, layout *config.Layout,
 		return 0, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, files.close()) }()
-	sourceFiles, err := restoreFilesFor(files, layout)
+	sourceFiles, err := restoreFilesFor(ctx, files, layout)
 	if err != nil {
 		return 0, err
 	}
+	defer func() { returnErr = errors.Join(returnErr, sourceFiles.close()) }()
 	if err := verifySourceObject(ctx, repository, plumbing.CommitObject, plumbing.NewHash(commit)); err != nil {
 		return 0, err
 	}
