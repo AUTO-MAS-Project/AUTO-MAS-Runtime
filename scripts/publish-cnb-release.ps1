@@ -18,6 +18,7 @@ param(
     [string]$ExpectedCommit = "",
     [Parameter(Mandatory = $true)][string]$AssetsDir,
     [switch]$DryRun,
+    [switch]$RequireMacOSAssets,
     [int]$TagWaitSeconds = 600,
     [int]$TagPollIntervalSeconds = 10
 )
@@ -157,6 +158,24 @@ if ([string]::IsNullOrWhiteSpace($releaseName)) {
 }
 Write-Host ("GitHub release resolved: {0} asset(s), prerelease={1}" -f $githubAssets.Count, $prerelease)
 
+$sumsName = "SHA256SUMS.txt"
+$assetNames = @($githubAssets | ForEach-Object { [string]$_.name })
+# 使用 API 返回的原始文件名，避免 PowerShell 哈希表和文件系统折叠大小写。
+$hasMacOS = $RequireMacOSAssets -or @($assetNames | Where-Object { $_ -match '^auto-mas-runtime_.+_darwin_(amd64|arm64)$' }).Count -gt 0
+$isMultiPlatform = $hasMacOS -or @($assetNames | Where-Object { $_ -match '^auto-mas-runtime_.+_linux_(amd64|arm64)$' }).Count -gt 0
+if ($isMultiPlatform) {
+    $expectedBinaries = @("auto-mas-runtime-$Tag.exe")
+    $platforms = @('linux')
+    if ($hasMacOS) { $platforms += 'darwin' }
+    foreach ($os in $platforms) {
+        foreach ($arch in @('amd64','arm64')) { $expectedBinaries += "auto-mas-runtime_${Tag}_${os}_${arch}" }
+    }
+    $expectedAssets = $expectedBinaries + $sumsName
+    if ($assetNames.Count -ne $expectedAssets.Count -or @(Compare-Object -ReferenceObject $expectedAssets -DifferenceObject $assetNames -CaseSensitive).Count -ne 0) {
+        throw 'multi-platform release asset matrix is incomplete'
+    }
+}
+
 # ---------------------------------------------------------------------------
 # 第 2 步：下载全部 GitHub 资产并校验 GitHub digest。
 # ---------------------------------------------------------------------------
@@ -208,7 +227,6 @@ foreach ($asset in $githubAssets) {
 # 第 3 步：校验 SHA256SUMS.txt 覆盖目录内每个资产。
 # ---------------------------------------------------------------------------
 
-$sumsName = "SHA256SUMS.txt"
 if (-not $localFiles.ContainsKey($sumsName)) {
     throw "GitHub release $Tag does not contain $sumsName"
 }
@@ -226,10 +244,16 @@ foreach ($line in $sumsLines) {
     if ($parts.Count -ne 2) {
         throw "checksum line is malformed: $line"
     }
-    $sumsMap[$parts[1].TrimStart("*")] = $parts[0]
+    $entryName = $parts[1].TrimStart("*")
+    Assert-Sha256Hex -Value $parts[0]
+    if ($sumsMap.ContainsKey($entryName)) { throw "duplicate checksum entry: $entryName" }
+    $sumsMap[$entryName] = $parts[0]
 }
-# dry-run 下校验和文件的内容与 GitHub digest 一致才继续（用 API 的 size 佐证弱校验）。
+# 实际发布时才下载摘要清单并核对其内容。
 if (-not $DryRun) {
+    if ($isMultiPlatform -and ($sumsMap.Count -ne $expectedBinaries.Count -or @(Compare-Object -ReferenceObject $expectedBinaries -DifferenceObject @($sumsMap.Keys) -CaseSensitive).Count -ne 0)) {
+        throw 'multi-platform release checksum matrix does not match'
+    }
     foreach ($name in $localFiles.Keys) {
         if ($name -eq $sumsName) { continue }
         if (-not $sumsMap.ContainsKey($name)) {

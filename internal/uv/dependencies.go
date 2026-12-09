@@ -67,7 +67,8 @@ type DependenciesService struct {
 	// relay 非 nil 时在线同步先经回环中继（增补 2 C17）；中继起不来退回逐源轮换。
 	relay RelayFactory
 	// intel 为测速器，登记包索引探针目标并提供 Accept-Ranges 能力；可为 nil。
-	intel sourceIntel
+	intel              sourceIntel
+	validateVenvPython func(context.Context, string) error
 }
 
 // NewDependenciesService 创建主项目依赖服务。
@@ -130,12 +131,12 @@ func (s *DependenciesService) Check(
 	if err := s.validateRequest(ctx, &request); err != nil {
 		return DependenciesResult{}, err
 	}
-	if err := s.checkLockfile(ctx, request); err != nil {
-		return DependenciesResult{}, err
-	}
 	// sync --check 只校验包记录，基础解释器消失时仍可能退出 0。
 	// 显式执行 venv 内解释器，禁止项目发现与下载，避免 uv 隐式重建环境。
 	pythonExecutable := config.PythonExecutableInVenv(request.ProjectEnvDir)
+	if err := s.checkLockfile(ctx, request, pythonExecutable); err != nil {
+		return DependenciesResult{}, err
+	}
 	interpreterResult, err := s.runner.Run(ctx, []string{
 		"run", "--no-project", "--no-python-downloads", "--python", pythonExecutable,
 		pythonExecutable, "-I", "-S", "-c",
@@ -179,9 +180,22 @@ func (s *DependenciesService) Sync(
 	if err := s.validateRequest(ctx, &request); err != nil {
 		return DependenciesResult{}, err
 	}
-	if err := s.checkLockfile(ctx, request); err != nil {
+	if err := s.checkLockfile(ctx, request, ""); err != nil {
 		return DependenciesResult{}, err
 	}
+	result, err := s.syncLocked(ctx, request)
+	if err != nil {
+		return DependenciesResult{}, err
+	}
+	// uv 退出 0 后仍需确认实际解释器，以免把混装或缺失的环境标记为就绪。
+	executable := config.PythonExecutableInVenv(request.ProjectEnvDir)
+	if err := s.checkVenvInterpreter(ctx, executable, protocol.StageDependenciesSync, false); err != nil {
+		return DependenciesResult{}, err
+	}
+	return result, nil
+}
+
+func (s *DependenciesService) syncLocked(ctx context.Context, request DependenciesRequest) (DependenciesResult, error) {
 	if request.MirrorPolicy.Offline() {
 		return s.syncOffline(ctx, request)
 	}
@@ -227,7 +241,7 @@ func (s *DependenciesService) syncOffline(
 	}, nil
 }
 
-func (s *DependenciesService) checkLockfile(ctx context.Context, request DependenciesRequest) error {
+func (s *DependenciesService) checkLockfile(ctx context.Context, request DependenciesRequest, checkInterpreter string) error {
 	if err := requireRegularLockfile(s.lockfilePath(request.ProjectDir)); err != nil {
 		return err
 	}
@@ -245,6 +259,14 @@ func (s *DependenciesService) checkLockfile(ctx context.Context, request Depende
 	}
 	if _, err := toml.Decode(string(payload), &lock); err != nil {
 		return newError(protocol.CodeLockfileInvalid, protocol.StageDependenciesCheck, "项目锁文件格式损坏", map[string]any{"failureKind": "lockfile_syntax"}, err)
+	}
+	// 同步可建立缺失的解释器。已有解释器须在 uv 发现项目环境前完成校验。
+	allowMissing := checkInterpreter == ""
+	if allowMissing {
+		checkInterpreter = config.PythonExecutableInVenv(request.ProjectEnvDir)
+	}
+	if err := s.checkVenvInterpreter(ctx, checkInterpreter, protocol.StageDependenciesCheck, allowMissing); err != nil {
+		return err
 	}
 	args := []string{
 		"lock",
@@ -282,6 +304,21 @@ func (s *DependenciesService) checkLockfile(ctx context.Context, request Depende
 		)
 	}
 	return nil
+}
+
+func (s *DependenciesService) checkVenvInterpreter(ctx context.Context, executable string, stage protocol.Stage, allowMissing bool) error {
+	if s.validateVenvPython == nil {
+		return nil
+	}
+	err := s.validateVenvPython(ctx, executable)
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if allowMissing && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return newError(protocol.CodeDependencySyncFailed, stage,
+		"主项目虚拟环境的解释器不可用", map[string]any{"failureKind": "venv_interpreter_unavailable"}, err)
 }
 
 // Rebuild 通过 T2.5 删除能力重建 managed venv，不触碰源码、锁文件和用户数据。

@@ -348,7 +348,7 @@ func selectLockedArtifactRecord(entry *lockPackage, pyVer PythonVersion, goos, g
 	kind := "wheel"
 	for i := range entry.Wheels {
 		w := &entry.Wheels[i]
-		if score := wheelScoreFor(artifactFileName(w.URL), pyVer, goos, goarch); score > bestScore {
+		if score := wheelScoreFor(artifactFileName(w.URL), pyVer, wheelTarget{goos: goos, goarch: goarch}); score > bestScore {
 			bestScore, best = score, w
 		}
 	}
@@ -716,7 +716,7 @@ func verifyWheelTags(path string, pyVer PythonVersion, goos, goarch string) erro
 		return err
 	}
 	for _, tag := range tags {
-		if wheelScoreFor("pkg-0-"+tag+".whl", pyVer, goos, goarch) > 0 {
+		if wheelScoreFor("pkg-0-"+tag+".whl", pyVer, wheelTarget{goos: goos, goarch: goarch}) > 0 {
 			return nil
 		}
 	}

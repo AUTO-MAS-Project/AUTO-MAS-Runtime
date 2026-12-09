@@ -47,6 +47,13 @@ func newTelemetryRecorder(deps *deps, runtimeVersion string) telemetry.Recorder 
 	if deps == nil {
 		return nil
 	}
+	goos := deps.options.telemetryGOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos != "windows" && goos != "linux" {
+		return nil
+	}
 	config := telemetry.LoadConfig()
 	config.Offline = deps.global.mirrorPolicy.Offline()
 	if !config.Enabled || config.Offline {

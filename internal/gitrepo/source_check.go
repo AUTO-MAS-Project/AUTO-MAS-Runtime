@@ -15,19 +15,31 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 )
 
-func (s *Service) startupInputsMatch(ctx context.Context, commit string) (match bool, returnErr error) {
-	repo, tree, err := sourceTree(ctx, s.layout, commit)
+func (s *Service) startupInputsMatch(ctx context.Context, lease directoryLease, commit string) (match bool, returnErr error) {
+	repo, gitFiles, err := openGitRepository(ctx, repositoryAccess{path: s.layout.RepoDir(), lease: lease})
+	if err != nil {
+		return false, err
+	}
+	defer func() { returnErr = errors.Join(returnErr, gitFiles.close()) }()
+	if err := verifySourceObject(ctx, repo, plumbing.CommitObject, plumbing.NewHash(commit)); err != nil {
+		return false, err
+	}
+	obj, err := repo.CommitObject(plumbing.NewHash(commit))
+	if err != nil {
+		return false, err
+	}
+	tree, err := obj.Tree()
 	if err != nil {
 		return false, err
 	}
 	if err := verifySourceObject(ctx, repo, plumbing.TreeObject, tree.Hash); err != nil {
 		return false, err
 	}
-	reader, err := filesystem.NewManagedSourceReader(ctx, s.layout)
+	reader, err := restoreFilesFor(ctx, gitFiles, s.layout)
 	if err != nil {
 		return false, err
 	}
-	defer func() { returnErr = errors.Join(returnErr, reader.Close()) }()
+	defer func() { returnErr = errors.Join(returnErr, reader.close()) }()
 	// 旧提交可没有能力声明；已声明的不能因磁盘文件损坏而跳过业务放行。
 	res, err := tree.Tree(path.Dir(config.BackendCapabilitiesPath))
 	if err != nil {
@@ -49,7 +61,7 @@ func (s *Service) startupInputsMatch(ctx context.Context, commit string) (match 
 		if err != nil {
 			return false, err
 		}
-		if ok, err := trackedSourceMatches(ctx, reader.Read, file, path); !ok || err != nil {
+		if ok, err := trackedSourceMatches(ctx, reader.read, file, path); !ok || err != nil {
 			return false, err
 		}
 	}
@@ -61,7 +73,7 @@ func (s *Service) startupInputsMatch(ctx context.Context, commit string) (match 
 }
 
 // startupModulesMatch 从当前提交枚举 Python 包，覆盖包初始化、传递导入和动态导入。
-func (s *Service) startupModulesMatch(ctx context.Context, repo *git.Repository, tree *object.Tree, reader *filesystem.ManagedSourceReader, prefix string) (bool, error) {
+func (s *Service) startupModulesMatch(ctx context.Context, repo *git.Repository, tree *object.Tree, reader sourceRestoreFiles, prefix string) (bool, error) {
 	if err := verifySourceObject(ctx, repo, plumbing.TreeObject, tree.Hash); err != nil {
 		return false, err
 	}
@@ -88,7 +100,7 @@ func (s *Service) startupModulesMatch(ctx context.Context, repo *git.Repository,
 		if err != nil {
 			return false, err
 		}
-		if ok, err := trackedSourceMatches(ctx, reader.Read, file, target); !ok || err != nil {
+		if ok, err := trackedSourceMatches(ctx, reader.read, file, target); !ok || err != nil {
 			return false, err
 		}
 	}
@@ -117,7 +129,7 @@ func (s *Service) VerifyPendingSource(ctx context.Context, commit string) (dirty
 		return false, err
 	}
 	defer func() { returnErr = errors.Join(returnErr, lease.Close()) }()
-	count, err := s.reader.Restore(ctx, s.layout, commit, nil)
+	count, err := s.reader.Restore(ctx, s.layout, lease, commit, nil)
 	if err == nil && count == 0 {
 		_, err = files.RemoveTransactionIfUnchanged(ctx, mark)
 	}

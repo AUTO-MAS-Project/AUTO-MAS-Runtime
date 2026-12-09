@@ -13,11 +13,13 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"golang.org/x/text/cases"
 )
@@ -40,6 +42,13 @@ func archiveName(id string) string { return "backup/AUTO-MAS-op-" + id + ".zip" 
 
 func checkNoLinkAncestors(target string) error {
 	cur := filepath.Clean(target)
+	if runtime.GOOS == "darwin" {
+		canonical, err := filesystem.Canonicalize(cur)
+		if err != nil {
+			return err
+		}
+		cur = canonical.String()
+	}
 	for {
 		info, err := os.Lstat(cur)
 		if err != nil {

@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 )
 
@@ -488,6 +489,9 @@ func (s *ProductionEnvironment) services(
 	)
 	if err != nil {
 		return nil, err
+	}
+	dependencies.validateVenvPython = func(ctx context.Context, executable string) error {
+		return filesystem.ValidateManagedVenvPython(ctx, s.layout, executable)
 	}
 	return NewEnvironmentService(verifiedUV{path: uvExecutable}, python, dependencies)
 }

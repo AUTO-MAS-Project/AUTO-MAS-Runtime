@@ -285,6 +285,9 @@ func mismatchedTargetPlatform() string {
 // 5. 源上同版本替换 wheel 字节被真实 uv sync --frozen 拒绝并清理失败候选、保留现役环境；
 // 6. 真实 uv 确定无解分类为 DEPENDENCY_UNSOLVABLE。
 func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("candidate targets require Windows or Linux")
+	}
 	uvExe, err := exec.LookPath("uv")
 	if err != nil {
 		t.Skip("real uv not found in PATH")

@@ -44,6 +44,7 @@ type options struct {
 	mutationCoordinatorFactory   mutationCoordinatorFactory
 	backendFactory               backendFactory
 	telemetryFactory             telemetryFactory
+	telemetryGOOS                string
 }
 
 // Option 配置 Execute 的可注入测试依赖。

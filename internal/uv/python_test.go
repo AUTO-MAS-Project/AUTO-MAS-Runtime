@@ -780,7 +780,11 @@ func (f *fakeSourceIntel) SetTarget(kind mirror.Kind, target mirror.ProbeTarget)
 func (f *fakeSourceIntel) Results(mirror.Kind) []mirror.ProbeResult { return nil }
 
 func nativePythonListFixture(input string) string {
-	input = strings.ReplaceAll(input, `"os":"windows"`, `"os":"`+runtime.GOOS+`"`)
+	goos := runtime.GOOS
+	if goos == "darwin" {
+		goos = "macos"
+	}
+	input = strings.ReplaceAll(input, `"os":"windows"`, `"os":"`+goos+`"`)
 	if runtime.GOARCH == "arm64" {
 		input = strings.ReplaceAll(input, `"arch":"x86_64"`, `"arch":"aarch64"`)
 	}

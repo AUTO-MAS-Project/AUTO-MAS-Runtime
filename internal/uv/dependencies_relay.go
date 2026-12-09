@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -67,7 +68,7 @@ func WithDependenciesIntel(intel sourceIntel) DependenciesOption {
 
 // syncWithRelay 执行一次经中继的 uv sync --frozen。
 //
-// 返回 handled=false 表示中继没能启动，调用方退回 T13.4 的逐源轮换；一旦中继启动，结局就是最终结局：
+// 返回 handled=false 时调用方退回 T13.4 的逐源轮换；一旦中继启动，结局就是最终结局：
 // 换源已在中继内逐文件发生，再对外层做直连回退只会把同样的失败重来一遍。
 func (s *DependenciesService) syncWithRelay(
 	ctx context.Context,
@@ -80,6 +81,10 @@ func (s *DependenciesService) syncWithRelay(
 	}
 	plan, planErr := PlanLock(lock, parsePythonVersionLoose(request.PythonVersion))
 	if planErr != nil {
+		if runtime.GOOS == "darwin" {
+			relayLogf(request.RelayLog, "warning", "macos lock planning unavailable, falling back to per-source rotation", map[string]any{"failureKind": "lock_plan_invalid"})
+			return DependenciesResult{}, false, nil
+		}
 		relayLogf(request.RelayLog, "warning", "relay lock planning unavailable; uv retains frozen verification", map[string]any{"failureKind": "lock_plan_invalid"})
 	}
 	if planErr == nil && s.intel != nil && plan.Largest.Path != "" {

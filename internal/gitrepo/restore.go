@@ -25,33 +25,26 @@ import (
 const maxRestoredSourceBytes int64 = 64 << 20
 
 type sourceRestore struct {
-	path    string
-	payload []byte
+	path     string
+	payload  []byte
+	perm     os.FileMode
+	expected *filesystem.DirectoryIdentity
 }
 
-func sourceTree(ctx context.Context, layout *config.Layout, commit string) (*git.Repository, *object.Tree, error) {
-	if ctx == nil || layout == nil || !validCommit(commit) {
-		return nil, nil, errInvalidRepositoryRead
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	repository, err := git.PlainOpen(layout.RepoDir())
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := verifySourceObject(ctx, repository, plumbing.CommitObject, plumbing.NewHash(commit)); err != nil {
-		return nil, nil, err
-	}
-	objectCommit, err := repository.CommitObject(plumbing.NewHash(commit))
-	if err != nil {
-		return nil, nil, err
-	}
-	tree, err := objectCommit.Tree()
-	return repository, tree, err
+type sourceFileSnapshot struct {
+	data     []byte
+	identity *filesystem.DirectoryIdentity
+	exists   bool
 }
 
-func trackedSourceMatches(ctx context.Context, read func(context.Context, string, int64) ([]byte, error), file *object.File, path string) (bool, error) {
+type sourceRestoreFiles struct {
+	read    func(context.Context, string, int64) (sourceFileSnapshot, error)
+	verify  func(context.Context, string, int64) (sourceFileSnapshot, error)
+	replace func(context.Context, sourceRestore) (filesystem.PublishResult, error)
+	close   func() error
+}
+
+func trackedSourceMatches(ctx context.Context, read func(context.Context, string, int64) (sourceFileSnapshot, error), file *object.File, path string) (bool, error) {
 	if (file.Mode != filemode.Regular && file.Mode != filemode.Executable) || file.Size < 0 || file.Size > maxRestoredSourceBytes {
 		return false, errors.New("tracked source has unsupported mode or size")
 	}
@@ -62,12 +55,35 @@ func trackedSourceMatches(ctx context.Context, read func(context.Context, string
 	if err != nil {
 		return false, err
 	}
-	return int64(len(actual)) == file.Size && plumbing.ComputeHash(plumbing.BlobObject, actual) == file.Hash, nil
+	return actual.exists && int64(len(actual.data)) == file.Size && plumbing.ComputeHash(plumbing.BlobObject, actual.data) == file.Hash, nil
 }
 
-// Restore 以 Commit tree 为准核对跟踪文件。beforeWrite 为 nil 时只统计差异，不准备或写回文件。
-func (goGitRepositoryReader) Restore(ctx context.Context, layout *config.Layout, commit string, beforeWrite func() error) (int, error) {
-	repository, tree, err := sourceTree(ctx, layout, commit)
+// Restore 以 Commit tree 为准核对跟踪文件；beforeWrite 为 nil 时只统计差异，否则验证后恢复。
+func (goGitRepositoryReader) Restore(ctx context.Context, layout *config.Layout, lease directoryLease, commit string, beforeWrite func() error) (count int, returnErr error) {
+	if ctx == nil || layout == nil || !validCommit(commit) {
+		return 0, errInvalidRepositoryRead
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	repository, files, err := openGitRepository(ctx, repositoryAccess{path: layout.RepoDir(), lease: lease})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { returnErr = errors.Join(returnErr, files.close()) }()
+	sourceFiles, err := restoreFilesFor(ctx, files, layout)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { returnErr = errors.Join(returnErr, sourceFiles.close()) }()
+	if err := verifySourceObject(ctx, repository, plumbing.CommitObject, plumbing.NewHash(commit)); err != nil {
+		return 0, err
+	}
+	objectCommit, err := repository.CommitObject(plumbing.NewHash(commit))
+	if err != nil {
+		return 0, err
+	}
+	tree, err := objectCommit.Tree()
 	if err != nil {
 		return 0, err
 	}
@@ -78,12 +94,8 @@ func (goGitRepositoryReader) Restore(ctx context.Context, layout *config.Layout,
 	if err != nil {
 		return 0, err
 	}
-	reader, err := filesystem.NewManagedSourceReader(ctx, layout)
-	if err != nil {
-		return 0, err
-	}
 	var differences int
-	var pending []sourceRestore
+	pending := make([]sourceRestore, 0)
 	err = tree.Files().ForEach(func(file *object.File) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -92,13 +104,19 @@ func (goGitRepositoryReader) Restore(ctx context.Context, layout *config.Layout,
 		if _, excluded := policy.exclusions[root]; excluded {
 			return nil
 		}
+		if (file.Mode != filemode.Regular && file.Mode != filemode.Executable) || file.Size < 0 || file.Size > maxRestoredSourceBytes {
+			return errors.New("tracked source has unsupported mode or size")
+		}
 		path, err := layout.RepositoryFile(file.Name)
 		if err != nil {
 			return err
 		}
-		match, err := trackedSourceMatches(ctx, reader.Read, file, path)
-		if err != nil || match {
+		actual, err := sourceFiles.read(ctx, path, file.Size+1)
+		if err != nil {
 			return err
+		}
+		if actual.exists && int64(len(actual.data)) == file.Size && plumbing.ComputeHash(plumbing.BlobObject, actual.data) == file.Hash {
+			return nil
 		}
 		differences++
 		if beforeWrite == nil {
@@ -115,11 +133,15 @@ func (goGitRepositoryReader) Restore(ctx context.Context, layout *config.Layout,
 		if int64(len(payload)) != file.Size || plumbing.ComputeHash(plumbing.BlobObject, payload) != file.Hash {
 			return errors.New("tracked source blob hash does not match commit")
 		}
-		pending = append(pending, sourceRestore{path: path, payload: payload})
+		perm := os.FileMode(0o644)
+		if file.Mode == filemode.Executable {
+			perm = 0o755
+		}
+		pending = append(pending, sourceRestore{path: path, payload: payload, perm: perm, expected: actual.identity})
 		return nil
 	})
 	// 修复可能创建缺失目录或替换文件，不能保留扫描中的目录句柄。
-	err = errors.Join(err, reader.Close())
+	err = errors.Join(err, sourceFiles.close())
 	if err != nil {
 		return 0, fmt.Errorf("inspect tracked source: %w", err)
 	}
@@ -139,19 +161,23 @@ func (goGitRepositoryReader) Restore(ctx context.Context, layout *config.Layout,
 	if err := beforeWrite(); err != nil {
 		return 0, err
 	}
-	for index, file := range pending {
-		if err := filesystem.ReplaceManagedFile(ctx, layout, file.path, file.payload); err != nil {
-			return index, err
+	for _, file := range pending {
+		published, err := sourceFiles.replace(ctx, file)
+		if published.Published {
+			count++
 		}
-		actual, err := filesystem.ReadManagedFile(ctx, layout, file.path, int64(len(file.payload))+1)
 		if err != nil {
-			return index + 1, err
+			return count, err
 		}
-		if plumbing.ComputeHash(plumbing.BlobObject, actual) != plumbing.ComputeHash(plumbing.BlobObject, file.payload) {
-			return index + 1, errors.New("restored source verification failed")
+		actual, err := sourceFiles.verify(ctx, file.path, int64(len(file.payload))+1)
+		if err != nil {
+			return count, err
+		}
+		if !actual.exists || plumbing.ComputeHash(plumbing.BlobObject, actual.data) != plumbing.ComputeHash(plumbing.BlobObject, file.payload) {
+			return count, errors.New("restored source verification failed")
 		}
 	}
-	return len(pending), nil
+	return count, nil
 }
 
 func verifySourceTrees(ctx context.Context, repository *git.Repository, tree *object.Tree) error {
@@ -236,7 +262,7 @@ func (s *Service) restoreOrFinishUnchanged(ctx context.Context, request SyncRequ
 	case !errors.Is(err, filesystem.ErrStateFileNotFound):
 		return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, serviceStateWriteError(protocol.StageWorkspaceVerify, err))
 	case request.DeferSourceCheck && environment.Status == protocol.StateReadyToStart && environment.LastSuccessful.Version == check.Version && environment.LastSuccessful.Commit == check.Commit:
-		if match, inspectErr := s.startupInputsMatch(ctx, check.Commit); match && inspectErr == nil {
+		if match, inspectErr := s.startupInputsMatch(ctx, lease, check.Commit); match && inspectErr == nil {
 			if _, err := files.WriteAtomic(ctx, filesystem.StateSourceCheck, []byte(check.Commit)); err != nil {
 				return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, serviceStateWriteError(protocol.StageWorkspaceVerify, err))
 			}
@@ -245,7 +271,7 @@ func (s *Service) restoreOrFinishUnchanged(ctx context.Context, request SyncRequ
 			return result, err
 		}
 	}
-	count, err := s.reader.Restore(ctx, s.layout, check.Commit, func() error {
+	count, err := s.reader.Restore(ctx, s.layout, lease, check.Commit, func() error {
 		broken, err := runtime.NewBrokenEnvironment(environment.LastSuccessful, state.BrokenEnvironment{TargetVersion: check.Version, Branch: check.Branch, Commit: check.Commit, Reason: state.ReasonRepositoryChanged, Stage: protocol.StageWorkspaceVerify, LogPath: logPath})
 		if err != nil {
 			return serviceStateWriteError(protocol.StageWorkspaceVerify, err)
@@ -316,11 +342,23 @@ func VerifyTrackedCheckout(ctx context.Context, layout *config.Layout, dir, comm
 		return err
 	}
 	exclusions := repositoryCheckoutExclusions()
-	readFile := func(ctx context.Context, path string, limit int64) ([]byte, error) {
-		if runtime.GOOS == "windows" {
-			return filesystem.ReadExternalFile(ctx, path, limit)
+	readFile := func(ctx context.Context, path string, limit int64) (sourceFileSnapshot, error) {
+		var (
+			data []byte
+			err  error
+		)
+		if runtime.GOOS == "linux" {
+			data, err = filesystem.ReadManagedFile(ctx, layout, path, limit)
+		} else {
+			data, err = filesystem.ReadExternalFile(ctx, path, limit)
 		}
-		return filesystem.ReadManagedFile(ctx, layout, path, limit)
+		if errors.Is(err, os.ErrNotExist) {
+			return sourceFileSnapshot{}, nil
+		}
+		if err != nil {
+			return sourceFileSnapshot{}, err
+		}
+		return sourceFileSnapshot{data: data, exists: true}, nil
 	}
 	return tree.Files().ForEach(func(file *object.File) error {
 		root, _, _ := strings.Cut(file.Name, "/")

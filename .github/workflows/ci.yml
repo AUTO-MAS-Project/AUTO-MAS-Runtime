@@ -112,3 +112,57 @@ jobs:
       - run: bash scripts/verify-linux.sh
       - name: Verify official uv asset
         run: bash scripts/verify-official-linux-uv.sh
+
+  verify-macos:
+    name: Verify ${{ matrix.os }}/${{ matrix.arch }}${{ matrix.job_suffix }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            os: darwin
+            arch: amd64
+            os_major: '15'
+            uv_asset: uv-x86_64-apple-darwin.tar.gz
+          - runner: macos-15
+            os: darwin
+            arch: arm64
+            os_major: '15'
+            uv_asset: uv-aarch64-apple-darwin.tar.gz
+          - runner: macos-26
+            os: darwin
+            arch: arm64
+            os_major: '26'
+            job_suffix: ' (macOS 26)'
+            uv_asset: uv-aarch64-apple-darwin.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.26.11'
+      - name: Verify native architecture
+        env:
+          EXPECTED_OS: ${{ matrix.os }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_OS_MAJOR: ${{ matrix.os_major }}
+        run: |
+          set -euo pipefail
+          test "$(go env GOOS)" = "$EXPECTED_OS"
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          if [[ "$EXPECTED_OS" == darwin ]]; then
+            bash scripts/check-macos-runner.sh "$EXPECTED_ARCH" "$EXPECTED_OS_MAJOR"
+          fi
+      - name: Download official uv verification fixture
+        env:
+          UV_ASSET: ${{ matrix.uv_asset }}
+        run: |
+          set -euo pipefail
+          curl --fail --location --proto '=https' --proto-redir '=https' "https://github.com/astral-sh/uv/releases/download/0.12.3/$UV_ASSET" --output "$RUNNER_TEMP/$UV_ASSET"
+      - name: Verify formatting, vet, build, tests, race and repeated concurrency tests
+        env:
+          AUTO_MAS_UV_INTEGRATION_ARCHIVE: ${{ runner.temp }}/${{ matrix.uv_asset }}
+        run: bash scripts/verify-posix.sh

@@ -1,0 +1,213 @@
+name: macOS prototype (not release acceptance)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-prototype-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-prototype:
+    name: Prototype / macOS ${{ matrix.major }} ARM64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            major: 15
+          - runner: macos-26
+            major: 26
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CGO_ENABLED: "1"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      AUTO_MAS_TELEMETRY: disabled
+      AUTO_MAS_PROBE_CASE_SENSITIVE: "false"
+      EXPECTED_OS_MAJOR: ${{ matrix.major }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.26.11"
+          cache: true
+
+      - name: Record and verify native environment
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
+          $machineArch = & uname -m
+          if ($LASTEXITCODE -ne 0) { throw 'uname failed' }
+          if ($machineArch.Trim() -ne 'arm64') { throw "Expected ARM64, got $machineArch" }
+          $systemVersion = & sw_vers -productVersion
+          if ($LASTEXITCODE -ne 0) { throw 'sw_vers failed' }
+          if (($systemVersion.Trim() -split '\.')[0] -ne $env:EXPECTED_OS_MAJOR) { throw "Unexpected OS $systemVersion" }
+          go env
+          if ($LASTEXITCODE -ne 0) { throw 'go env failed' }
+          @("OS=$systemVersion", "ARCH=$machineArch", "IMAGE=$env:ImageOS $env:ImageVersion", "TARGET=$env:MACOSX_DEPLOYMENT_TARGET") | Tee-Object -FilePath artifacts/environment.txt
+
+      - name: Build complete Runtime and inspect Mach-O
+        run: |
+          go build -buildvcs=false ./...
+          if ($LASTEXITCODE -ne 0) { throw 'complete build failed' }
+          go build -buildvcs=false -o artifacts/auto-mas-runtime-darwin-arm64 ./cmd/auto-mas-runtime
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime build failed' }
+          $binaryKind = & file artifacts/auto-mas-runtime-darwin-arm64
+          if ($LASTEXITCODE -ne 0) { throw 'file inspection failed' }
+          if ($binaryKind -notmatch 'Mach-O 64-bit executable arm64') { throw "Unexpected binary $binaryKind" }
+          $loadCommands = & otool -l artifacts/auto-mas-runtime-darwin-arm64
+          if ($LASTEXITCODE -ne 0) { throw 'Mach-O load inspection failed' }
+          $loadCommands | Set-Content artifacts/macho-loads.txt
+          $minimums = [regex]::Matches(($loadCommands -join "`n"), '(?m)^\s*minos\s+(\d+\.\d+(?:\.\d+)?)\s*$')
+          if ($minimums.Count -ne 1) { throw 'Missing or ambiguous Mach-O deployment version' }
+          if ([version]$minimums[0].Groups[1].Value -gt [version]$env:MACOSX_DEPLOYMENT_TARGET) { throw 'Binary exceeds the supported deployment target' }
+
+      - name: Run actual Runtime version smoke
+        run: |
+          $transcript = & ./artifacts/auto-mas-runtime-darwin-arm64 --output ndjson --offline version
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime version smoke failed' }
+          $transcript | Set-Content artifacts/version.ndjson
+          $events = @($transcript | ForEach-Object { $_ | ConvertFrom-Json })
+          if ($events[0].type -ne 'hello' -or $events[-1].type -ne 'result' -or -not $events[-1].success) { throw 'Invalid version transcript' }
+
+      - name: Run shared protocol and scoped platform tests
+        id: platform
+        run: |
+          go test -race ./internal/protocol/... ./internal/health ./internal/version -count=1
+          if ($LASTEXITCODE -ne 0) { throw 'shared protocol tests failed' }
+          $platformOutput = & go test -v ./internal/cli ./internal/config ./internal/doctor -run '^(TestExecute_PlatformBoundary|TestExecute_DarwinLocalWorkspaceCheck|TestPlatformCommandError|TestPlatformCommandRegistry|TestLayout_POSIXIdentity|TestContract_RegisterVersion|TestProbeDiskFree_Production|TestProbeDiskFree_RejectsEmptyPath)$' -count=1 2>&1
+          $platformExit = $LASTEXITCODE
+          $platformOutput | Tee-Object -FilePath artifacts/platform-tests.txt
+          if ($platformExit -ne 0 -or ($platformOutput -match '\[no tests to run\]') -or -not ($platformOutput -match '--- PASS:')) { throw 'scoped platform tests failed' }
+
+      - name: Run Darwin filesystem and state capability tests
+        run: |
+          go test -race -v ./internal/filesystem -run '^(TestDarwin|TestPOSIXState_|TestPOSIXIO_DownloadAndLog$|TestRuntimeLogFiles_RemoveRejectsChangedInodeGeneration$)' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/filesystem-capabilities.txt
+          if ($LASTEXITCODE -ne 0) { throw 'filesystem capabilities failed' }
+          bash scripts/check-go-test-passes.sh artifacts/filesystem-capabilities.txt 100 TestPOSIXState_WriterKilledAtCutpoints TestPOSIXState_CommittedWriterKilled
+          if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in filesystem-capabilities.txt' }
+          go test -race ./internal/filesystem -count=1
+          if ($LASTEXITCODE -ne 0) { throw 'complete filesystem package failed' }
+          go test -race ./internal/state -count=1
+          if ($LASTEXITCODE -ne 0) { throw 'state package failed' }
+          go test -race -v ./internal/state -run '^TestSystemPIDProbe_POSIX' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/pid-recovery.txt
+          if ($LASTEXITCODE -ne 0) { throw 'PID recovery tests failed' }
+
+      - name: Run rooted Git capability tests
+        run: |
+          go test -race -v ./internal/gitrepo -run '^(TestDarwinGitFS_|TestDarwinRepository_|TestDarwinSourceRestore_|TestRestoreTrackedFiles_|TestComponent_AlphaDevIdentity$|TestRecovery_(AlphaStaged|StagedSameVersion)SwapWindows$)' -count=100 -timeout=10m 2>&1 | Tee-Object -FilePath artifacts/rooted-git.txt
+          if ($LASTEXITCODE -ne 0) { throw 'rooted Git capabilities failed' }
+          bash scripts/check-go-test-passes.sh artifacts/rooted-git.txt 100 TestRecovery_AlphaStagedSwapWindows TestRecovery_StagedSameVersionSwapWindows
+          if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in rooted-git.txt' }
+
+      - name: Run Darwin lock capability tests
+        run: |
+          go test -race -v ./internal/lock -run '^TestDarwinLock_' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/lock-capabilities.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Darwin lock capabilities failed' }
+          bash scripts/check-go-test-passes.sh artifacts/lock-capabilities.txt 100 TestDarwinLock_IndependentFirstAcquire TestDarwinLock_HolderCrash TestDarwinLock_StagingMatrix
+          if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in lock-capabilities.txt' }
+
+      - name: Repeat cleanup safety checks on default APFS
+        run: |
+          go test -race -v ./internal/cleanup -run '^TestCleanup_(NoTransactionDoesNotCreateRuntimeState|PartialFailureReportsSideEffects|RemovesUVCacheArchiveLinksWithoutFollowingTargets|BackendRunningConflict|MutationLockConflict)$' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/cleanup-capabilities.txt
+          if ($LASTEXITCODE -ne 0) { throw 'cleanup safety checks failed' }
+          bash scripts/check-go-test-passes.sh artifacts/cleanup-capabilities.txt 100 TestCleanup_NoTransactionDoesNotCreateRuntimeState TestCleanup_PartialFailureReportsSideEffects TestCleanup_RemovesUVCacheArchiveLinksWithoutFollowingTargets TestCleanup_BackendRunningConflict TestCleanup_MutationLockConflict
+          if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in cleanup-capabilities.txt' }
+
+      - name: Run filesystem mechanism probes
+        run: |
+          go test -race -v ./internal/macosprobe -run '^Test(Root_|ProbePlist_)' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/filesystem-probes.txt
+          if ($LASTEXITCODE -ne 0) { throw 'filesystem probes failed' }
+
+      - name: Repeat directory probes on case-sensitive APFS
+        run: |
+          $imagePath = Join-Path $env:RUNNER_TEMP 'auto-mas-probe.sparseimage'
+          $mountPath = Join-Path $env:RUNNER_TEMP 'auto-mas-apfs-probe'
+          New-Item -ItemType Directory -Path $mountPath | Out-Null
+          hdiutil create -verbose -size 1g -fs 'Case-sensitive APFS' -volname AutoMasProbe -type SPARSE -o $imagePath
+          if ($LASTEXITCODE -ne 0) { throw 'APFSX image creation failed' }
+          $mounted = $false
+          try {
+            hdiutil attach -nobrowse -mountpoint $mountPath $imagePath
+            if ($LASTEXITCODE -ne 0) { throw 'APFSX attach failed' }
+            $mounted = $true
+            $env:AUTO_MAS_TEST_APFS_MOUNT = $mountPath
+            try {
+              $crossVolumeOutput = & go test -race -v ./internal/filesystem -run '^TestDarwinDirectory_RejectsMountedVolumeBeforeCreate$' -count=1 2>&1
+              $crossVolumeExit = $LASTEXITCODE
+              $crossVolumeOutput | Tee-Object -FilePath artifacts/apfs-cross-volume.txt
+              if ($crossVolumeExit -ne 0 -or -not ($crossVolumeOutput -match '^--- PASS: TestDarwinDirectory_RejectsMountedVolumeBeforeCreate ')) { throw 'cross-volume probe failed' }
+            } finally {
+              Remove-Item Env:AUTO_MAS_TEST_APFS_MOUNT
+            }
+            $env:TMPDIR = "$mountPath/"
+            $env:AUTO_MAS_PROBE_CASE_SENSITIVE = 'true'
+            go test -race -v ./internal/macosprobe -run '^TestRoot_' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive.txt
+            if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS probes failed' }
+            go test -race -v ./internal/filesystem -run '^(TestDarwin|TestPOSIXState_|TestPOSIXIO_DownloadAndLog$|TestRuntimeLogFiles_RemoveRejectsChangedInodeGeneration$)' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-capabilities.txt
+            if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS capabilities failed' }
+            bash scripts/check-go-test-passes.sh artifacts/apfs-sensitive-capabilities.txt 100 TestPOSIXState_WriterKilledAtCutpoints TestPOSIXState_CommittedWriterKilled
+            if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in apfs-sensitive-capabilities.txt' }
+            go test -race -v ./internal/gitrepo -run '^(TestDarwinGitFS_|TestDarwinRepository_|TestDarwinSourceRestore_|TestRestoreTrackedFiles_|TestComponent_AlphaDevIdentity$|TestRecovery_(AlphaStaged|StagedSameVersion)SwapWindows$)' -count=100 -timeout=10m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-rooted-git.txt
+            if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS rooted Git capabilities failed' }
+            bash scripts/check-go-test-passes.sh artifacts/apfs-sensitive-rooted-git.txt 100 TestRecovery_AlphaStagedSwapWindows TestRecovery_StagedSameVersionSwapWindows
+            if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in apfs-sensitive-rooted-git.txt' }
+            go test -race -v ./internal/lock -run '^TestDarwinLock_' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-locks.txt
+            if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS lock capabilities failed' }
+            bash scripts/check-go-test-passes.sh artifacts/apfs-sensitive-locks.txt 100 TestDarwinLock_IndependentFirstAcquire TestDarwinLock_HolderCrash TestDarwinLock_StagingMatrix
+            if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in apfs-sensitive-locks.txt' }
+            go test -race -v ./internal/cleanup -run '^TestCleanup_(NoTransactionDoesNotCreateRuntimeState|PartialFailureReportsSideEffects|RemovesUVCacheArchiveLinksWithoutFollowingTargets|BackendRunningConflict|MutationLockConflict)$' -count=100 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-cleanup.txt
+            if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS cleanup checks failed' }
+            bash scripts/check-go-test-passes.sh artifacts/apfs-sensitive-cleanup.txt 100 TestCleanup_NoTransactionDoesNotCreateRuntimeState TestCleanup_PartialFailureReportsSideEffects TestCleanup_RemovesUVCacheArchiveLinksWithoutFollowingTargets TestCleanup_BackendRunningConflict TestCleanup_MutationLockConflict
+            if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in apfs-sensitive-cleanup.txt' }
+            go test -race -v ./internal/process -run '^TestPOSIXProcess_(HostDeath|GuardianDeathFailsClosed)$' -count=100 -timeout=10m 2>&1 | Tee-Object -FilePath artifacts/apfs-sensitive-launchd-production.txt
+            if ($LASTEXITCODE -ne 0) { throw 'case-sensitive APFS production launchd checks failed' }
+            bash scripts/check-go-test-passes.sh artifacts/apfs-sensitive-launchd-production.txt 100 TestPOSIXProcess_HostDeath TestPOSIXProcess_GuardianDeathFailsClosed
+            if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in apfs-sensitive-launchd-production.txt' }
+          } finally {
+            if ($mounted) {
+              $detached = $false
+              for ($attempt = 1; $attempt -le 5; $attempt++) {
+                hdiutil detach $mountPath
+                if ($LASTEXITCODE -eq 0) { $detached = $true; break }
+                if ($attempt -lt 5) { Start-Sleep -Seconds 2 }
+              }
+              if (-not $detached) {
+                & lsof +D $mountPath 2>&1 | Tee-Object -FilePath artifacts/apfs-detach-open-files.txt
+                throw 'APFSX detach failed after 5 attempts'
+              }
+            }
+          }
+
+      - name: Run launchd mechanism probes
+        if: ${{ !cancelled() && steps.platform.outcome == 'success' }}
+        run: |
+          go test -race -v ./internal/macosprobe -run '^TestLaunchd_' -count=1 -timeout=5m 2>&1 | Tee-Object -FilePath artifacts/native-probes.txt
+          if ($LASTEXITCODE -ne 0) { throw 'launchd probes failed' }
+          go test -v ./internal/macosprobe -run '^TestLaunchd_(OwnerDisconnect|GuardKilled)$' -count=100 -timeout=15m 2>&1 | Tee-Object -FilePath artifacts/repeated-probes.txt
+          if ($LASTEXITCODE -ne 0) { throw 'repeated launchd probes failed' }
+          go test -race -v ./internal/process -run '^TestPOSIXProcess_(HostDeath|GuardianDeathFailsClosed)$' -count=100 -timeout=10m 2>&1 | Tee-Object -FilePath artifacts/launchd-production.txt
+          if ($LASTEXITCODE -ne 0) { throw 'production launchd checks failed' }
+          bash scripts/check-go-test-passes.sh artifacts/launchd-production.txt 100 TestPOSIXProcess_HostDeath TestPOSIXProcess_GuardianDeathFailsClosed
+          if ($LASTEXITCODE -ne 0) { throw 'incomplete test evidence in launchd-production.txt' }
+
+      - name: Save prototype evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ matrix.major }}-arm64-prototype
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
