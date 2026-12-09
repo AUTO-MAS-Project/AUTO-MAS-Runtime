@@ -373,3 +373,24 @@ func TestVerifyTakeoverRequiresPublishedRevisionBeforeBoot(t *testing.T) {
 		t.Fatalf("expected verify-takeover to advance after revision is published, got %v", res["nextStage"])
 	}
 }
+
+func TestMutationLockConflictPreservesProtocolCode(t *testing.T) {
+	f := setup(t)
+	s, err := lock.NewSet(t.Context(), f.l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	owner, err := s.AcquireMutation(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Lease().Close()
+	for _, act := range []string{"swap", "settle"} {
+		_, err = f.run(t, act)
+		var failure *Failure
+		if !errors.As(err, &failure) || failure.Code != string(protocol.CodeMutationInProgress) || !failure.Retryable {
+			t.Fatalf("%s: got %v, want retryable %s", act, err, protocol.CodeMutationInProgress)
+		}
+	}
+}

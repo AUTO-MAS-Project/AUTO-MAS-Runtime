@@ -31,6 +31,17 @@ func (e *Failure) Error() string                    { return fmt.Sprintf("%s: %v
 func (e *Failure) Unwrap() error                    { return e.cause }
 func fail(code string, retry bool, err error) error { return &Failure{code, retry, err} }
 
+func lockFailure(err error) error {
+	var coded interface{ Code() protocol.Code }
+	if errors.As(err, &coded) {
+		if def, ok := protocol.LookupErrorDefinition(coded.Code()); ok {
+			return fail(string(def.Code), def.Retryable, err)
+		}
+	}
+	def, _ := protocol.LookupErrorDefinition(protocol.CodeMutexOperationFailed)
+	return fail(string(protocol.CodeMutexOperationFailed), def.Retryable, err)
+}
+
 type manifest struct {
 	SchemaVersion, HandoffProtocol           int
 	OperationID, Kind, Stage, Status, Writer string
@@ -141,7 +152,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	}
 	set, err := lock.NewSet(ctx, l)
 	if err != nil {
-		return nil, fail("BACKEND_EXIT_UNCONFIRMED", true, err)
+		return nil, lockFailure(err)
 	}
 	defer func() { err = errors.Join(err, set.Close()) }()
 	var lease lock.AcquisitionResult
@@ -151,11 +162,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		lease, err = set.AcquireMutation(ctx)
 	}
 	if err != nil {
-		var conflict *lock.ConflictError
-		if errors.As(err, &conflict) && conflict.Kind == lock.KindBackend {
-			return nil, fail("BACKEND_STILL_RUNNING", true, err)
-		}
-		return nil, fail("MUTATION_LOCK_UNAVAILABLE", true, err)
+		return nil, lockFailure(err)
 	}
 	defer func() { err = errors.Join(err, lease.Lease().Close()) }()
 	m, err := load(ctx, l, id)

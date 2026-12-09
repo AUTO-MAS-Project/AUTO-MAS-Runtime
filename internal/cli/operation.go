@@ -57,7 +57,6 @@ func operationGroup(deps *deps) *cobra.Command {
 					if errors.As(err, &f) {
 						code, retry = f.Code, f.Retryable
 					}
-					failure := map[string]any{"failedStage": action, "code": code, "retryable": retry, "recoveryResult": "repair_required"}
 					wireCode := protocol.CodeUpdateStateAmbiguous
 					switch code {
 					case "DIRECTORY_OCCUPIED":
@@ -70,6 +69,10 @@ func operationGroup(deps *deps) *cobra.Command {
 						if _, known := protocol.LookupErrorDefinition(protocol.Code(code)); known {
 							wireCode = protocol.Code(code)
 						}
+					}
+					failure := map[string]any{"failedStage": action, "code": code, "retryable": retry}
+					if wireCode != protocol.CodeMutationInProgress && wireCode != protocol.CodeBackendStillRunning && wireCode != protocol.CodeMutexOperationFailed {
+						failure["recoveryResult"] = "repair_required"
 					}
 					return sessionSuccess{}, &commandError{code: wireCode, stage: stage, message: err.Error(), details: failure, cause: err}
 				}
