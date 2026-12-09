@@ -234,6 +234,7 @@ const runtimeLogSampleBytes = 4096
 // runtimeLogSampleDigest 对日志文件首尾各最多 4 KiB 计算 O(1) 指纹，
 // 既能在 Linux 粗粒度时间戳下识别同 inode 覆盖，又避免枚举时全量读取大日志，
 // 且允许超过 MaxRuntimeLogBytes 的遗留日志继续被保留策略清理。
+// 采样期间若文件被截断导致短读，立即返回 ErrIdentityChanged 拒绝签发或消费令牌。
 func runtimeLogSampleDigest(ctx context.Context, file *os.File, size int64) ([32]byte, error) {
 	var digest [32]byte
 	if err := ctx.Err(); err != nil {
@@ -244,19 +245,28 @@ func runtimeLogSampleDigest(ctx context.Context, file *os.File, size int64) ([32
 		copy(digest[:], hash.Sum(nil))
 		return digest, nil
 	}
-	var buf [runtimeLogSampleBytes]byte
-	headLen := min(size, int64(len(buf)))
-	if _, err := io.ReadFull(io.NewSectionReader(file, 0, headLen), buf[:headLen]); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+	var headBuf [runtimeLogSampleBytes]byte
+	headLen := min(size, int64(len(headBuf)))
+	n, err := io.ReadFull(io.NewSectionReader(file, 0, headLen), headBuf[:headLen])
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return digest, ErrIdentityChanged
+	}
+	if err != nil {
 		return digest, err
 	}
-	_, _ = hash.Write(buf[:headLen])
-	if size > int64(len(buf)) {
-		tailLen := min(size-int64(len(buf)), int64(len(buf)))
+	_, _ = hash.Write(headBuf[:n])
+	if size > int64(len(headBuf)) {
+		var tailBuf [runtimeLogSampleBytes]byte
+		tailLen := min(size-int64(len(headBuf)), int64(len(tailBuf)))
 		tailOffset := size - tailLen
-		if _, err := io.ReadFull(io.NewSectionReader(file, tailOffset, tailLen), buf[:tailLen]); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		n, err = io.ReadFull(io.NewSectionReader(file, tailOffset, tailLen), tailBuf[:tailLen])
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return digest, ErrIdentityChanged
+		}
+		if err != nil {
 			return digest, err
 		}
-		_, _ = hash.Write(buf[:tailLen])
+		_, _ = hash.Write(tailBuf[:n])
 	}
 	if err := ctx.Err(); err != nil {
 		return digest, err
