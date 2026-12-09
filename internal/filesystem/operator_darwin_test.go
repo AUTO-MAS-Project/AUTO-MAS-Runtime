@@ -218,8 +218,15 @@ func TestDarwinOperator_ManagedVenvInterpreterLinks(t *testing.T) {
 			result, err := operator.RemoveTree(t.Context(), DeleteRequest{
 				Kind: DeleteManagedVenv, Target: layout.VenvDir(), OperationID: "operation", Reason: "test",
 			})
-			if err != nil || !result.Removed || result.Partial {
-				t.Fatalf("RemoveTree(venv) = %+v, %v, want removal of venv links without following targets", result, err)
+			if scenario == "outside target" {
+				if err == nil || result.Removed || result.Partial {
+					t.Fatalf("RemoveTree(venv outside target) = %+v, %v, want refusal before mutation", result, err)
+				}
+				if _, err := os.Lstat(filepath.Join(bin, "python")); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil || !result.Removed || result.Partial {
+				t.Fatalf("RemoveTree(venv %s) = %+v, %v, want removal of managed venv links without following targets", scenario, result, err)
 			}
 			if actual, err := os.ReadFile(base); err != nil || string(actual) != string(content) {
 				t.Fatalf("base interpreter = %q, %v, want unchanged", actual, err)

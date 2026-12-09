@@ -133,8 +133,10 @@ func (o *Operator) RemoveTree(ctx context.Context, request DeleteRequest) (Delet
 		count := 1
 		var authorizeLink darwinLinkAuthorizer
 		switch request.Kind {
-		case DeleteManagedVenv, DeleteManagedPython, DeleteUVCache:
-			// 受管 venv、受管 Python 与 uv 缓存目录内天然包含解释器、dylib/framework 及 archive 软链接；
+		case DeleteManagedVenv:
+			authorizeLink = o.authorizeDarwinVenvLink
+		case DeleteManagedPython, DeleteUVCache:
+			// 受管 Python 与 uv 缓存目录内天然包含解释器、dylib/framework 及 archive 软链接；
 			// 删除时仅复核并 unlink 链接条目本身，不跟随任何链接目标。
 			authorizeLink = func(context.Context, *darwinDirectory, string, string) error { return nil }
 		}

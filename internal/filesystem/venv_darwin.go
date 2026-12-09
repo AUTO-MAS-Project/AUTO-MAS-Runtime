@@ -44,6 +44,36 @@ func ValidateManagedVenvPython(ctx context.Context, layout *config.Layout, execu
 	return ValidateDarwinExecutable(ctx, interpreter)
 }
 
+// authorizeDarwinVenvLink 在删除受管 venv 时仅放行目标词法落在 VenvDir 或 PythonDir 内的链接
+//（含悬空旧解释器链接与第三方 dylib/framework 相对链接），仍拒绝指向受管根外部的越界链接。
+func (o *Operator) authorizeDarwinVenvLink(_ context.Context, directory *darwinDirectory, name, target string) error {
+	path := filepath.Join(directory.path, name)
+	if target == "" || strings.ContainsRune(target, '\x00') {
+		return unsafeDarwinLink(path)
+	}
+	raw := target
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(directory.path, raw)
+	}
+	resolved, err := Canonicalize(raw)
+	if err != nil {
+		return unsafeDarwinLink(path)
+	}
+	for _, rootPath := range []string{o.layout.VenvDir(), o.layout.PythonDir()} {
+		root, err := Canonicalize(rootPath)
+		if err != nil {
+			return err
+		}
+		if darwinSameDirectoryPath(root.path, resolved.path) {
+			return nil
+		}
+		if _, ok := darwinRelativeUnder(root, resolved); ok {
+			return nil
+		}
+	}
+	return unsafeDarwinLink(path)
+}
+
 func (o *Operator) darwinVenvLinkTarget(ctx context.Context, directory *darwinDirectory, name, target string) (string, error) {
 	path := filepath.Join(directory.path, name)
 	bin, err := Canonicalize(filepath.Join(o.layout.VenvDir(), "bin"))
