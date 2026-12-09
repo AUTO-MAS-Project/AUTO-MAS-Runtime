@@ -101,11 +101,15 @@ func runOperationSession(
 	if err != nil {
 		return sessionSetupFailure(deps, err)
 	}
+	emitterOptions := []protocol.Option{protocol.WithClock(deps.options.clock)}
+	if deps.handoffID != "" {
+		emitterOptions = append(emitterOptions, protocol.WithOperationID(deps.handoffID))
+	}
 	emitter, err = output.NewEmitter(
 		runtimeVersion,
 		command,
 		startupCapabilities(capabilities),
-		protocol.WithClock(deps.options.clock),
+		emitterOptions...,
 	)
 	if err != nil {
 		return sessionSetupFailure(deps, err)

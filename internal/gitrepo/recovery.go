@@ -170,6 +170,9 @@ func (r *Recovery) Recover(
 			errInvalidRecoveryRequest,
 		)
 	}
+	if err := excludeOperationSwap(r.layout); err != nil {
+		return RecoveryResult{}, err
+	}
 	// workspace stage 是后台准备事务。它故意跨越一次 Runtime 进程生命周期，
 	// 在下次 bootstrap 之前不得按中断事务清理暂存仓库。
 	if transaction.state.Command == "workspace stage" && transaction.state.Stage == protocol.StageWorkspaceVerify {

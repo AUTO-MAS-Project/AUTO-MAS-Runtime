@@ -296,7 +296,7 @@ func (s *CandidateService) Prepare(
 	if err := s.validateOp(ctx, request.OperationID, protocol.StageCandidatePrepare); err != nil {
 		return CandidatePrepareResult{}, err
 	}
-	plan, _, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidatePrepare, request.MirrorPolicy.Offline(), true)
+	plan, _, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidatePrepare, request.MirrorPolicy.Offline(), true, false)
 	if err != nil {
 		return CandidatePrepareResult{}, err
 	}
@@ -376,6 +376,9 @@ func (s *CandidateService) Prepare(
 		return CandidatePrepareResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateVerify, "候选环境核验失败，已保留当前可用环境", map[string]any{"operationId": request.OperationID, "lockSha256": plan.lockSHA, "mismatchReasons": mismatches}, errors.New(strings.Join(mismatches, "; ")))
 	}
 
+	if err := os.WriteFile(filepath.Join(candidateVenvDir, ManagedPluginsMarker), nil, 0o600); err != nil {
+		return CandidatePrepareResult{}, err
+	}
 	succeeded = true
 	return CandidatePrepareResult{
 		OperationID:        request.OperationID,

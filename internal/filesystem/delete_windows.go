@@ -151,7 +151,14 @@ func (o *Operator) authorizeDeleteRequest(
 	if err != nil {
 		return authorizedDelete{}, err
 	}
-	appRoot, err := canonicalizeContextWith(ctx, o.layout.AppRoot(), o.api)
+	root := o.layout.AppRoot()
+	if request.Kind == DeleteOperationRestore {
+		root = request.RestoreDataRoot
+		if err := rejectRawReparseChain(ctx, request.Target, o.api); err != nil {
+			return authorizedDelete{}, err
+		}
+	}
+	appRoot, err := canonicalizeContextWith(ctx, root, o.api)
 	if err != nil {
 		return authorizedDelete{}, err
 	}
@@ -181,8 +188,8 @@ func (o *Operator) authorizeDeleteRequest(
 	if err != nil {
 		return authorizedDelete{}, err
 	}
-	root := &chain.objects[len(chain.objects)-1]
-	if request.ExpectedIdentity != nil && !matchesDirectoryIdentity(request.ExpectedIdentity, root.identity) {
+	pinned := &chain.objects[len(chain.objects)-1]
+	if request.ExpectedIdentity != nil && (!exists || !matchesDirectoryIdentity(request.ExpectedIdentity, pinned.identity)) {
 		return authorizedDelete{}, errors.Join(
 			&FileError{Operation: "delete-identity", Path: target.String(), Err: ErrIdentityChanged},
 			chain.close(),
@@ -193,7 +200,7 @@ func (o *Operator) authorizeDeleteRequest(
 		target:  target,
 		exists:  exists,
 		chain:   chain,
-		root:    root,
+		root:    pinned,
 	}, nil
 }
 
@@ -260,7 +267,7 @@ func (o *Operator) pinDeleteTarget(
 	appRoot CanonicalPath,
 	target CanonicalPath,
 ) (*pinnedChain, bool, error) {
-	rootParent, err := canonicalizeContextWith(ctx, filepath.Dir(o.layout.AppRoot()), o.api)
+	rootParent, err := canonicalizeContextWith(ctx, filepath.Dir(appRoot.String()), o.api)
 	if err != nil {
 		return nil, false, err
 	}

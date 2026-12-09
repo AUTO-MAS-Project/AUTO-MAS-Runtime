@@ -15,6 +15,20 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
 )
 
+func TestSwapper_OperationRetainsOldRepository(t *testing.T) {
+	layout := mustGitLayout(t)
+	request := validSwapRequest(t, layout, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+	writeSwapMarker(t, layout.RepoDir(), "old-only", "old")
+	writeSwapMarker(t, filepath.Join(layout.StateDir(), "operations"), "active.json", "{}")
+	tx := &fakeSwapTransactionWriter{}
+	swapper := mustTestSwapper(t, layout, successfulSwapOperator(t), tx)
+	result, err := swapper.Swap(t.Context(), request)
+	if err == nil || result.MutationApplied || len(tx.stages) != 0 {
+		t.Fatalf("legacy swap = %+v, %v", result, err)
+	}
+	assertSwapMarker(t, filepath.Join(layout.RepoDir(), "old-only"), "old")
+}
+
 func TestSwapper_ReplacesRepositoryAndDeletesRetiredTree(t *testing.T) {
 	layout := mustGitLayout(t)
 	request := validSwapRequest(t, layout, "01ARZ3NDEKTSV4RRFFQ69G5FAV")

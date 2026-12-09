@@ -1350,6 +1350,10 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 	} else {
 		identity = &uv.SupervisionIdentity{Version: revision.Version, Commit: revision.Commit}
 	}
+	workingDir, entryArgument, err := operationPaths(ctx, workingDir, projectDir, entryArgument)
+	if err != nil {
+		return nil, err
+	}
 	logger, err := s.deps.Logger(ctx, request)
 	if err != nil || logger == nil {
 		if logger != nil {
@@ -1421,6 +1425,15 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 		// 避免 uv 因开发项目的 Python 版本要求变化而替换发行环境。
 		args = []string{"run", "--no-project", "--no-python-downloads", "--python", s.layout.VenvPythonExecutable(), "python", entryArgument}
 		runOptions.Environment = map[string]string{"PYTHONDONTWRITEBYTECODE": "1"}
+	}
+	if restarting {
+		if runOptions.Environment == nil {
+			runOptions.Environment = map[string]string{}
+		}
+		// 恢复还原与定时补跑游标仅作用于首次交接启动，自动重拉回归普通重启语义。
+		runOptions.Environment["AUTO_MAS_RESTORE_MANIFEST"] = ""
+		runOptions.Environment["AUTO_MAS_START_REASON"] = "restart"
+		runOptions.Environment["AUTO_MAS_TIMED_RESUME_FROM"] = ""
 	}
 	proc, err := s.deps.UV.StartManaged(ctx, args, uv.ManagedOptions{
 		DeferBusinessStart: request.DeferBusinessStart,

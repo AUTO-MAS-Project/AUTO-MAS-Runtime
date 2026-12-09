@@ -60,7 +60,7 @@ func (s *Service) startupInputsMatch(ctx context.Context, lease directoryLease, 
 		if err != nil {
 			return false, err
 		}
-		if ok, err := trackedSourceMatches(ctx, reader, file, path); !ok || err != nil {
+		if ok, err := trackedSourceMatches(ctx, reader.read, file, path); !ok || err != nil {
 			return false, err
 		}
 	}
@@ -99,7 +99,7 @@ func (s *Service) startupModulesMatch(ctx context.Context, repo *git.Repository,
 		if err != nil {
 			return false, err
 		}
-		if ok, err := trackedSourceMatches(ctx, reader, file, target); !ok || err != nil {
+		if ok, err := trackedSourceMatches(ctx, reader.read, file, target); !ok || err != nil {
 			return false, err
 		}
 	}
