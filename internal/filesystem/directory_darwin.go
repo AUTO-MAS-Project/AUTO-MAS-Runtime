@@ -57,7 +57,11 @@ func InspectManagedDirectory(ctx context.Context, layout *config.Layout, path st
 }
 
 func (o *Operator) openDarwinDirectory(ctx context.Context, path string) (*darwinDirectory, error) {
-	rootPath, relative, err := darwinManagedRelative(ctx, o.layout, path)
+	return openDarwinDirectoryWithin(ctx, o.layout, path)
+}
+
+func openDarwinDirectoryWithin(ctx context.Context, layout *config.Layout, path string) (*darwinDirectory, error) {
+	rootPath, relative, err := darwinManagedRelative(ctx, layout, path)
 	if err != nil {
 		return nil, err
 	}

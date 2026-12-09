@@ -342,10 +342,10 @@ func VerifyTrackedCheckout(ctx context.Context, layout *config.Layout, dir, comm
 			data []byte
 			err  error
 		)
-		if runtime.GOOS == "windows" {
-			data, err = filesystem.ReadExternalFile(ctx, path, limit)
-		} else {
+		if runtime.GOOS == "linux" {
 			data, err = filesystem.ReadManagedFile(ctx, layout, path, limit)
+		} else {
+			data, err = filesystem.ReadExternalFile(ctx, path, limit)
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			return sourceFileSnapshot{}, nil

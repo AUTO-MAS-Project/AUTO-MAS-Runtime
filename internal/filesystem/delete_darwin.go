@@ -49,55 +49,63 @@ func New(ctx context.Context, layout *config.Layout, auditor Auditor, values ...
 		}}, nil
 }
 
-func (o *Operator) authorizeDarwinDelete(ctx context.Context, request DeleteRequest) (CanonicalPath, error) {
+func (o *Operator) authorizeDarwinDelete(ctx context.Context, request DeleteRequest) (CanonicalPath, *config.Layout, error) {
 	if ctx == nil || o == nil || o.layout == nil || !request.Kind.Valid() || request.Target == "" ||
 		validateAuditValue(request.OperationID) != nil || validateAuditValue(request.Reason) != nil {
-		return CanonicalPath{}, ErrInvalidArgument
+		return CanonicalPath{}, nil, ErrInvalidArgument
 	}
 	if err := ctx.Err(); err != nil {
-		return CanonicalPath{}, err
+		return CanonicalPath{}, nil, err
 	}
 	needsVersion := request.Kind == DeleteUVStaging || request.Kind == DeleteUVVersion
 	if needsVersion && request.Version == "" || !needsVersion && request.Version != "" {
-		return CanonicalPath{}, ErrInvalidArgument
+		return CanonicalPath{}, nil, ErrInvalidArgument
 	}
-	root, relative, err := darwinManagedRelative(ctx, o.layout, request.Target)
+	layout := o.layout
+	if request.Kind == DeleteOperationRestore {
+		restoreLayout, err := config.NewLayout(request.RestoreDataRoot, request.RestoreDataRoot)
+		if err != nil {
+			return CanonicalPath{}, nil, ErrInvalidArgument
+		}
+		layout = restoreLayout
+	}
+	root, relative, err := darwinManagedRelative(ctx, layout, request.Target)
 	if err != nil {
-		return CanonicalPath{}, err
+		return CanonicalPath{}, nil, err
 	}
 	target := CanonicalPath{path: filepath.Join(root.path, relative)}
 	expectedPath, exact, err := o.expectedDeletePath(request)
 	if err != nil {
-		return CanonicalPath{}, err
+		return CanonicalPath{}, nil, err
 	}
 	expected, err := Canonicalize(expectedPath)
 	if err != nil {
-		return CanonicalPath{}, err
+		return CanonicalPath{}, nil, err
 	}
 	if exact && !expected.Equal(target) || !exact && (!expected.Contains(target) || filepath.Base(target.path) != "__pycache__") {
-		return CanonicalPath{}, darwinOutside("authorize-delete", target.path)
+		return CanonicalPath{}, nil, darwinOutside("authorize-delete", target.path)
 	}
 	protected := append(o.layout.ProtectedRootDirs(), o.layout.StateDir(), o.layout.AppRoot(), o.layout.RepoDir())
 	for _, path := range protected {
 		boundary, err := Canonicalize(path)
 		if err != nil {
-			return CanonicalPath{}, err
+			return CanonicalPath{}, nil, err
 		}
 		rootOnly := path == o.layout.AppRoot() || path == o.layout.RepoDir()
 		if boundary.Equal(target) || !rootOnly && boundary.Contains(target) {
-			return CanonicalPath{}, darwinOutside("protect-delete", target.path)
+			return CanonicalPath{}, nil, darwinOutside("protect-delete", target.path)
 		}
 	}
-	return target, nil
+	return target, layout, nil
 }
 
 // RemoveTree 先证明整棵树的身份和类型，再删除已授权对象并准确报告部分副作用。
 func (o *Operator) RemoveTree(ctx context.Context, request DeleteRequest) (DeleteResult, error) {
-	target, err := o.authorizeDarwinDelete(ctx, request)
+	target, layout, err := o.authorizeDarwinDelete(ctx, request)
 	if err != nil {
 		return DeleteResult{}, err
 	}
-	parent, openErr := o.openDarwinDirectory(ctx, filepath.Dir(target.path))
+	parent, openErr := openDarwinDirectoryWithin(ctx, layout, filepath.Dir(target.path))
 	if openErr != nil {
 		if isDarwinStableMissing(openErr) {
 			if request.ExpectedIdentity != nil {
