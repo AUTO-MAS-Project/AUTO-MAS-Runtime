@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -73,7 +74,15 @@ func (f *fakeCandidateEnvironment) VerifyCandidate(ctx context.Context, req uv.C
 	return f.verifyFn(ctx, req)
 }
 
+func requireCandidateTestPlatform(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("candidate commands require Windows or Linux")
+	}
+}
+
 func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	t.Parallel()
 
 	const opID = "01K9T7C000A1B2C3D4E5F6G7H8"
@@ -190,6 +199,7 @@ func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
 }
 
 func TestCandidateCommands_InvalidOperationIDRejected(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	t.Parallel()
 
 	appRoot := t.TempDir()
@@ -211,6 +221,7 @@ func TestCandidateCommands_InvalidOperationIDRejected(t *testing.T) {
 }
 
 func TestCandidateCommands_UnsolvableMapsExitCodeAndNonRetryable(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	t.Parallel()
 
 	const opID = "01K9T7N000A1B2C3D4E5F6G7H8"
@@ -250,14 +261,17 @@ func TestCandidateCommands_UnsolvableMapsExitCodeAndNonRetryable(t *testing.T) {
 }
 
 func TestCandidateSolveContract(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	contracttest.Register(t, "candidate solve", candidateContractRunner("candidate solve", "solve"))
 }
 
 func TestCandidatePrepareContract(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	contracttest.Register(t, "candidate prepare", candidateContractRunner("candidate prepare", "prepare"))
 }
 
 func TestCandidateVerifyContract(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	contracttest.Register(t, "candidate verify", candidateContractRunner("candidate verify", "verify"))
 }
 

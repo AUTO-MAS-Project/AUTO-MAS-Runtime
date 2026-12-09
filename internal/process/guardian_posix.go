@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package process
 
@@ -222,12 +222,7 @@ func StartManaged(ctx context.Context, spec StartSpec) (*ManagedProcess, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// 在启动任何后代前证明 pidfd 可用，不能回退有 PID 复用窗口的 Kill。
-	probeFD, err := unix.PidfdOpen(os.Getpid(), 0)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Close(probeFD); err != nil {
+	if err := probeSessionSignaling(); err != nil {
 		return nil, err
 	}
 	executable, err := os.Executable()

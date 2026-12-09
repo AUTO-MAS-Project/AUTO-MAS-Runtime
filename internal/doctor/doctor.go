@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -91,6 +92,7 @@ type Report struct {
 // Probes 是 doctor 需要注入替身的只读探测点。
 type Probes struct {
 	PythonExecutable    func(context.Context, *config.Layout) (string, error)
+	VenvInterpreter     func(context.Context, *config.Layout, string) error
 	UVVersion           func(ctx context.Context, exePath string) (string, error)
 	UVVersionWithLayout func(ctx context.Context, layout *config.Layout, exePath string) (string, error)
 	DiskFree            func(ctx context.Context, path string) (uint64, error)
@@ -290,12 +292,17 @@ func (s *Service) checkAppRoot(context.Context) Check {
 // 只查目录是否存在不够：真机上出现过「目录与 Scripts\python.exe 都在、只有 pyvenv.cfg
 // 被删掉」的残骸，CPython 因此一启动就以 `No pyvenv.cfg file` 退出，而 doctor 会报 ok，
 // 用户拿不到任何线索。目录整体不存在仍归 missing（尚未部署），目录在但结构不完整归 error。
-func (s *Service) checkVenv(context.Context) Check {
+func (s *Service) checkVenv(ctx context.Context) Check {
 	if check := specVenv.directory(s.layout.VenvDir()); check.Status != StatusOK {
 		return check
 	}
 	report := filesystem.InspectVenv(s.layout)
 	if report.Intact {
+		if s.probes.VenvInterpreter != nil {
+			if err := s.probes.VenvInterpreter(ctx, s.layout, s.layout.VenvPythonExecutable()); err != nil {
+				return specVenv.failedBecause("虚拟环境解释器不可用", err)
+			}
+		}
 		return specVenv.ok("虚拟环境完整", nil)
 	}
 	names := make([]string, 0, len(report.Missing))
@@ -412,11 +419,27 @@ func (s *Service) checkPython(ctx context.Context) Check {
 		var err error
 		path, err = s.probes.PythonExecutable(ctx, s.layout)
 		if err != nil {
+			if errors.Is(err, filesystem.ErrExecutableArchitecture) {
+				return specPython.failedBecause("无法探测受管 Python 架构", err)
+			}
 			return specPython.missing("未找到受管 Python")
+		}
+		if runtime.GOOS == "darwin" {
+			// uv 官方安装可通过次版本目录别名返回解释器。先解析，再检查实际目标是否仍在受管根内。
+			path, err = filepath.EvalSymlinks(path)
+			if errors.Is(err, fs.ErrNotExist) {
+				return specPython.missing("未找到受管 Python")
+			}
+			if err != nil {
+				return specPython.failedBecause("无法解析受管 Python 路径", err)
+			}
 		}
 		inside, err := filesystem.PathContains(ctx, s.layout.PythonDir(), path)
 		if err != nil || !inside {
 			return specPython.failed("受管 Python 路径身份不安全")
+		}
+		if err := validateProbeExecutable(ctx, path); err != nil {
+			return specPython.failedBecause("受管 Python 解释器不可用", err)
 		}
 	}
 	if fileInfo, err := os.Stat(path); err != nil || !fileInfo.Mode().IsRegular() {
@@ -548,6 +571,8 @@ func errorKind(err error) string {
 		return "not-found"
 	case errors.Is(err, fs.ErrPermission):
 		return "access-denied"
+	case errors.Is(err, filesystem.ErrExecutableArchitecture):
+		return "architecture-mismatch"
 	case errors.Is(err, errMalformedPayload), errors.Is(err, os.ErrInvalid):
 		return "invalid"
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):

@@ -30,6 +30,11 @@ func validateOperationID(value string) error {
 	return nil
 }
 
+// ValidateProductVersion 暴露受管环境与交接共用的安全产品版本校验。
+func ValidateProductVersion(value string) error {
+	return validateProductVersion(value)
+}
+
 func validateProductVersion(value string) error {
 	if len(value) < 2 || len(value) > maxProductVersionBytes || value[0] != 'v' {
 		return validationError("version")

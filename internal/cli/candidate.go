@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 
 	"github.com/spf13/cobra"
 
@@ -17,6 +18,13 @@ type candidateEnvironmentService interface {
 	SolveCandidate(context.Context, uv.CandidateSolveRequest) (uv.CandidateSolveResult, error)
 	PrepareCandidate(context.Context, uv.CandidatePrepareRequest) (uv.CandidatePrepareResult, error)
 	VerifyCandidate(context.Context, uv.CandidateVerifyRequest) (uv.CandidateVerifyResult, error)
+}
+
+func candidateCapabilities() []string {
+	if platformCommandError(runtime.GOOS, runtime.GOARCH, "candidate solve", protocol.StageCandidateSolve) != nil {
+		return nil
+	}
+	return []string{string(protocol.CapabilityCandidateSolveV1)}
 }
 
 func candidateGroup(deps *deps) *cobra.Command {
@@ -39,7 +47,7 @@ func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, st
 		RunE: func(c *cobra.Command, _ []string) error {
 			deps.exitCode = runOperationWithStdinCancel(
 				deps.ctx, deps, commandPath(c), stage,
-				[]string{string(protocol.CapabilityStdinCancel), string(protocol.CapabilityCandidateSolveV1)},
+				append([]string{string(protocol.CapabilityStdinCancel)}, candidateCapabilities()...),
 				func(ctx context.Context, emitter *protocol.Emitter) (success sessionSuccess, returnErr error) {
 					opID, err := c.Flags().GetString("operation-id")
 					if err != nil || !protocol.ValidOperationID(opID) {

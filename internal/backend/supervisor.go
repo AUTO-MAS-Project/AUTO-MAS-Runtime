@@ -334,14 +334,18 @@ func (s *ManagedSupervisor) Supervise(ctx context.Context, request Request) (ret
 	gate := &streamGate{stage: protocol.StageBackendSpawn}
 	sink := s.streamSink(request, logger, gate)
 	processOwned := false
+	cwd, entry, err := operationPaths(ctx, s.layout.AppRoot(), s.layout.RepoDir(), s.layout.BackendEntryFile())
+	if err != nil {
+		return err
+	}
 	proc, err := s.deps.UV.StartManaged(ctx, []string{
-		"run", "--project", s.layout.RepoDir(), "--no-sync", s.layout.BackendEntryFile(),
+		"run", "--project", s.layout.RepoDir(), "--no-sync", entry,
 	}, uv.ManagedOptions{
 		RunOptions: uv.RunOptions{
 			Stage: protocol.StageBackendSpawn,
 			// cwd 是 app-root 而不是 repo：后端相对 cwd 创建的用户数据必须留在
 			// workspace sync 整体替换范围之外（增补 1 C6）。入口随之改传绝对路径。
-			WorkingDir: s.layout.AppRoot(),
+			WorkingDir: cwd,
 			ProjectDir: s.layout.RepoDir(),
 			Line:       nil,
 		},
@@ -900,6 +904,7 @@ func (s *ManagedSupervisor) cleanupProcess(ctx context.Context, proc ManagedProc
 		}
 		processErr = errors.Join(processErr, mapCleanupProcessError("wait", withoutExpectedCancellation(waitErr, cleanupCtx.Err() != nil)))
 	}
+	treeConfirmedEmpty := waitEmptyErr == nil
 	if waitEmptyErr != nil {
 		// 根进程可能已退出但后代仍占用 Job；先强制终止，再次 Wait/WaitEmpty，
 		// 只有第二次确认空树才允许后续成功收口。
@@ -911,6 +916,7 @@ func (s *ManagedSupervisor) cleanupProcess(ctx context.Context, proc ManagedProc
 		}
 		terminateErr := proc.Terminate(1)
 		forceEmptyErr := proc.WaitEmpty(forceCtx)
+		treeConfirmedEmpty = forceEmptyErr == nil
 		exitResult, waitErr := proc.Wait(forceCtx)
 		if !errors.Is(waitErr, context.DeadlineExceeded) {
 			outcome.details["exitCode"] = exitResult.ExitCode
@@ -936,7 +942,14 @@ func (s *ManagedSupervisor) cleanupProcess(ctx context.Context, proc ManagedProc
 		processErr = errors.Join(processErr, mapCleanupProcessError("snapshot", snapshotErr))
 	}
 	resultErr := processErr
-	if tx != nil {
+	// A later operation process can only observe the lock and backend.json.
+	// Keep the existing transaction if the owning Job never confirmed an empty tree.
+	keepTransaction := false
+	if !treeConfirmedEmpty {
+		_, statErr := os.Lstat(filepath.Join(s.layout.StateDir(), "operations", "active.json"))
+		keepTransaction = !errors.Is(statErr, os.ErrNotExist)
+	}
+	if tx != nil && !keepTransaction {
 		resourceCtx, resourceCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		if err := s.deps.State.RemoveBackendTransaction(resourceCtx, tx); err != nil {
 			resultErr = errors.Join(resultErr, mapStateCleanupError(err))

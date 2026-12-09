@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/sys/windows"
 
@@ -153,7 +151,14 @@ func (o *Operator) authorizeDeleteRequest(
 	if err != nil {
 		return authorizedDelete{}, err
 	}
-	appRoot, err := canonicalizeContextWith(ctx, o.layout.AppRoot(), o.api)
+	root := o.layout.AppRoot()
+	if request.Kind == DeleteOperationRestore {
+		root = request.RestoreDataRoot
+		if err := rejectRawReparseChain(ctx, request.Target, o.api); err != nil {
+			return authorizedDelete{}, err
+		}
+	}
+	appRoot, err := canonicalizeContextWith(ctx, root, o.api)
 	if err != nil {
 		return authorizedDelete{}, err
 	}
@@ -183,8 +188,8 @@ func (o *Operator) authorizeDeleteRequest(
 	if err != nil {
 		return authorizedDelete{}, err
 	}
-	root := &chain.objects[len(chain.objects)-1]
-	if request.ExpectedIdentity != nil && !matchesDirectoryIdentity(request.ExpectedIdentity, root.identity) {
+	pinned := &chain.objects[len(chain.objects)-1]
+	if request.ExpectedIdentity != nil && (!exists || !matchesDirectoryIdentity(request.ExpectedIdentity, pinned.identity)) {
 		return authorizedDelete{}, errors.Join(
 			&FileError{Operation: "delete-identity", Path: target.String(), Err: ErrIdentityChanged},
 			chain.close(),
@@ -195,65 +200,8 @@ func (o *Operator) authorizeDeleteRequest(
 		target:  target,
 		exists:  exists,
 		chain:   chain,
-		root:    root,
+		root:    pinned,
 	}, nil
-}
-
-func validateAuditValue(value string) error {
-	if value == "" || strings.ContainsAny(value, "\x00\r\n") ||
-		!utf8.ValidString(value) || utf8.RuneCountInString(value) > 512 {
-		return ErrInvalidArgument
-	}
-	return nil
-}
-
-func (o *Operator) expectedDeletePath(
-	request DeleteRequest,
-) (string, bool, error) {
-	switch request.Kind {
-	case DeleteUVCache:
-		return o.layout.UVCacheDir(), true, nil
-	case DeleteUVVersion:
-		path, err := o.layout.UVVersionDir(request.Version)
-		return path, true, wrapLayoutArgument(err)
-	case DeleteManagedVenv:
-		return o.layout.VenvDir(), true, nil
-	case DeleteManagedPython:
-		return o.layout.PythonDir(), true, nil
-	case DeleteRepositoryUpdate:
-		path, err := o.layout.RepoUpdateDir(request.OperationID)
-		return path, true, wrapLayoutArgument(err)
-	case DeleteRepositoryRetired:
-		path, err := o.layout.RepoPreviousDir(request.OperationID)
-		return path, true, wrapLayoutArgument(err)
-	case DeleteDownloadTemporary:
-		return o.layout.DownloadCacheDir(), true, nil
-	case DeleteUVStaging:
-		path, err := o.layout.UVStagingDir(request.Version, request.OperationID)
-		return path, true, wrapLayoutArgument(err)
-	case DeletePythonCache:
-		return o.layout.RepoDir(), false, nil
-	case DeleteBuildCache:
-		return o.layout.BuildCacheDir(), true, nil
-	case DeleteDependencySync:
-		path, err := o.layout.DependencySyncDir(request.OperationID)
-		return path, true, wrapLayoutArgument(err)
-	case DeleteSolveStaging:
-		path, err := o.layout.SolveStagingDir(request.OperationID)
-		return path, true, wrapLayoutArgument(err)
-	case DeleteCandidateVenv:
-		path, err := o.layout.CandidateVenvDir(request.OperationID)
-		return path, true, wrapLayoutArgument(err)
-	default:
-		return "", false, ErrInvalidArgument
-	}
-}
-
-func wrapLayoutArgument(err error) error {
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("%w: layout getter: %w", ErrInvalidArgument, err)
 }
 
 func (o *Operator) authorizePythonCache(
@@ -319,7 +267,7 @@ func (o *Operator) pinDeleteTarget(
 	appRoot CanonicalPath,
 	target CanonicalPath,
 ) (*pinnedChain, bool, error) {
-	rootParent, err := canonicalizeContextWith(ctx, filepath.Dir(o.layout.AppRoot()), o.api)
+	rootParent, err := canonicalizeContextWith(ctx, filepath.Dir(appRoot.String()), o.api)
 	if err != nil {
 		return nil, false, err
 	}

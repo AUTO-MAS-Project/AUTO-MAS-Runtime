@@ -167,6 +167,36 @@ func TestFetch_AllSlowSourcesAreNotDemoted(t *testing.T) {
 	}
 }
 
+// TestChunkPlan_TailDemotionDoesNotLoseRequeuedTail 锁定受控时序：慢源在快源进入 awaitChange
+// 之前即完成剩余尾片回队并注销在飞，快源无需取消即可立即唤醒并接手尾片。
+func TestChunkPlan_TailDemotionDoesNotLoseRequeuedTail(t *testing.T) {
+	clock := newFakeClock()
+	plan := newChunkPlan(clock.now)
+	piece := chunk{start: 0, end: 16<<10 - 1}
+	slowCtx := plan.begin(context.Background(), "a", piece)
+	plan.progress("a", 1024)
+	clock.advance(slowSourceMinAge)
+
+	demoted, retryAfter := plan.demoteTailLaggard("b", true)
+	if !demoted || retryAfter != 0 || slowCtx.Err() == nil {
+		t.Fatalf("demoteTailLaggard = (%v, %v), slowCtx.Err=%v; want (true, 0) with cancelled slow ctx", demoted, retryAfter, slowCtx.Err())
+	}
+
+	// 慢源在快源调用 awaitChange 之前即把剩余范围回队并退出在飞（原实现会在此处丢唤醒）。
+	remaining := chunk{start: 1024, end: piece.end}
+	plan.endAndPush("a", &remaining)
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if !plan.awaitChange(waitCtx) {
+		t.Fatal("awaitChange blocked until context cancellation after tail was already requeued")
+	}
+	got, ok := plan.pop()
+	if !ok || got != remaining {
+		t.Fatalf("pop() = (%+v, %v), want (%+v, true)", got, ok, remaining)
+	}
+}
+
 // gateOnSourceProgress 返回一个进度回调：当 source 累计交付达到 bytes 时关闭 gate（只关一次）。
 func gateOnSourceProgress(source string, bytes int64, gate chan struct{}) func(Progress) error {
 	var once sync.Once

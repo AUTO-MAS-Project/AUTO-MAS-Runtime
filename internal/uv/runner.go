@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -429,6 +430,11 @@ func (r *UVRunner) CheckVersion(
 
 // CheckVersionWithOptions 使用调用方显式提供的路径上下文验证受管 uv 版本。
 func (r *UVRunner) CheckVersionWithOptions(ctx context.Context, expected string, options RunOptions) error {
+	if runtime.GOOS == "darwin" && r != nil && r.Executable != "" && ctx != nil && ctx.Err() == nil {
+		if err := checkDarwinUVExecutable(ctx, r.Executable, expected, options.Stage); err != nil {
+			return err
+		}
+	}
 	result, err := r.Run(ctx, []string{"--version"}, options)
 	if err != nil {
 		return err

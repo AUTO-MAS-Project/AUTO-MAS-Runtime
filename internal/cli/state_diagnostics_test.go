@@ -45,6 +45,7 @@ func TestBootstrap_EarlyStateFailureIsRecorded(t *testing.T) {
 	recorder := &telemetryRecorderSpy{}
 	code := Execute(t.Context(), []string{"--app-root", root, "--output", "ndjson", "bootstrap", "--version", "v5.8.0"},
 		IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr}, WithCWD(root),
+		withTelemetryTestPlatform,
 		WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder { return recorder }),
 		WithEnvironmentStateStoreFactory(func(context.Context, *config.Layout, func() time.Time) (environmentStateStore, error) {
 			return store, nil

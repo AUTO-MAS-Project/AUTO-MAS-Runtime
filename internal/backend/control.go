@@ -1152,10 +1152,8 @@ func (s *ManagedSupervisor) controlPreflight(ctx context.Context, request Reques
 	}
 	if modeForRequest(request) == ModeDevelopment {
 		if request.ReuseManagedEnvironment {
-			for _, path := range []string{s.layout.VenvConfigFile(), s.layout.VenvPythonExecutable()} {
-				if err := inspectDevelopmentObject(ctx, path, false); err != nil {
-					return state.EnvironmentState{}, state.Revision{}, newError(protocol.CodeEnvironmentBroken, protocol.StageBackendSpawn, "发行版虚拟环境不可用，请先正常启动发行版完成初始化", map[string]any{"field": "managed_venv", "reason": developmentPathReason(err)}, err)
-				}
+			if err := s.inspectReusedManagedEnvironment(ctx); err != nil {
+				return state.EnvironmentState{}, state.Revision{}, managedVenvUnavailable(protocol.StageBackendSpawn, err)
 			}
 		}
 		if err := s.deps.UV.Check(ctx, uv.RunOptions{
@@ -1356,6 +1354,10 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 	} else {
 		identity = &uv.SupervisionIdentity{Version: revision.Version, Commit: revision.Commit}
 	}
+	workingDir, entryArgument, err := operationPaths(ctx, workingDir, projectDir, entryArgument)
+	if err != nil {
+		return nil, err
+	}
 	logger, err := s.deps.Logger(ctx, request)
 	if err != nil || logger == nil {
 		if logger != nil {
@@ -1427,6 +1429,15 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 		// 避免 uv 因开发项目的 Python 版本要求变化而替换发行环境。
 		args = []string{"run", "--no-project", "--no-python-downloads", "--python", s.layout.VenvPythonExecutable(), "python", entryArgument}
 		runOptions.Environment = map[string]string{"PYTHONDONTWRITEBYTECODE": "1"}
+	}
+	if restarting {
+		if runOptions.Environment == nil {
+			runOptions.Environment = map[string]string{}
+		}
+		// 恢复还原与定时补跑游标仅作用于首次交接启动，自动重拉回归普通重启语义。
+		runOptions.Environment["AUTO_MAS_RESTORE_MANIFEST"] = ""
+		runOptions.Environment["AUTO_MAS_START_REASON"] = "restart"
+		runOptions.Environment["AUTO_MAS_TIMED_RESUME_FROM"] = ""
 	}
 	proc, err := s.deps.UV.StartManaged(ctx, args, uv.ManagedOptions{
 		DeferBusinessStart: request.DeferBusinessStart,

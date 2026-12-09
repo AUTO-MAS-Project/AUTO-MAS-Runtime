@@ -170,6 +170,9 @@ func (r *Recovery) Recover(
 			errInvalidRecoveryRequest,
 		)
 	}
+	if err := excludeOperationSwap(r.layout); err != nil {
+		return RecoveryResult{}, err
+	}
 	// workspace stage 是后台准备事务。它故意跨越一次 Runtime 进程生命周期，
 	// 在下次 bootstrap 之前不得按中断事务清理暂存仓库。
 	if transaction.state.Command == "workspace stage" && transaction.state.Stage == protocol.StageWorkspaceVerify {
@@ -344,7 +347,7 @@ func (r *Recovery) classifyPath(
 		closeErr := lease.Close()
 		return recoveryPath{}, errors.Join(filesystem.ErrIdentityChanged, closeErr)
 	}
-	snapshot, inspectErr := r.reader.Inspect(ctx, path)
+	snapshot, inspectErr := r.reader.Inspect(ctx, repositoryAccess{path: path, lease: lease})
 	closeErr := lease.Close()
 	if closeErr != nil {
 		inspectErr = errors.Join(inspectErr, closeErr)

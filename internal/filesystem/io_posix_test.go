@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package filesystem_test
 
@@ -98,6 +98,43 @@ func TestRuntimeLogFiles_RemoveRejectsChangedInodeGeneration(t *testing.T) {
 	}
 	if got, readErr := os.ReadFile(path); readErr != nil || string(got) != string(replacement) {
 		t.Fatalf("replacement = %q, %v", got, readErr)
+	}
+	if err = logs.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRuntimeLogFiles_OversizedLogCanBeRemoved 验证超过 MaxRuntimeLogBytes 的遗留日志仍可被安全清理。
+func TestRuntimeLogFiles_OversizedLogCanBeRemoved(t *testing.T) {
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs, err := filesystem.NewRuntimeLogFiles(t.Context(), layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := logs.OpenAppend(t.Context(), "doctor", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := writer.Path()
+	if _, err = writer.Write([]byte("oversized\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Truncate(path, filesystem.MaxRuntimeLogBytes+4096); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := logs.List(t.Context())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("List(oversized) = %d, %v, want 1", len(entries), err)
+	}
+	if result, err := logs.Remove(t.Context(), entries[0]); err != nil || !result.MutationApplied {
+		t.Fatalf("Remove(oversized) = %+v, %v, want applied", result, err)
 	}
 	if err = logs.Close(); err != nil {
 		t.Fatal(err)

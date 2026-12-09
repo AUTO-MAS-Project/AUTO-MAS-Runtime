@@ -86,10 +86,14 @@ func TestUVDownloadProgress_CarriesItemSourceAndRate(t *testing.T) {
 	now := time.Date(2026, 9, 11, 20, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	progress := uvDownloadProgressWithClock(emitter, clock)
+	artifact, err := uv.CurrentArtifact()
+	if err != nil {
+		t.Fatal(err)
+	}
 	steps := []mirror.DownloadProgress{
-		{Received: 0, Total: 19013455, Percent: 0, Source: "edgeone-gh-proxy", FileName: uv.WindowsX64Artifact},
-		{Received: 4_000_000, Total: 19013455, Percent: 21.04, Source: "edgeone-gh-proxy", FileName: uv.WindowsX64Artifact},
-		{Received: 19013455, Total: 19013455, Percent: 100, Source: "edgeone-gh-proxy", FileName: uv.WindowsX64Artifact},
+		{Received: 0, Total: 19013455, Percent: 0, Source: "edgeone-gh-proxy", FileName: artifact.Name},
+		{Received: 4_000_000, Total: 19013455, Percent: 21.04, Source: "edgeone-gh-proxy", FileName: artifact.Name},
+		{Received: 19013455, Total: 19013455, Percent: 100, Source: "edgeone-gh-proxy", FileName: artifact.Name},
 	}
 	for index, step := range steps {
 		if index > 0 {
@@ -110,7 +114,7 @@ func TestUVDownloadProgress_CarriesItemSourceAndRate(t *testing.T) {
 		t.Fatalf("uv.download events = %d, want 3", len(downloads))
 	}
 	for _, event := range downloads {
-		if eventString(event, "item") != uv.WindowsX64Artifact || eventString(event, "source") != "edgeone-gh-proxy" {
+		if eventString(event, "item") != artifact.Name || eventString(event, "source") != "edgeone-gh-proxy" {
 			t.Fatalf("event item/source = %q/%q", eventString(event, "item"), eventString(event, "source"))
 		}
 	}
@@ -132,6 +136,10 @@ func TestUVBootstrap_ColdDownloadUsesPlatformArtifact(t *testing.T) {
 		filename = "uv-x86_64-unknown-linux-gnu.tar.gz"
 	case "linux/arm64":
 		filename = "uv-aarch64-unknown-linux-gnu.tar.gz"
+	case "darwin/amd64":
+		filename = "uv-x86_64-apple-darwin.tar.gz"
+	case "darwin/arm64":
+		filename = "uv-aarch64-apple-darwin.tar.gz"
 	case "windows/amd64":
 		filename = "uv-x86_64-pc-windows-msvc.zip"
 	default:

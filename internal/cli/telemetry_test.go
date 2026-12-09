@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -98,10 +99,16 @@ func (w *resultTrackingWriter) Write(value []byte) (int, error) {
 	return n, err
 }
 
+func withTelemetryTestPlatform(values *options) error {
+	values.telemetryGOOS = "linux"
+	return nil
+}
+
 func executeWithTelemetry(t *testing.T, args []string, recorder telemetry.Recorder, output io.Writer, additional ...Option) int {
 	t.Helper()
 	t.Setenv("AUTO_MAS_TELEMETRY", "enabled")
 	options := []Option{
+		withTelemetryTestPlatform,
 		WithCWD(t.TempDir()),
 		WithClock(func() time.Time { return time.Date(2026, 8, 11, 8, 0, 0, 0, time.UTC) }),
 		WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder { return recorder }),
@@ -156,6 +163,7 @@ func TestRunOperation_OfflineHasZeroTelemetryNetworkCalls(t *testing.T) {
 	t.Setenv("AUTO_MAS_TELEMETRY", "enabled")
 	code := Execute(context.Background(), []string{"--output", "ndjson", "--offline", "version"},
 		IO{In: strings.NewReader(""), Out: &stdout, Err: io.Discard},
+		withTelemetryTestPlatform,
 		WithCWD(t.TempDir()),
 		WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder { factoryCalls.Add(1); return &telemetryRecorderSpy{} }),
 	)
@@ -581,6 +589,7 @@ func TestRunOperation_CancelledDoesNotReportSentry(t *testing.T) {
 	t.Setenv("AUTO_MAS_TELEMETRY", "enabled")
 	var stdout bytes.Buffer
 	code := Execute(ctx, []string{"--output", "ndjson", "version"}, IO{In: strings.NewReader(""), Out: &stdout, Err: io.Discard},
+		withTelemetryTestPlatform,
 		WithCWD(t.TempDir()), WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder { return recorder }))
 	if code != protocol.ExitCodeOperationCancelled {
 		t.Fatalf("exit code = %d, want %d", code, protocol.ExitCodeOperationCancelled)
@@ -597,6 +606,7 @@ func TestRunOperation_DisabledSkipsTelemetryFactory(t *testing.T) {
 	t.Setenv("AUTO_MAS_SENTRY_DSN", "https://public@example.invalid/1")
 	var stdout bytes.Buffer
 	code := Execute(context.Background(), []string{"--output", "ndjson", "version"}, IO{In: strings.NewReader(""), Out: &stdout, Err: io.Discard},
+		withTelemetryTestPlatform,
 		WithCWD(t.TempDir()), WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder {
 			factoryCalls.Add(1)
 			return &telemetryRecorderSpy{}
@@ -639,6 +649,7 @@ func TestRunOperation_AllCommandPathsCloseTelemetryOnCancellation(t *testing.T) 
 			args := append([]string{"--output", "ndjson"}, test.args...)
 			var stdout bytes.Buffer
 			code := Execute(ctx, args, IO{In: strings.NewReader(""), Out: &stdout, Err: io.Discard},
+				withTelemetryTestPlatform,
 				WithCWD(t.TempDir()), WithTelemetryFactory(func(telemetry.Config) telemetry.Recorder { return recorder }))
 			if code != protocol.ExitCodeOperationCancelled {
 				t.Fatalf("exit code = %d, want %d; stdout=%s", code, protocol.ExitCodeOperationCancelled, stdout.String())
@@ -699,8 +710,12 @@ func TestBackendSupervise_TelemetryClosesOnShutdown(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
 	_, closes, _ := recorder.snapshot()
-	if closes != 1 {
-		t.Fatalf("close calls = %d, want 1", closes)
+	wantCloses := 1
+	if runtime.GOOS == "darwin" {
+		wantCloses = 0
+	}
+	if closes != wantCloses {
+		t.Fatalf("close calls = %d, want %d", closes, wantCloses)
 	}
 	events := parseNDJSON(t, stdout.String())
 	if got := eventType(events[len(events)-1]); got != string(protocol.TypeResult) {
@@ -761,10 +776,16 @@ func TestBackendSupervise_ControlReaderPanicReportsSentry(t *testing.T) {
 		t.Fatalf("exit code = %d, want %d", code, protocol.ExitCodePreconditionFailed)
 	}
 	internal, closes, _ := recorder.snapshot()
-	if len(internal) != 1 || !internal[0].Panic || closes != 1 {
-		t.Fatalf("telemetry = internal:%d panic:%v close:%d, want 1/true/1", len(internal), len(internal) == 1 && internal[0].Panic, closes)
+	if runtime.GOOS == "darwin" {
+		if len(internal) != 0 || closes != 0 {
+			t.Fatalf("Darwin telemetry emitted %d observations and %d closes, want zero", len(internal), closes)
+		}
+	} else {
+		if len(internal) != 1 || !internal[0].Panic || closes != 1 {
+			t.Fatalf("telemetry = internal:%d panic:%v close:%d, want 1/true/1", len(internal), len(internal) == 1 && internal[0].Panic, closes)
+		}
+		assertPanicFrameModules(t, internal[0].PanicFrames)
 	}
-	assertPanicFrameModules(t, internal[0].PanicFrames)
 	if strings.Contains(stdout.String(), "secret stdin panic") || strings.Contains(stderr.String(), "secret stdin panic") {
 		t.Fatal("raw control reader panic leaked to process output")
 	}

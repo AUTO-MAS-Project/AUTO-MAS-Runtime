@@ -268,8 +268,13 @@ func runBootstrap(
 	venvIntact := filesystem.InspectVenv(deps.global.layout).Intact
 	if (ifNeeded || reuseReadyEnvironment) && venvIntact && !workspaceResult.Changed && workspaceResult.Status == protocol.StateReadyToStart &&
 		initial.Status == protocol.StateReadyToStart && initial.LastSuccessful.Version == revision.Version() && initial.LastSuccessful.Commit == revision.Commit() {
-		ready, err := checkBootstrapReadiness(ctx, deps, service, emitter, revision, operationLogger, reuseReadyEnvironment)
+		ready, spec, err := checkBootstrapReadiness(ctx, deps, service, emitter, revision, operationLogger, reuseReadyEnvironment)
 		if err != nil {
+			if errors.Is(err, filesystem.ErrExecutableArchitecture) &&
+				findOperationErrorCode(err, protocol.CodeDependencySyncFailed) != nil {
+				return sessionSuccess{}, persistM5FailureWithLifecycle(ctx, emitter, store, deps.global.layout, initial,
+					revision, uvExecutable, spec, operationLogger, machine, protocol.StageDependenciesCheck, err)
+			}
 			return sessionSuccess{}, errors.Join(err, rollbackM5Preparation(emitter, machine, protocol.StageDependenciesCheck, "运行环境检查未完成"))
 		}
 		if ready {
@@ -453,15 +458,15 @@ func checkBootstrapReadiness(
 	revision gitrepo.Revision,
 	logger workspaceLogger,
 	checkManagedPython bool,
-) (bool, error) {
+) (bool, uv.PythonSpec, error) {
+	var spec uv.PythonSpec
 	if err := emitM5Progress(emitter, protocol.StageDependenciesCheck, protocol.ProgressRunning, "正在检查当前运行环境"); err != nil {
-		return false, err
+		return false, spec, err
 	}
 	policy, err := mirror.NewPolicy(mirror.PolicySpec{Offline: true})
 	if err != nil {
-		return false, err
+		return false, spec, err
 	}
-	var spec uv.PythonSpec
 	if checkManagedPython {
 		python, err := service.CheckPython(ctx, uv.PythonRequest{
 			ProjectDir: deps.global.layout.RepoDir(), PythonInstallDir: deps.global.layout.PythonDir(),
@@ -469,19 +474,19 @@ func checkBootstrapReadiness(
 			Branch: revision.Branch(), Commit: revision.Commit(), MirrorPolicy: policy, Line: uvLogLine(logger),
 		})
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, ctxErr
+			return false, spec, ctxErr
 		}
 		if err != nil {
 			if !bootstrapCheckNeedsPreparation(err, protocol.CodePythonVersionMismatch) {
-				return false, err
+				return false, spec, err
 			}
-			return false, emitM5Progress(emitter, protocol.StageDependenciesCheck, protocol.ProgressFailed, "受管 Python 未就绪，正在重新准备")
+			return false, spec, emitM5Progress(emitter, protocol.StageDependenciesCheck, protocol.ProgressFailed, "受管 Python 未就绪，正在重新准备")
 		}
 		spec = python.Spec
 	} else {
 		spec, err = service.ReadPythonSpec(ctx, deps.global.layout.RepoDir())
 		if err != nil {
-			return false, err
+			return false, spec, err
 		}
 	}
 	result, err := service.CheckDependencies(ctx, uv.DependenciesRequest{
@@ -491,18 +496,18 @@ func checkBootstrapReadiness(
 		Line: uvLogLine(logger),
 	})
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return false, ctxErr
+		return false, spec, ctxErr
 	}
 	if err != nil {
 		if !bootstrapCheckNeedsPreparation(err, protocol.CodeDependencySyncFailed) {
-			return false, err
+			return false, spec, err
 		}
-		return false, emitM5Progress(emitter, protocol.StageDependenciesCheck, protocol.ProgressFailed, "当前运行环境未同步，正在重新准备")
+		return false, spec, emitM5Progress(emitter, protocol.StageDependenciesCheck, protocol.ProgressFailed, "当前运行环境未同步，正在重新准备")
 	}
 	if !result.LockfileChecked || !result.Synchronized {
-		return false, emitM5Progress(emitter, protocol.StageDependenciesCheck, protocol.ProgressFailed, "未确认运行环境就绪，正在重新准备")
+		return false, spec, emitM5Progress(emitter, protocol.StageDependenciesCheck, protocol.ProgressFailed, "未确认运行环境就绪，正在重新准备")
 	}
-	return true, emitM5Progress(emitter, protocol.StageDependenciesCheck, protocol.ProgressSucceeded, "当前运行环境检查通过")
+	return true, spec, emitM5Progress(emitter, protocol.StageDependenciesCheck, protocol.ProgressSucceeded, "当前运行环境检查通过")
 }
 
 // bootstrapCheckNeedsPreparation 只将已完成的 uv 不健康检查归入准备，保留执行与输出故障。
