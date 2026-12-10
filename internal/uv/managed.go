@@ -95,7 +95,9 @@ func (r *UVRunner) StartManaged(
 		if err := validateSupervisionLaunchContext(*options.LaunchContext); err != nil {
 			return nil, newError(protocol.CodeUVExecFailed, options.Stage, "uv 执行失败", map[string]any{}, err)
 		}
-		supervision[autoMASOperationID] = options.LaunchContext.OperationID
+		if options.LaunchContext.OperationID != "" {
+			supervision[autoMASOperationID] = options.LaunchContext.OperationID
+		}
 		supervision[autoMASStartReason] = options.LaunchContext.StartReason
 		if options.LaunchContext.TimedResumeFrom != "" {
 			supervision[autoMASTimedResumeFrom] = options.LaunchContext.TimedResumeFrom
@@ -293,7 +295,8 @@ func validSupervisionVersion(version string) bool {
 }
 
 func validateSupervisionLaunchContext(context SupervisionLaunchContext) error {
-	if !protocol.ValidOperationID(context.OperationID) {
+	// 操作编号只在确有跨进程交接时出现；普通启动为空，不注入。
+	if context.OperationID != "" && !protocol.ValidOperationID(context.OperationID) {
 		return errors.New("supervised operation id must be a canonical ULID")
 	}
 	switch context.StartReason {

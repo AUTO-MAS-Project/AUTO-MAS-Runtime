@@ -236,6 +236,33 @@ func TestBackendSupervise_HandoffFieldsValidatedBeforeSession(t *testing.T) {
 		if captured.StartReason != "update_restart" || captured.TimedResumeFrom != "2026-12-09T10:00:00Z" || captured.RestoreManifest != manifest {
 			t.Fatalf("request handoff = %q/%q/%q, want env values", captured.StartReason, captured.TimedResumeFrom, captured.RestoreManifest)
 		}
+		// 没传交接操作号：会话仍有关联编号，但不能当交接操作号下发给后端。
+		if captured.OperationID == "" || captured.HandoffOperationID != "" {
+			t.Fatalf("operation ids = %q/%q, want session id only", captured.OperationID, captured.HandoffOperationID)
+		}
+	})
+
+	t.Run("explicit operation id becomes handoff", func(t *testing.T) {
+		t.Setenv("AUTO_MAS_OPERATION_ID", "01BX5ZZKBKACTAV9WEVGEMMVRZ")
+		var captured backend.Request
+		var stdout, stderr bytes.Buffer
+		code := Execute(
+			context.Background(),
+			[]string{"--app-root", t.TempDir(), "--output", "ndjson", "backend", "supervise", "--mode", "managed"},
+			IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr},
+			WithBackendFactory(func(context.Context, *config.Layout, io.Writer, func() time.Time, mirror.Policy) (backendService, error) {
+				return backendServiceFunc(func(_ context.Context, request backend.Request) error {
+					captured = request
+					return nil
+				}), nil
+			}),
+		)
+		if code != protocol.ExitCodeSuccess {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if captured.HandoffOperationID != "01BX5ZZKBKACTAV9WEVGEMMVRZ" {
+			t.Fatalf("handoff operation id = %q, want env value", captured.HandoffOperationID)
+		}
 	})
 }
 

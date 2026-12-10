@@ -25,6 +25,10 @@ type Request struct {
 	AllowLegacyBusinessStart bool
 	startupDeadline          time.Time
 	OperationID              string
+	// HandoffOperationID 是调用方显式交接的操作编号（--operation-id 或 AUTO_MAS_OPERATION_ID），
+	// 只有它非空才注入后端的 AUTO_MAS_OPERATION_ID；OperationID 是每次监督会话都有的事件关联编号，
+	// 后端把 AUTO_MAS_OPERATION_ID 非空视为受管操作接管期，两者不能混用。
+	HandoffOperationID string
 	// StartReason 标识后端为何被本次 Runtime 监督启动。
 	StartReason string
 	// TimedResumeFrom 是定时任务恢复基准，空值表示本次启动不做停接单补算。

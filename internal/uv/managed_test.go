@@ -733,6 +733,31 @@ func TestManaged_InjectsLaunchContext(t *testing.T) {
 	}
 }
 
+// 普通启动没有跨进程交接操作号：不注入 AUTO_MAS_OPERATION_ID，宿主残留的同名变量也不继承，
+// 否则后端会把它当成受管操作接管期。
+func TestManaged_OmitsOperationIDWithoutHandoff(t *testing.T) {
+	runner := newTestRunner(t)
+	recordPath := filepath.Join(t.TempDir(), "managed-no-operation-record.txt")
+	managed, err := runner.StartManaged(t.Context(), []string{"-test.run=^TestFakeUVProcess$"}, ManagedOptions{
+		RunOptions: RunOptions{Stage: protocol.StageBackendSpawn, Environment: map[string]string{
+			"FAKE_UV_RECORD":   recordPath,
+			autoMASOperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+		}},
+		LaunchContext: &SupervisionLaunchContext{StartReason: "normal"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartManaged() error = %v", err)
+	}
+	waitManagedProcess(t, managed)
+	record := readTestRecord(t, recordPath)
+	if value, ok := record[autoMASOperationID]; ok {
+		t.Fatalf("environment[%q] = %q, want absent", autoMASOperationID, value)
+	}
+	if record[autoMASStartReason] != "normal" {
+		t.Fatalf("environment[%q] = %q, want normal", autoMASStartReason, record[autoMASStartReason])
+	}
+}
+
 func TestManaged_RejectsInvalidLaunchContext(t *testing.T) {
 	cases := []SupervisionLaunchContext{
 		{OperationID: "bad", StartReason: "normal"},

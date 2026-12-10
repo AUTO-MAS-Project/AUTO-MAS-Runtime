@@ -351,7 +351,7 @@ func (s *ManagedSupervisor) Supervise(ctx context.Context, request Request) (ret
 		},
 		Identity: &uv.SupervisionIdentity{Version: revision.Version, Commit: revision.Commit},
 		LaunchContext: &uv.SupervisionLaunchContext{
-			OperationID:     request.OperationID,
+			OperationID:     request.HandoffOperationID,
 			StartReason:     defaultStartReason(request.StartReason),
 			TimedResumeFrom: request.TimedResumeFrom,
 			RestoreManifest: request.RestoreManifest,

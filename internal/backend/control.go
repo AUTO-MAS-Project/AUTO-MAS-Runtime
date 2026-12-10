@@ -1437,7 +1437,7 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 		RunOptions:         runOptions,
 		Identity:           identity,
 		LaunchContext: &uv.SupervisionLaunchContext{
-			OperationID:     request.OperationID,
+			OperationID:     request.HandoffOperationID,
 			StartReason:     defaultStartReason(request.StartReason),
 			TimedResumeFrom: request.TimedResumeFrom,
 			RestoreManifest: request.RestoreManifest,

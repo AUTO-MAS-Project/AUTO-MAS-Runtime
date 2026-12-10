@@ -156,6 +156,7 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 					}
 					if err := service.Supervise(ctx, backend.Request{
 						OperationID:              emitter.OperationID(),
+						HandoffOperationID:       operationID,
 						StartReason:              startReason,
 						TimedResumeFrom:          timedResumeFrom,
 						RestoreManifest:          restoreManifest,
