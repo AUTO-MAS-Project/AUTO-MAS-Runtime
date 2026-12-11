@@ -18,7 +18,7 @@ Windows 文件名和 Authenticode 签名链保持原样。POSIX 文件名为
 
 下载后先核对 SHA-256，再执行 `chmod +x <文件名>`。macOS 首批二进制未签名、未公证；
 确认来源及哈希后，可在「系统设置 → 隐私与安全」允许首次运行。
-源码验证使用 Go 1.26.11，执行 `bash scripts/verify-posix.sh`。
+源码验证使用 Go 1.26.12，执行 `bash scripts/verify-posix.sh`。
 
 普通 worker/Agent 随后端回收；游戏、模拟器必须显式建立新 session 才可脱离。
 仅改变进程组仍在回收范围内。真实 AUTO-MAS 的脱离启动接线另行联调。
