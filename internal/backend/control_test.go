@@ -1112,7 +1112,7 @@ func TestBackend_ControlledManagedUsesAppRootAndAbsoluteEntry(t *testing.T) {
 	if got, want := f.uv.options.WorkingDir, f.layout.AppRoot(); got != want {
 		t.Fatalf("managed working dir after restart = %q, want app root %q", got, want)
 	}
-	if got := f.uv.options.LaunchContext; got == nil || got.OperationID != req.HandoffOperationID || got.StartReason != "restart" || got.TimedResumeFrom != "" || got.RestoreManifest != "" {
+	if got := f.uv.options.LaunchContext; got == nil || got.OperationID != "" || got.StartReason != "restart" || got.TimedResumeFrom != "" || got.RestoreManifest != "" {
 		t.Fatalf("restart launch context = %#v, want a one-time handoff reset", got)
 	}
 	if err := mailbox.Submit(context.Background(), protocol.ControlCommand{Command: protocol.ControlCancel, CommandID: "cancel-after-workdir-check"}); err != nil {

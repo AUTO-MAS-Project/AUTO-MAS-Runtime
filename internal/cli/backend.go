@@ -84,7 +84,7 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 							cause:   errors.New("backend mode is unsupported"),
 						}
 					}
-					if err := (supervisionHandoff{startReason: startReason, timedResumeFrom: timedResumeFrom, restoreManifest: restoreManifest}).validate(protocol.StageBackendSpawn); err != nil {
+					if err := (supervisionHandoff{operationID: operationID, startReason: startReason, timedResumeFrom: timedResumeFrom, restoreManifest: restoreManifest}).validate(protocol.StageBackendSpawn); err != nil {
 						return sessionSuccess{}, err
 					}
 					if mode == backendModeDevelopment {
@@ -217,10 +217,13 @@ type supervisionHandoff struct {
 }
 
 // validate 在启动后端前校验交接字段，非法时按 INVALID_ARGUMENT 报出具体字段，
-// 不拖到 StartManaged 才以 uv 执行失败的名义暴露。操作编号另在建 emitter 前校验。
+// 不拖到 StartManaged 才以 uv 执行失败的名义暴露。合法操作编号另用于 emitter 身份。
 func (h supervisionHandoff) validate(stage protocol.Stage) error {
 	invalid := func(field, message string, cause error) error {
 		return &commandError{code: protocol.CodeInvalidArgument, stage: stage, message: message, details: map[string]any{"field": field}, cause: cause}
+	}
+	if h.operationID != "" && !protocol.ValidOperationID(h.operationID) {
+		return invalid("operation-id", "操作编号无效", errors.New("operation-id is invalid"))
 	}
 	switch h.startReason {
 	case "", "normal", "restart", "update_restart":
@@ -334,12 +337,9 @@ func runBackendSuperviseSession(
 		return sessionSetupFailure(deps, err)
 	}
 	emitterOptions := []protocol.Option{protocol.WithClock(deps.options.clock)}
-	if handoff.operationID != "" {
-		// 操作编号决定 emitter 身份，只能在建 emitter 前校验；其余交接字段在会话内校验，
-		// 以 INVALID_ARGUMENT result 报出。
-		if !protocol.ValidOperationID(handoff.operationID) {
-			return sessionSetupFailure(deps, &commandError{code: protocol.CodeInvalidArgument, stage: stage, message: "操作编号无效", details: map[string]any{"field": "operation-id"}, cause: errors.New("operation-id is invalid")})
-		}
+	if handoff.operationID != "" && protocol.ValidOperationID(handoff.operationID) {
+		// 合法的显式操作号决定 emitter 身份。非法值保留随机会话号，
+		// 让完整的 handoff.validate 在会话内以 INVALID_ARGUMENT 报出。
 		emitterOptions = append(emitterOptions, protocol.WithOperationID(handoff.operationID))
 	}
 	emitter, err = output.NewEmitter(

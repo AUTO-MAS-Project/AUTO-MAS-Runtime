@@ -159,15 +159,16 @@ func TestBackendSupervise_ShutdownTimeoutArgument(t *testing.T) {
 	}
 }
 
-// TestBackendSupervise_HandoffFieldsValidatedBeforeSession 锁定交接字段在会话建立前就按
+// TestBackendSupervise_HandoffFieldsValidatedInSession 锁定交接字段在启动后端前就按
 // INVALID_ARGUMENT 报出具体字段，不拖到启动后端时以 uv 执行失败暴露；环境变量兜底同样校验。
-func TestBackendSupervise_HandoffFieldsValidatedBeforeSession(t *testing.T) {
+func TestBackendSupervise_HandoffFieldsValidatedInSession(t *testing.T) {
 	rejected := []struct {
 		name  string
 		flag  string
 		env   string
 		value string
 	}{
+		{name: "invalid operation id", flag: "--operation-id", env: "AUTO_MAS_OPERATION_ID", value: "invalid"},
 		{name: "start reason", flag: "--start-reason", env: "AUTO_MAS_START_REASON", value: "boot"},
 		{name: "timed resume without zone", flag: "--timed-resume-from", env: "AUTO_MAS_TIMED_RESUME_FROM", value: "2026-12-09T10:00:00"},
 		{name: "relative restore manifest", flag: "--restore-manifest", env: "AUTO_MAS_RESTORE_MANIFEST", value: "active.json"},

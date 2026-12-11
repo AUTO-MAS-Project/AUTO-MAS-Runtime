@@ -892,6 +892,9 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 			}
 			restartUsed = true
 			restartRequest := request
+			// 一次性交接只属于首次启动。自动重拉必须重新走普通启动，
+			// 否则旧操作号会在恢复清单已清空后再次触发受管操作模式。
+			restartRequest.HandoffOperationID = ""
 			restartRequest.StartReason = "restart"
 			restartRequest.TimedResumeFrom = ""
 			restartRequest.RestoreManifest = ""
