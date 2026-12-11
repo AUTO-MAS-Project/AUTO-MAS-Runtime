@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export GOTOOLCHAIN=go1.26.11
+export GOTOOLCHAIN=go1.26.12
 export GOCACHE="${TMPDIR:-/tmp}/auto-mas-runtime-verify"
 export AUTO_MAS_TELEMETRY=disabled
 go_files=()
