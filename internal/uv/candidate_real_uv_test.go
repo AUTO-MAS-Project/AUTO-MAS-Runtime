@@ -692,8 +692,9 @@ func writeHandoffRepo(t *testing.T, dir, sdk, content string) string {
 		t.Fatal(err)
 	}
 	for name, value := range map[string]string{
-		"main.py": content,
-		"plugins/auto_mas_core/src/auto_mas_core/_version.py": "__version__ = '" + sdk + "'\n",
+		"main.py":                              content,
+		"plugins/auto_mas_core/pyproject.toml": "[project]\nname = 'auto-mas-core'\nversion = '" + sdk + "'\n",
+		"plugins/auto_mas_core/src/auto_mas_core/__init__.py": "# Core SDK\n",
 	} {
 		target := filepath.Join(dir, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {

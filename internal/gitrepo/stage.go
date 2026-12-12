@@ -299,8 +299,7 @@ func (s *Service) hotUpdateContract(ctx context.Context, repoPath, expectedCommi
 	// SDK 的 host.core、host.services 和 host.tools 转发宿主公开入口；
 	// 这些入口还会惰性加载子模块，因此按目录比较，包含具体实现。
 	contractPaths := []string{
-		"plugins/auto_mas_core/src/auto_mas_core", "plugins/auto_mas_core/src/auto_mas_core/_version.py",
-		"plugins/auto_mas_core/pyproject.toml",
+		"plugins/auto_mas_core/src/auto_mas_core", "plugins/auto_mas_core/pyproject.toml",
 		"app/__init__.py", "app/config", "app/core", "app/models",
 		"app/plugin/__init__.py", "app/plugin/base", "app/plugin/errors.py", "app/plugin/http.py",
 		"app/plugin/services.py", "app/plugin/types.py", "app/plugin/ws_relay.py",
@@ -311,7 +310,7 @@ func (s *Service) hotUpdateContract(ctx context.Context, repoPath, expectedCommi
 			return nil, "", err
 		}
 		entry, err := tree.FindEntry(name)
-		if i > 2 && (errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound)) {
+		if i >= 2 && (errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound)) {
 			continue
 		}
 		if err != nil {

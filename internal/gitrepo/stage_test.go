@@ -113,10 +113,12 @@ func stagingFixtureWithLegacy(t *testing.T, version string, legacy bool, sameCom
 
 func TestService_StageHotUpdateCandidate(t *testing.T) {
 	cases := []struct {
-		name, sdk, changedFile, contents string
-		needsUpgrade, skip, limit        bool
+		name, sdk, changedFile, contents     string
+		needsUpgrade, skip, limit, staticSDK bool
 	}{
 		{name: "same SDK and contract", sdk: "1.0.0.dev1", changedFile: "app/api/example.py", contents: "updated = True\n"},
+		{name: "same static SDK without legacy version file", sdk: "1.0.0.dev1", changedFile: "app/api/example.py", contents: "updated = True\n", staticSDK: true},
+		{name: "adjacent static SDK revision", sdk: "1.0.0.dev2", staticSDK: true, needsUpgrade: true},
 		{name: "same SDK with only host documentation", sdk: "1.0.0.dev1", changedFile: "app/core/notify/README.md", contents: "# Supported channels\n"},
 		{name: "adjacent SDK revision", sdk: "1.0.0.dev2", needsUpgrade: true},
 		{name: "same SDK with changed plugin contract", sdk: "1.0.0.dev1", changedFile: "app/plugin/base/example.py", contents: "PublicContract = 'y'\n", needsUpgrade: true},
@@ -130,7 +132,7 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, layout, request, _ := stagingFixture(t)
 			request.StageCandidate = true
-			base := commitHotUpdateFixture(t, layout.RepoDir(), "1.0.0.dev1", "", "")
+			base := commitHotUpdateFixture(t, layout.RepoDir(), "1.0.0.dev1", "", "", tc.staticSDK)
 			candidatePath, err := layout.CandidateRepoDir(request.OperationID)
 			if err != nil {
 				t.Fatal(err)
@@ -145,7 +147,7 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 						t.Fatalf("fetch request = %+v, want independent candidate", fetch)
 					}
 					writeRecoveryRepository(t, candidatePath, "v1.0.0", recoverySourceURL(t), "candidate")
-					head := commitHotUpdateFixture(t, candidatePath, tc.sdk, tc.changedFile, tc.contents)
+					head := commitHotUpdateFixture(t, candidatePath, tc.sdk, tc.changedFile, tc.contents, tc.staticSDK)
 					if tc.skip || tc.limit {
 						if err := os.MkdirAll(layout.OperationsDir(), 0o700); err != nil {
 							t.Fatal(err)
@@ -209,7 +211,7 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 	}
 }
 
-func commitHotUpdateFixture(t *testing.T, root, sdk, changedFile, contents string) string {
+func commitHotUpdateFixture(t *testing.T, root, sdk, changedFile, contents string, staticSDK bool) string {
 	t.Helper()
 	repo, err := git.PlainOpen(root)
 	if err != nil {
@@ -219,16 +221,24 @@ func commitHotUpdateFixture(t *testing.T, root, sdk, changedFile, contents strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := []struct{ name, content string }{
-		{"plugins/auto_mas_core/pyproject.toml", "[project]\nname = \"auto-mas-core\"\n"},
-		{"plugins/auto_mas_core/src/auto_mas_core/_version.py", "__version__ = \"" + sdk + "\"\n"},
+	type fixtureFile struct{ name, content string }
+	project := "[project]\nname = \"auto-mas-core\"\n"
+	files := []fixtureFile{
+		{"plugins/auto_mas_core/src/auto_mas_core/__init__.py", "# Core SDK\n"},
 		{"app/plugin/base/example.py", "PublicContract = 'x'\n"},
 		{"app/core/notify/manager.py", "async def push_proxy_result(*, include_system=True): pass\n"},
 		{"app/services/script_install.py", "def install_script(source): pass\n"},
 		{"app/tools/common/ocr/__init__.py", "def ocr_image(image): pass\n"},
 	}
+	if staticSDK {
+		project += "version = \"" + sdk + "\"\n"
+	} else {
+		project += "dynamic = [\"version\"]\n[tool.setuptools.dynamic]\nversion = {attr = \"auto_mas_core._version.__version__\"}\n"
+		files = append(files, fixtureFile{"plugins/auto_mas_core/src/auto_mas_core/_version.py", "__version__ = \"" + sdk + "\"\n"})
+	}
+	files = append(files, fixtureFile{"plugins/auto_mas_core/pyproject.toml", project})
 	if changedFile != "" {
-		files = append(files, struct{ name, content string }{changedFile, contents})
+		files = append(files, fixtureFile{changedFile, contents})
 	}
 	for _, file := range files {
 		destination := filepath.Join(root, file.name)
