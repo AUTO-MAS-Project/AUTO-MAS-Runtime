@@ -6,7 +6,7 @@ toolchain go1.26.12
 
 require (
 	github.com/BurntSushi/toml v1.5.0
-	github.com/Microsoft/go-winio v0.6.2
+	github.com/Microsoft/go-winio v0.6.4
 	github.com/getsentry/sentry-go v0.48.0
 	github.com/go-git/go-billy/v5 v5.9.2
 	github.com/go-git/go-git/v5 v5.19.3
