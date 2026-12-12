@@ -38,7 +38,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
           cache: true
 
       - name: Check formatting
@@ -108,7 +108,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
       - run: bash scripts/verify-linux.sh
       - name: Verify official uv asset
         run: bash scripts/verify-official-linux-uv.sh
@@ -143,7 +143,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
       - name: Verify native architecture
         env:
           EXPECTED_OS: ${{ matrix.os }}

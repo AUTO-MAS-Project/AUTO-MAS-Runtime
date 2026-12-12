@@ -698,6 +698,86 @@ func TestManaged_RejectsInvalidSupervisedPort(t *testing.T) {
 	}
 }
 
+func TestManaged_InjectsLaunchContext(t *testing.T) {
+	runner := newTestRunner(t)
+	recordPath := filepath.Join(t.TempDir(), "managed-launch-context-record.txt")
+	managed, err := runner.StartManaged(t.Context(), []string{"-test.run=^TestFakeUVProcess$"}, ManagedOptions{
+		RunOptions: RunOptions{Stage: protocol.StageBackendSpawn, Environment: map[string]string{
+			"FAKE_UV_RECORD":        recordPath,
+			"auto_mas_start_reason": "restart",
+		}},
+		LaunchContext: &SupervisionLaunchContext{
+			OperationID:     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+			StartReason:     "update_restart",
+			TimedResumeFrom: "2026-12-09T10:00:00Z",
+			RestoreManifest: filepath.Join(t.TempDir(), "active.json"),
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartManaged() error = %v", err)
+	}
+	waitManagedProcess(t, managed)
+	record := readTestRecord(t, recordPath)
+	want := map[string]string{
+		autoMASOperationID:     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+		autoMASStartReason:     "update_restart",
+		autoMASTimedResumeFrom: "2026-12-09T10:00:00Z",
+	}
+	for key, value := range want {
+		if record[key] != value {
+			t.Errorf("environment[%q] = %q, want %q", key, record[key], value)
+		}
+	}
+	if record[autoMASRestoreManifest] == "" {
+		t.Errorf("environment[%q] is empty", autoMASRestoreManifest)
+	}
+}
+
+// 普通启动没有跨进程交接操作号：不注入 AUTO_MAS_OPERATION_ID，宿主残留的同名变量也不继承，
+// 否则后端会把它当成受管操作接管期。
+func TestManaged_OmitsOperationIDWithoutHandoff(t *testing.T) {
+	runner := newTestRunner(t)
+	recordPath := filepath.Join(t.TempDir(), "managed-no-operation-record.txt")
+	managed, err := runner.StartManaged(t.Context(), []string{"-test.run=^TestFakeUVProcess$"}, ManagedOptions{
+		RunOptions: RunOptions{Stage: protocol.StageBackendSpawn, Environment: map[string]string{
+			"FAKE_UV_RECORD":   recordPath,
+			autoMASOperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+		}},
+		LaunchContext: &SupervisionLaunchContext{StartReason: "normal"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartManaged() error = %v", err)
+	}
+	waitManagedProcess(t, managed)
+	record := readTestRecord(t, recordPath)
+	if value, ok := record[autoMASOperationID]; ok {
+		t.Fatalf("environment[%q] = %q, want absent", autoMASOperationID, value)
+	}
+	if record[autoMASStartReason] != "normal" {
+		t.Fatalf("environment[%q] = %q, want normal", autoMASStartReason, record[autoMASStartReason])
+	}
+}
+
+func TestManaged_RejectsInvalidLaunchContext(t *testing.T) {
+	cases := []SupervisionLaunchContext{
+		{OperationID: "bad", StartReason: "normal"},
+		{OperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", StartReason: "unknown"},
+		{OperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", StartReason: "normal", TimedResumeFrom: "yesterday"},
+		{OperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", StartReason: "normal", RestoreManifest: "relative/active.json"},
+	}
+	for _, launch := range cases {
+		t.Run(launch.StartReason, func(t *testing.T) {
+			runner := newTestRunner(t)
+			managed, err := runner.StartManaged(t.Context(), []string{"run"}, ManagedOptions{
+				RunOptions: RunOptions{Stage: protocol.StageBackendSpawn}, LaunchContext: &launch,
+			}, nil)
+			if managed != nil || err == nil {
+				t.Fatalf("StartManaged() = %#v, %v, want validation error", managed, err)
+			}
+		})
+	}
+}
+
 // TestManaged_RelayIsFirstMirrorEntry 锁定增补 2 C17 第 8 条：RelayBaseURL 非空时两份列表以回环地址开头，
 // 其后仍是解析后的上游顺序。
 func TestManaged_RelayIsFirstMirrorEntry(t *testing.T) {

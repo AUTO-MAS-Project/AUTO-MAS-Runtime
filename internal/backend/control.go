@@ -891,11 +891,18 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				return s.emitControlFailure(request, stateSnapshot, newError(protocol.CodeBackendExitedBeforeReady, protocol.StageBackendHealth, "后端在自动业务放行前退出", cleanup.details, nil))
 			}
 			restartUsed = true
+			restartRequest := request
+			// 一次性交接只属于首次启动。自动重拉必须重新走普通启动，
+			// 否则旧操作号会在恢复清单已清空后再次触发受管操作模式。
+			restartRequest.HandoffOperationID = ""
+			restartRequest.StartReason = "restart"
+			restartRequest.TimedResumeFrom = ""
+			restartRequest.RestoreManifest = ""
 			stateSnapshot.set(protocol.StageBackendRestart, protocol.StateRestarting, map[string]any{})
 			if err := s.emitState(request.Emitter, protocol.StageBackendRestart, protocol.StateRestarting, "后端正在重启", map[string]any{}); err != nil {
 				return err
 			}
-			if err := s.waitRestart(ctx, request, stateSnapshot, results); err != nil {
+			if err := s.waitRestart(ctx, restartRequest, stateSnapshot, results); err != nil {
 				var interrupted *controlInterruptError
 				if errors.As(err, &interrupted) {
 					if interrupted.command.Command == protocol.ControlCancel {
@@ -917,8 +924,8 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				}
 				return s.emitControlFailure(request, stateSnapshot, newError(protocol.CodeBackendRestartFailed, protocol.StageBackendRestart, "后端重启等待失败", restartFailureDetails(restartFacts, err), err))
 			}
-			request.startupDeadline = s.deps.Clock().Add(startupWorkBudget)
-			environment, revision, err = s.awaitStartupPreflight(ctx, request, stateSnapshot, results)
+			restartRequest.startupDeadline = s.deps.Clock().Add(startupWorkBudget)
+			environment, revision, err = s.awaitStartupPreflight(ctx, restartRequest, stateSnapshot, results)
 			if err != nil {
 				var interrupted *controlInterruptError
 				if errors.As(err, &interrupted) {
@@ -948,7 +955,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				}
 				return s.emitControlFailure(request, stateSnapshot, newError(protocol.CodeBackendRestartFailed, protocol.StageBackendRestart, "后端重启前置检查失败", restartFailureDetails(restartFacts, err), err))
 			}
-			attempt, err = s.startControlAttempt(ctx, request, environment, revision, stateSnapshot, true, results)
+			attempt, err = s.startControlAttempt(ctx, restartRequest, environment, revision, stateSnapshot, true, results)
 			if err != nil {
 				var interrupted *controlInterruptError
 				if errors.As(err, &interrupted) {
@@ -1426,21 +1433,20 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 		args = []string{"run", "--no-project", "--no-python-downloads", "--python", s.layout.VenvPythonExecutable(), "python", entryArgument}
 		runOptions.Environment = map[string]string{"PYTHONDONTWRITEBYTECODE": "1"}
 	}
-	if restarting {
-		if runOptions.Environment == nil {
-			runOptions.Environment = map[string]string{}
-		}
-		// 恢复还原与定时补跑游标仅作用于首次交接启动，自动重拉回归普通重启语义。
-		runOptions.Environment["AUTO_MAS_RESTORE_MANIFEST"] = ""
-		runOptions.Environment["AUTO_MAS_START_REASON"] = "restart"
-		runOptions.Environment["AUTO_MAS_TIMED_RESUME_FROM"] = ""
-	}
+	// 交接字段经 LaunchContext 注入且属于监督键，宿主同名变量不会被继承；
+	// 重拉时由 superviseControlled 换成 restart 并清空恢复清单与补跑基准。
 	proc, err := s.deps.UV.StartManaged(ctx, args, uv.ManagedOptions{
 		DeferBusinessStart: request.DeferBusinessStart,
 		RunOptions:         runOptions,
 		Identity:           identity,
-		Infrastructure:     s.infrastructure,
-		Port:               request.Port,
+		LaunchContext: &uv.SupervisionLaunchContext{
+			OperationID:     request.HandoffOperationID,
+			StartReason:     defaultStartReason(request.StartReason),
+			TimedResumeFrom: request.TimedResumeFrom,
+			RestoreManifest: request.RestoreManifest,
+		},
+		Infrastructure: s.infrastructure,
+		Port:           request.Port,
 	}, s.streamSink(request, logger, gate))
 	if err != nil || proc == nil {
 		fault := gate.Fault()

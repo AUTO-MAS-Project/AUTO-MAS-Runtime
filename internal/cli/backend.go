@@ -40,17 +40,31 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 	var port string
 	var deferBusinessStart bool
 	var reuseManagedEnvironment bool
+	var startReason string
+	var timedResumeFrom string
+	var restoreManifest string
+	var operationID string
 	command := &cobra.Command{
 		Use:   "supervise",
 		Short: "启动并监督后端进程",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			startReason = supervisionOption(startReason, "AUTO_MAS_START_REASON")
+			timedResumeFrom = supervisionOption(timedResumeFrom, "AUTO_MAS_TIMED_RESUME_FROM")
+			restoreManifest = supervisionOption(restoreManifest, "AUTO_MAS_RESTORE_MANIFEST")
+			operationID = supervisionOption(operationID, "AUTO_MAS_OPERATION_ID")
 			deps.exitCode = runBackendSuperviseSession(
 				deps.ctx,
 				deps,
 				commandPath(cmd),
 				mode,
 				protocol.StageBackendSpawn,
+				supervisionHandoff{
+					operationID:     operationID,
+					startReason:     startReason,
+					timedResumeFrom: timedResumeFrom,
+					restoreManifest: restoreManifest,
+				},
 				func(ctx context.Context, emitter *protocol.Emitter, mailbox *backend.ControlMailbox, control *backendControl) (sessionSuccess, error) {
 					if mode == "" {
 						return sessionSuccess{}, &commandError{
@@ -69,6 +83,9 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 							details: map[string]any{"mode": mode},
 							cause:   errors.New("backend mode is unsupported"),
 						}
+					}
+					if err := (supervisionHandoff{operationID: operationID, startReason: startReason, timedResumeFrom: timedResumeFrom, restoreManifest: restoreManifest}).validate(protocol.StageBackendSpawn); err != nil {
+						return sessionSuccess{}, err
 					}
 					if mode == backendModeDevelopment {
 						if strings.TrimSpace(repo) == "" {
@@ -139,6 +156,10 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 					}
 					if err := service.Supervise(ctx, backend.Request{
 						OperationID:              emitter.OperationID(),
+						HandoffOperationID:       operationID,
+						StartReason:              startReason,
+						TimedResumeFrom:          timedResumeFrom,
+						RestoreManifest:          restoreManifest,
 						RuntimePID:               uint32(pid),
 						Mode:                     backend.Mode(mode),
 						DevelopmentRepo:          repo,
@@ -167,6 +188,10 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 	command.Flags().StringVar(&mode, "mode", "", "后端运行模式：managed 或 development")
 	command.Flags().StringVar(&repo, "repo", "", "development 模式源码目录")
 	command.Flags().BoolVar(&reuseManagedEnvironment, "reuse-managed-environment", false, "development 模式复用 app-root 已初始化的受管虚拟环境")
+	command.Flags().StringVar(&startReason, "start-reason", "", "后端启动原因：normal、restart 或 update_restart")
+	command.Flags().StringVar(&timedResumeFrom, "timed-resume-from", "", "定时任务恢复基准时间（RFC3339）")
+	command.Flags().StringVar(&restoreManifest, "restore-manifest", "", "配置恢复操作记录的绝对路径")
+	command.Flags().StringVar(&operationID, "operation-id", "", "复用已有的 26 位规范 ULID 操作编号")
 	command.Flags().BoolVar(&deferBusinessStart, "defer-business-start", false, "等待桌面确认后放行自动业务")
 	command.Flags().StringVar(
 		&shutdownTimeout,
@@ -181,6 +206,49 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 		"受监督后端监听端口，取值 1024~65535；缺省 managed 36163、development 36164",
 	)
 	return command
+}
+
+// supervisionHandoff 是宿主交给本次监督会话的一次性交接字段（参数优先，环境变量兜底）。
+type supervisionHandoff struct {
+	operationID     string
+	startReason     string
+	timedResumeFrom string
+	restoreManifest string
+}
+
+// validate 在启动后端前校验交接字段，非法时按 INVALID_ARGUMENT 报出具体字段，
+// 不拖到 StartManaged 才以 uv 执行失败的名义暴露。合法操作编号另用于 emitter 身份。
+func (h supervisionHandoff) validate(stage protocol.Stage) error {
+	invalid := func(field, message string, cause error) error {
+		return &commandError{code: protocol.CodeInvalidArgument, stage: stage, message: message, details: map[string]any{"field": field}, cause: cause}
+	}
+	if h.operationID != "" && !protocol.ValidOperationID(h.operationID) {
+		return invalid("operation-id", "操作编号无效", errors.New("operation-id is invalid"))
+	}
+	switch h.startReason {
+	case "", "normal", "restart", "update_restart":
+	default:
+		return invalid("start-reason", "启动原因无效", errors.New("start-reason is invalid"))
+	}
+	if h.timedResumeFrom != "" {
+		if _, err := time.Parse(time.RFC3339, h.timedResumeFrom); err != nil {
+			return invalid("timed-resume-from", "定时恢复基准时间无效", fmt.Errorf("timed-resume-from is invalid: %w", err))
+		}
+	}
+	if h.restoreManifest != "" {
+		cleaned := filepath.Clean(h.restoreManifest)
+		if !filepath.IsAbs(cleaned) || strings.ContainsRune(cleaned, '\x00') {
+			return invalid("restore-manifest", "恢复清单路径无效", errors.New("restore-manifest must be an absolute path"))
+		}
+	}
+	return nil
+}
+
+func supervisionOption(flagValue, environmentKey string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return os.Getenv(environmentKey)
 }
 
 // parseBackendPort 校验 --port（增补 1 C12）：整数、合法范围 1024~65535，未显式给出时
@@ -242,6 +310,7 @@ func runBackendSuperviseSession(
 	deps *deps,
 	command, mode string,
 	stage protocol.Stage,
+	handoff supervisionHandoff,
 	run func(context.Context, *protocol.Emitter, *backend.ControlMailbox, *backendControl) (sessionSuccess, error),
 ) (exitCode int) {
 	runtimeVersion, versionPanicked, versionPanicFrames := helloRuntimeVersionSafely(ctx, deps.options.versionSource)
@@ -267,6 +336,12 @@ func runBackendSuperviseSession(
 	if err != nil {
 		return sessionSetupFailure(deps, err)
 	}
+	emitterOptions := []protocol.Option{protocol.WithClock(deps.options.clock)}
+	if handoff.operationID != "" && protocol.ValidOperationID(handoff.operationID) {
+		// 合法的显式操作号决定 emitter 身份。非法值保留随机会话号，
+		// 让完整的 handoff.validate 在会话内以 INVALID_ARGUMENT 报出。
+		emitterOptions = append(emitterOptions, protocol.WithOperationID(handoff.operationID))
+	}
 	emitter, err = output.NewEmitter(
 		runtimeVersion,
 		command,
@@ -280,7 +355,7 @@ func runBackendSuperviseSession(
 			string(protocol.CapabilityStdinStatus),
 			string(protocol.CapabilityStdinActivate),
 		}),
-		protocol.WithClock(deps.options.clock),
+		emitterOptions...,
 	)
 	if err != nil {
 		return sessionSetupFailure(deps, err)

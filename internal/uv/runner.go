@@ -41,6 +41,10 @@ const (
 	autoMASProtocol           = "AUTO_MAS_RUNTIME_PROTOCOL"
 	autoMASVersion            = "AUTO_MAS_EXPECTED_VERSION"
 	autoMASCommit             = "AUTO_MAS_EXPECTED_COMMIT"
+	autoMASOperationID        = "AUTO_MAS_OPERATION_ID"
+	autoMASStartReason        = "AUTO_MAS_START_REASON"
+	autoMASTimedResumeFrom    = "AUTO_MAS_TIMED_RESUME_FROM"
+	autoMASRestoreManifest    = "AUTO_MAS_RESTORE_MANIFEST"
 	autoMASSupervised         = "AUTO_MAS_SUPERVISED"
 	autoMASDeferBusinessStart = "AUTO_MAS_DEFER_BUSINESS_START"
 	// 以下四个键按增补 1 C11 下发受管基础设施与有序镜像源，与上面五个身份键
@@ -700,6 +704,10 @@ func canonicalSupervisionEnvironmentKey(key string) (string, bool) {
 		autoMASProtocol,
 		autoMASVersion,
 		autoMASCommit,
+		autoMASOperationID,
+		autoMASStartReason,
+		autoMASTimedResumeFrom,
+		autoMASRestoreManifest,
 		autoMASSupervised,
 		autoMASDeferBusinessStart,
 		autoMASUVCacheDir,
