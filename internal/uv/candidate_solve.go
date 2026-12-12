@@ -470,6 +470,15 @@ func (s *CandidateService) loadSolverInput(operationID string, stage protocol.St
 	if input.OperationID != operationID {
 		return SolverInput{}, resolvedTarget{}, newError(protocol.CodeInvalidArgument, stage, "求解输入中的操作编号与命令参数不一致", map[string]any{"operationId": operationID}, errors.New("solver input operationId mismatch"))
 	}
+	if input.StagedSourceDir != "" {
+		expected, pathErr := s.layout.CandidateRepoDir(operationID)
+		actual, resolveErr := resolveManagedPath(s.layout, input.StagedSourceDir)
+		if pathErr != nil || resolveErr != nil || !sameManagedPath(actual, expected) {
+			return SolverInput{}, resolvedTarget{}, newError(protocol.CodeCandidateVerifyFailed, stage,
+				"暂存源码目录与本次候选操作不匹配", map[string]any{"operationId": operationID},
+				errors.Join(pathErr, resolveErr, errors.New("staged source must belong to the same operation")))
+		}
+	}
 	return input, target, nil
 }
 

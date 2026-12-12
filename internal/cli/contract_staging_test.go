@@ -22,7 +22,7 @@ type stagingContractService struct {
 	wait bool
 }
 
-func (s stagingContractService) Stage(ctx context.Context, _ gitrepo.StageRequest) (gitrepo.StageResult, error) {
+func (s stagingContractService) Stage(ctx context.Context, request gitrepo.StageRequest) (gitrepo.StageResult, error) {
 	if s.wait {
 		<-ctx.Done()
 		return gitrepo.StageResult{}, ctx.Err()
@@ -31,7 +31,34 @@ func (s stagingContractService) Stage(ctx context.Context, _ gitrepo.StageReques
 	if err != nil {
 		return gitrepo.StageResult{}, err
 	}
-	return gitrepo.StageResult{Revision: revision, Staged: s.err == nil, CommitMessage: "修复后台更新提示"}, s.err
+	result := gitrepo.StageResult{Revision: revision, Staged: s.err == nil, CommitMessage: "修复后台更新提示"}
+	if request.StageCandidate {
+		result.BaseCommit = strings.Repeat("a", 40)
+		result.StagedSource = "runtime/candidates/" + request.OperationID + "/repo"
+	}
+	return result, s.err
+}
+
+func TestWorkspaceStage_CandidateResultUsesActualCommitAndOperationID(t *testing.T) {
+	if len(hotUpdateStageCapabilities()) == 0 {
+		t.Skip("platform does not support candidate handoff")
+	}
+	var stdout, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{"--output", "ndjson", "workspace", "stage", "--version", "v1.0.0", "--candidate"},
+		IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr}, WithCWD(t.TempDir()),
+		WithWorkspaceFactory(func(*config.Layout) (workspaceService, error) { return stagingContractService{}, nil }), WithWorkspaceLoggerFactory(workspaceTestLoggerFactory))
+	if code != protocol.ExitCodeSuccess {
+		t.Fatalf("exit = %d, want success: %s", code, stdout.String())
+	}
+	events := parseNDJSON(t, stdout.String())
+	result := events[len(events)-1].object
+	id, _ := result["operationId"].(string)
+	details, _ := result["details"].(map[string]any)
+	if !protocol.ValidOperationID(id) || details["stagedSourceDir"] != "runtime/candidates/"+id+"/repo" ||
+		details["baseCommit"] != strings.Repeat("a", 40) || details["commit"] != strings.Repeat("b", 40) ||
+		details["staged"] != true || details["needsFullUpgrade"] != false {
+		t.Fatalf("candidate result has incomplete identity: %+v", result)
+	}
 }
 
 func TestWorkspaceStage_CommitMessageInResult(t *testing.T) {

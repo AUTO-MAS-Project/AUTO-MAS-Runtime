@@ -83,7 +83,7 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 				deps,
 				commandPath(cmd),
 				protocol.StageWorkspaceClone,
-				[]string{string(protocol.CapabilityStdinCancel)},
+				append([]string{string(protocol.CapabilityStdinCancel)}, hotUpdateStageCapabilities()...),
 				func(ctx context.Context, emitter *protocol.Emitter) (sessionSuccess, error) {
 					versions, err := depsVersionValues(cmd)
 					if err != nil {
@@ -103,9 +103,17 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 					}
 					binding := &workspaceLogBinding{}
 					control := workspaceControlFromContext(ctx)
+					candidate, err := cmd.Flags().GetBool("candidate")
+					if err != nil {
+						return sessionSuccess{}, err
+					}
+					if candidate && len(hotUpdateStageCapabilities()) == 0 {
+						return sessionSuccess{}, platformCommandError(runtime.GOOS, runtime.GOARCH, "candidate solve", protocol.StageWorkspaceClone)
+					}
 					result, err := stager.Stage(ctx, gitrepo.StageRequest{
 						Target: target, Policy: deps.global.mirrorPolicy, OperationID: emitter.OperationID(),
-						PID: uint32(os.Getpid()), Emitter: emitter,
+						StageCandidate: candidate,
+						PID:            uint32(os.Getpid()), Emitter: emitter,
 						LoggerFactory: func(loggerContext context.Context, command string, operationID string) (gitrepo.OperationLogger, error) {
 							logger, loggerErr := deps.options.workspaceLoggerFactory(loggerContext, deps.global.layout, deps.io.Err, command, operationID, deps.options.clock)
 							if loggerErr == nil {
@@ -127,6 +135,12 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 					details := map[string]any{
 						"version": result.Revision.Version(), "branch": result.Revision.Branch(), "commit": result.Revision.Commit(), "staged": result.Staged,
 					}
+					if candidate {
+						details["baseCommit"] = result.BaseCommit
+						details["stagedSourceDir"] = result.StagedSource
+						details["needsFullUpgrade"] = result.NeedsUpgrade
+						details["skipped"] = result.Skipped
+					}
 					if result.Staged && result.CommitMessage != "" {
 						details["commitMessage"] = result.CommitMessage
 					}
@@ -137,7 +151,15 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 		},
 	}
 	command.Flags().StringArray("version", nil, "目标版本（例如 v5.4.0-beta.1）")
+	command.Flags().Bool("candidate", false, "只暂存到本次独立候选目录，等待明确的候选交接")
 	return command
+}
+
+func hotUpdateStageCapabilities() []string {
+	if len(candidateCapabilities()) == 0 {
+		return nil
+	}
+	return []string{string(protocol.CapabilityHotUpdateStageV1)}
 }
 
 // workspaceSyncCommand 注册带目标版本和 stdin cancel 的仓库同步。

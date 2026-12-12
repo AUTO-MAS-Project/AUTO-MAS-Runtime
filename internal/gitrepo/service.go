@@ -65,6 +65,7 @@ type SyncRequest struct {
 	StageReporter    StageReporter
 	ControlCommandID func() string
 	DeferSourceCheck bool
+	StageCandidate   bool // workspace stage 独立准备，由候选交接持有，不写旧版更新事务。
 }
 
 // CheckResult 是 workspace check 的稳定业务结果，不携带路径或 remote URL。

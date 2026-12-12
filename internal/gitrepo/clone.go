@@ -61,6 +61,7 @@ type FetchRequest struct {
 	Target        Target
 	OperationID   string
 	StageReporter StageReporter
+	candidate     bool
 }
 
 // FetchResult 保存已验证临时仓库的安全路径和最终来源事实。
@@ -245,7 +246,11 @@ func (f *Fetcher) Fetch(ctx context.Context, request FetchRequest) (FetchResult,
 	if err := ctx.Err(); err != nil {
 		return FetchResult{}, f.cancelledError(err)
 	}
-	repositoryPath, err := f.layout.RepoUpdateDir(request.OperationID)
+	pathFor := f.layout.RepoUpdateDir
+	if request.candidate {
+		pathFor = f.layout.CandidateRepoDir
+	}
+	repositoryPath, err := pathFor(request.OperationID)
 	if err != nil {
 		return FetchResult{}, newError(
 			protocol.CodeInternalError,
@@ -836,8 +841,12 @@ func (f *Fetcher) cleanupTemporary(
 		return ErrInvalidFetcher
 	}
 	defer cancel()
+	kind := filesystem.DeleteRepositoryUpdate
+	if request.candidate {
+		kind = filesystem.DeleteCandidateRepo
+	}
 	result, err := f.remover.RemoveTree(cleanupCtx, filesystem.DeleteRequest{
-		Kind:             filesystem.DeleteRepositoryUpdate,
+		Kind:             kind,
 		Target:           repositoryPath,
 		OperationID:      request.OperationID,
 		Reason:           cloneCleanupReason,
@@ -845,11 +854,11 @@ func (f *Fetcher) cleanupTemporary(
 	})
 	if err != nil {
 		return withRepositoryCleanupDiagnostics(newError(protocol.CodeGitRepoCleanupFailed, protocol.StageWorkspaceCleanup,
-			messageForCode(protocol.CodeGitRepoCleanupFailed), map[string]any{}, fmt.Errorf("remove repository update: %w", err)), filesystem.DeleteRepositoryUpdate, result)
+			messageForCode(protocol.CodeGitRepoCleanupFailed), map[string]any{}, fmt.Errorf("remove repository update: %w", err)), kind, result)
 	}
 	if result.Partial || !result.AuditCompleted {
 		return withRepositoryCleanupDiagnostics(newError(protocol.CodeGitRepoCleanupFailed, protocol.StageWorkspaceCleanup,
-			messageForCode(protocol.CodeGitRepoCleanupFailed), map[string]any{}, errors.New("repository update cleanup is incomplete")), filesystem.DeleteRepositoryUpdate, result)
+			messageForCode(protocol.CodeGitRepoCleanupFailed), map[string]any{}, errors.New("repository update cleanup is incomplete")), kind, result)
 	}
 	return nil
 }

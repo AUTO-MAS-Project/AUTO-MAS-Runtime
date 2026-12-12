@@ -16,12 +16,15 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
@@ -442,14 +445,69 @@ func verifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expect
 	if !strings.EqualFold(head.Hash().String(), strings.TrimSpace(expectedCommit)) {
 		return fmt.Errorf("staged source commit %q mismatches target %q", head.Hash().String(), expectedCommit)
 	}
-	versionPath := filepath.Join(resolved, "plugins", "auto_mas_core", "src", "auto_mas_core", "_version.py")
-	raw, err := readManagedRegularFile(versionPath, maxPyProjectFileBytes)
+	commit, err := repo.CommitObject(head.Hash())
 	if err != nil {
-		return fmt.Errorf("read staged source auto_mas_core/_version.py: %w", err)
+		return fmt.Errorf("read staged source commit: %w", err)
 	}
-	actualSDK, err := parseCoreVersionPy(raw)
+	tree, err := commit.Tree()
 	if err != nil {
-		return fmt.Errorf("parse staged source auto_mas_core/_version.py: %w", err)
+		return fmt.Errorf("read staged source tree: %w", err)
+	}
+	// uv 使用工作树安装源码；版本材料必须是 HEAD 提交中登记的普通文件。
+	read := func(name string) ([]byte, error) {
+		entry, err := tree.FindEntry(name)
+		if err != nil {
+			return nil, fmt.Errorf("find staged source %s: %w", name, err)
+		}
+		if entry.Mode != filemode.Regular && entry.Mode != filemode.Executable {
+			return nil, fmt.Errorf("staged source %s is not a tracked regular file", name)
+		}
+		raw, err := readManagedRegularFile(filepath.Join(resolved, filepath.FromSlash(name)), maxPyProjectFileBytes)
+		if err != nil {
+			return nil, fmt.Errorf("read staged source %s: %w", name, err)
+		}
+		if plumbing.ComputeHash(plumbing.BlobObject, raw) != entry.Hash {
+			return nil, fmt.Errorf("staged source %s differs from target commit", name)
+		}
+		return raw, nil
+	}
+	raw, err := read("plugins/auto_mas_core/pyproject.toml")
+	if err != nil {
+		return err
+	}
+	var sdkProject struct {
+		Project struct {
+			Version *string
+			Dynamic []string
+		}
+		Tool struct {
+			Setuptools struct {
+				Dynamic struct {
+					Version struct{ Attr string }
+				}
+			}
+		}
+	}
+	if _, err := toml.Decode(string(raw), &sdkProject); err != nil {
+		return fmt.Errorf("parse staged SDK pyproject.toml: %w", err)
+	}
+	var actualSDK string
+	dynamicVersion := slices.Contains(sdkProject.Project.Dynamic, "version")
+	switch {
+	case sdkProject.Project.Version != nil && !dynamicVersion:
+		actualSDK = *sdkProject.Project.Version
+	case sdkProject.Project.Version == nil && dynamicVersion &&
+		sdkProject.Tool.Setuptools.Dynamic.Version.Attr == "auto_mas_core._version.__version__":
+		raw, err := read("plugins/auto_mas_core/src/auto_mas_core/_version.py")
+		if err != nil {
+			return err
+		}
+		actualSDK, err = parseCoreVersionPy(raw)
+		if err != nil {
+			return err
+		}
+	default:
+		return errors.New("missing or unsupported staged SDK version declaration")
 	}
 	if !samePEP440Version(actualSDK, expectedSDK) {
 		return fmt.Errorf("staged source sdk %q mismatches target %q", actualSDK, expectedSDK)

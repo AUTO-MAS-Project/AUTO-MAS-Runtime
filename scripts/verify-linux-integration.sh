@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export GOTOOLCHAIN=go1.26.11 AUTO_MAS_TELEMETRY=disabled
+export GOTOOLCHAIN=go1.26.12 AUTO_MAS_TELEMETRY=disabled
 : "${AUTO_MAS_UV_INTEGRATION_ARCHIVE:?set to the official uv archive for this architecture}"
 cd "$(git rev-parse --show-toplevel)"
 source scripts/linux-integration-gate.sh

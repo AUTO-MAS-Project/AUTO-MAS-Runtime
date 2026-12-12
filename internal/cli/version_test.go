@@ -45,12 +45,15 @@ func TestVersionCommand_NDJSONDetails(t *testing.T) {
 	caps, _ := events[0].object["capabilities"].([]any)
 	foundCandidateCap := false
 	foundOperationCap := false
+	foundHotUpdateCap := false
 	for _, item := range caps {
 		switch item {
 		case string(protocol.CapabilityCandidateSolveV1):
 			foundCandidateCap = true
 		case string(protocol.CapabilityOperationHandoff):
 			foundOperationCap = true
+		case string(protocol.CapabilityHotUpdateStageV1):
+			foundHotUpdateCap = true
 		}
 	}
 	wantCandidate := runtime.GOOS == "windows" || runtime.GOOS == "linux"
@@ -59,6 +62,9 @@ func TestVersionCommand_NDJSONDetails(t *testing.T) {
 	}
 	if foundOperationCap != wantCandidate {
 		t.Errorf("hello capabilities = %v, want %s present = %v", caps, protocol.CapabilityOperationHandoff, wantCandidate)
+	}
+	if foundHotUpdateCap != wantCandidate {
+		t.Errorf("hello capabilities = %v, want %s present = %v", caps, protocol.CapabilityHotUpdateStageV1, wantCandidate)
 	}
 	last := events[len(events)-1]
 	if eventType(last) != string(protocol.TypeResult) {
