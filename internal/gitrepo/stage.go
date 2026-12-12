@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
@@ -257,9 +259,15 @@ func (s *Service) skippedHotUpdate(ctx context.Context, commit string) (bool, er
 	return slices.Contains(ledger.Commits, commit), nil
 }
 
+type hotUpdateContractEntry struct {
+	path string
+	mode filemode.FileMode
+	hash plumbing.Hash
+}
+
 // hotUpdateContract 按实际提交比较 SDK 包及其直接复用的宿主契约代码。
 // 热更期间不加载目标代码，也不以版本号相等代替契约核验。
-func (s *Service) hotUpdateContract(ctx context.Context, repoPath, expectedCommit string, expectedIdentity *filesystem.DirectoryIdentity) (fingerprint []plumbing.Hash, message string, returnErr error) {
+func (s *Service) hotUpdateContract(ctx context.Context, repoPath, expectedCommit string, expectedIdentity *filesystem.DirectoryIdentity) (fingerprint []hotUpdateContractEntry, message string, returnErr error) {
 	lease, err := filesystem.PinManagedDirectory(ctx, s.layout, repoPath)
 	if err != nil {
 		return nil, "", err
@@ -298,7 +306,6 @@ func (s *Service) hotUpdateContract(ctx context.Context, repoPath, expectedCommi
 		"app/plugin/services.py", "app/plugin/types.py", "app/plugin/ws_relay.py",
 		"app/services", "app/task", "app/tools", "app/utils",
 	}
-	fingerprint = make([]plumbing.Hash, len(contractPaths))
 	for i, name := range contractPaths {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
@@ -310,9 +317,46 @@ func (s *Service) hotUpdateContract(ctx context.Context, repoPath, expectedCommi
 		if err != nil {
 			return nil, "", err
 		}
-		fingerprint[i] = entry.Hash
+		if entry.Mode == filemode.Dir {
+			subtree, err := tree.Tree(name)
+			if err != nil {
+				return nil, "", err
+			}
+			fingerprint, err = collectHotUpdateContract(ctx, subtree, name, fingerprint)
+			if err != nil {
+				return nil, "", err
+			}
+		} else {
+			fingerprint = append(fingerprint, hotUpdateContractEntry{name, entry.Mode, entry.Hash})
+		}
 	}
 	return fingerprint, stagedCommitMessage(commit.Message), nil
+}
+
+func collectHotUpdateContract(ctx context.Context, tree *object.Tree, prefix string, entries []hotUpdateContractEntry) ([]hotUpdateContractEntry, error) {
+	for _, entry := range tree.Entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := path.Join(prefix, entry.Name)
+		if entry.Mode == filemode.Dir {
+			child, err := tree.Tree(entry.Name)
+			if err != nil {
+				return nil, err
+			}
+			entries, err = collectHotUpdateContract(ctx, child, name, entries)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		// 已核实为普通 Markdown 的说明可随同 SDK 热更；链接、程序及数据文件仍参与比较。
+		if entry.Mode == filemode.Regular && strings.EqualFold(path.Ext(name), ".md") {
+			continue
+		}
+		entries = append(entries, hotUpdateContractEntry{name, entry.Mode, entry.Hash})
+	}
+	return entries, nil
 }
 
 func (s *Service) readPreparedFetch(ctx context.Context, transaction state.TransactionState, target Target) (FetchResult, error) {

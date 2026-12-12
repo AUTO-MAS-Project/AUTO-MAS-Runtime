@@ -117,6 +117,7 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 		needsUpgrade, skip, limit        bool
 	}{
 		{name: "same SDK and contract", sdk: "1.0.0.dev1", changedFile: "app/api/example.py", contents: "updated = True\n"},
+		{name: "same SDK with only host documentation", sdk: "1.0.0.dev1", changedFile: "app/core/notify/README.md", contents: "# Supported channels\n"},
 		{name: "adjacent SDK revision", sdk: "1.0.0.dev2", needsUpgrade: true},
 		{name: "same SDK with changed plugin contract", sdk: "1.0.0.dev1", changedFile: "app/plugin/base/example.py", contents: "PublicContract = 'y'\n", needsUpgrade: true},
 		{name: "same SDK with changed notification signature", sdk: "1.0.0.dev1", changedFile: "app/core/notify/manager.py", contents: "async def push_proxy_result(*, include_platform=True): pass\n", needsUpgrade: true},
