@@ -65,6 +65,12 @@ func (o *Operator) expectedDeletePath(
 		}
 		path, err := o.layout.CandidateRepoDir(request.OperationID)
 		return path, true, wrapLayoutArgument(err)
+	case DeleteReleaseSourceStage:
+		if !protocol.ValidOperationID(request.OperationID) || request.ExpectedIdentity == nil {
+			return "", false, ErrInvalidArgument
+		}
+		path, err := o.layout.ReleaseSourceStageDir(request.OperationID)
+		return path, true, wrapLayoutArgument(err)
 	default:
 		return "", false, ErrInvalidArgument
 	}

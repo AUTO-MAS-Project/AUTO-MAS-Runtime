@@ -187,6 +187,28 @@ func (s *Service) stageRelease(ctx context.Context, request StageRequest, runtim
 	if err := parent.Close(); err != nil {
 		return StageResult{}, err
 	}
+	temporary, err := s.layout.ReleaseSourceStageDir(request.OperationID)
+	if err != nil {
+		return StageResult{}, err
+	}
+	operator, err := filesystem.New(ctx, s.layout, request.Auditor)
+	if err != nil {
+		return StageResult{}, err
+	}
+	info, err = filesystem.InspectManagedDirectory(ctx, s.layout, temporary)
+	if err != nil {
+		return StageResult{}, err
+	}
+	if info.Exists {
+		// 仅清理本操作专属的同盘暂存目录；最终候选和现役源码不参加清理。
+		removed, err := operator.RemoveTree(ctx, filesystem.DeleteRequest{
+			Kind: filesystem.DeleteReleaseSourceStage, Target: temporary, OperationID: request.OperationID,
+			Reason: "discard interrupted release checkout", ExpectedIdentity: info.Identity,
+		})
+		if err != nil || removed.Partial || !removed.AuditCompleted {
+			return StageResult{}, errors.Join(err, errors.New("interrupted release checkout was not fully cleaned"))
+		}
+	}
 	plan, err := s.buildPlan(ctx, request.Policy)
 	if err != nil {
 		return StageResult{}, servicePolicyArgumentError(err)
@@ -194,6 +216,19 @@ func (s *Service) stageRelease(ctx context.Context, request StageRequest, runtim
 	fetched, err := runtime.Fetch(ctx, FetchRequest{Plan: plan, Target: request.Target, OperationID: request.OperationID,
 		StageReporter: request.StageReporter, releaseCommit: request.ReleaseCommit})
 	if err != nil {
+		return StageResult{}, err
+	}
+	if fetched.RepositoryPath != temporary || fetched.DirectoryIdentity == nil ||
+		fetched.Revision.Commit() != request.ReleaseCommit || fetched.Revision.Version() != request.Target.Version() {
+		return StageResult{}, errors.New("release checkout did not match the installed receipt")
+	}
+	if err := VerifyTrackedCheckout(ctx, s.layout, temporary, request.ReleaseCommit); err != nil {
+		return StageResult{}, invalidRepositoryError("release_candidate_mismatch", err)
+	}
+	if _, err := operator.AtomicRename(ctx, filesystem.RenameRequest{
+		Kind: filesystem.RenameHandoff, Source: temporary, Destination: dir, OperationID: request.OperationID,
+		Reason: "publish verified release checkout", ExpectedSourceIdentity: fetched.DirectoryIdentity,
+	}); err != nil {
 		return StageResult{}, err
 	}
 	return StageResult{Revision: fetched.Revision, Staged: true, StagedSource: releaseCandidatePath(request.OperationID)}, nil

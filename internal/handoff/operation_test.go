@@ -291,6 +291,10 @@ func TestStartupHotUpdateRecoveryRestoresSourceEnvironmentAndData(t *testing.T) 
 	f.m.Target.TargetSourceCommit = initRepo(t, staged, "target")
 	f.success(t, "swap")
 	f.m.Stage = "rolling_back"
+	if before := f.success(t, "verify-takeover"); before["sourceDir"] != "runtime/previous/"+opID+"/repo" ||
+		before["venvDir"] != "runtime/previous/"+opID+"/venv" {
+		t.Fatalf("rollback verification must identify the old source and environment: %+v", before)
+	}
 	for _, dir := range []string{"config", "data", "history"} {
 		put(t, filepath.Join(f.data, dir, "file"), "changed by new backend")
 	}
@@ -301,7 +305,7 @@ func TestStartupHotUpdateRecoveryRestoresSourceEnvironmentAndData(t *testing.T) 
 	checkText(t, filepath.Join(f.data, "config", "file"), "changed by new backend")
 
 	f.m.FailureEvidence.RollbackYanksStatus = "ok"
-	f.m.FailureEvidence.T02YanksStatus = "ok"
+	f.m.FailureEvidence.T02YanksStatus = "incomplete"
 	for range 2 {
 		r := f.success(t, "recover-startup")
 		if r["recoveryResult"] != "restored_previous" || r["dataRestored"] != true ||
@@ -496,6 +500,11 @@ func TestVerifyTakeoverRequiresPublishedRevisionBeforeBoot(t *testing.T) {
 	res := f.success(t, "verify-takeover")
 	if res["nextStage"] != nil {
 		t.Fatalf("expected verify-takeover to require swap when environment.json is missing, got %v", res["nextStage"])
+	}
+	candidate, ok := res["candidateVerification"].(map[string]any)
+	if !ok || candidate["venvDir"] != relativeDirectory(f.l, f.l.VenvDir()) ||
+		candidate["candidateDigest"] != f.m.Candidate.CandidateDigest {
+		t.Fatalf("expected verification receipt for the already moved candidate: %+v", res)
 	}
 	swapped := f.success(t, "swap")
 	if swapped["nextStage"] != "verifying_boot" {

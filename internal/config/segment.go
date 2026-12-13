@@ -201,6 +201,15 @@ func (l *Layout) CandidateRepoDir(operationID string) (string, error) {
 	return filepath.Join(dir, "repo"), nil
 }
 
+// ReleaseSourceStageDir 返回固定发行源码在原子落位前的同盘暂存目录。
+func (l *Layout) ReleaseSourceStageDir(operationID string) (string, error) {
+	dir, err := l.CandidateDir(operationID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "repo.staging"), nil
+}
+
 // SolveStagingDir 返回联合求解按源隔离暂存根目录（runtime/cache/build/solve/<id>）。
 func (l *Layout) SolveStagingDir(operationID string) (string, error) {
 	if err := validateSegment(operationID); err != nil {

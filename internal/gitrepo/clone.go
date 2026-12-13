@@ -248,7 +248,7 @@ func (f *Fetcher) Fetch(ctx context.Context, request FetchRequest) (FetchResult,
 	}
 	repositoryPath, err := f.layout.RepoUpdateDir(request.OperationID)
 	if request.releaseCommit != "" {
-		repositoryPath, err = f.layout.CandidateRepoDir(request.OperationID)
+		repositoryPath, err = f.layout.ReleaseSourceStageDir(request.OperationID)
 	}
 	if err != nil {
 		return FetchResult{}, newError(
@@ -869,7 +869,7 @@ func (f *Fetcher) cleanupTemporary(
 	defer cancel()
 	kind := filesystem.DeleteRepositoryUpdate
 	if request.releaseCommit != "" {
-		kind = filesystem.DeleteCandidateRepo
+		kind = filesystem.DeleteReleaseSourceStage
 	}
 	result, err := f.remover.RemoveTree(cleanupCtx, filesystem.DeleteRequest{
 		Kind:             kind,

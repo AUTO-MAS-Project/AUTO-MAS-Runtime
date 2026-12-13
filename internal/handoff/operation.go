@@ -210,6 +210,9 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	if action == "seed-source" {
 		return seedFirstRunSource(ctx, l, m, auditor, result)
 	}
+	if action == "verify-takeover" && m.Kind == "same_sdk_hot_update" && m.Stage == "rolling_back" {
+		return verifyHotUpdateRollback(ctx, l, dataRoot, m, result)
+	}
 	if action == "verify-takeover" && m.Stage != "swapping" {
 		return result, nil
 	}
@@ -256,10 +259,12 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		result["recoveryResult"] = "retained_new_sdk_restored_data"
 		return result, nil
 	}
-	switch m.FailureEvidence.T02YanksStatus {
-	case "", "ok", "yanked":
-	default:
-		return nil, fail("YANKS_INCOMPLETE", true, errors.New("revocation query incomplete"))
+	if action != "verify-takeover" && !restoreStartup {
+		switch m.FailureEvidence.T02YanksStatus {
+		case "", "ok", "yanked":
+		default:
+			return nil, fail("YANKS_INCOMPLETE", true, errors.New("revocation query incomplete"))
+		}
 	}
 	result, err = activate(ctx, l, m, action, auditor, result, verifyCandidate, offline, dataRoot)
 	if err != nil || !restoreStartup {
@@ -270,6 +275,48 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	}
 	result["dataRestored"] = true
 	return result, nil
+}
+
+func verifyHotUpdateRollback(ctx context.Context, l *config.Layout, dataRoot string, m manifest, result map[string]any) (map[string]any, error) {
+	venv, err := l.CandidateVenvDir(m.OperationID)
+	if err != nil {
+		return nil, err
+	}
+	repo, err := l.CandidateRepoDir(m.OperationID)
+	if err != nil {
+		return nil, err
+	}
+	if m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad ||
+		m.Candidate.VenvDir != relativeDirectory(l, venv) || m.Candidate.StagedSourceDir != relativeDirectory(l, repo) {
+		return nil, fail("INVALID_STAGE", false, errors.New("missing rollback source, environment or backup"))
+	}
+	if err := oparchive.Verify(dataRoot, m.OperationID, m.Backup); err != nil {
+		return nil, fail("BACKUP_INVALID", false, err)
+	}
+	previous := filepath.Join(l.AppRoot(), "runtime", "previous", m.OperationID)
+	for _, item := range []struct {
+		key string
+		component
+	}{
+		{"venvDir", component{l.VenvDir(), venv, filepath.Join(previous, "venv"), m.Baseline.EnvironmentDigest, "", false}},
+		{"sourceDir", component{l.RepoDir(), repo, filepath.Join(previous, "repo"), m.Baseline.SourceCommit, "", true}},
+	} {
+		moves, err := item.plan(ctx, l, false, true, m.FailureEvidence.ExcludedVersions, nil)
+		if err != nil {
+			return nil, fail("ENVIRONMENT_MISMATCH", false, err)
+		}
+		location := item.active
+		if len(moves) > 0 {
+			location = item.previous
+		}
+		result[item.key] = relativeDirectory(l, location)
+	}
+	return result, nil
+}
+
+func relativeDirectory(l *config.Layout, path string) string {
+	relative, _ := filepath.Rel(l.AppRoot(), path)
+	return filepath.ToSlash(relative)
 }
 
 func seedFirstRunSource(ctx context.Context, l *config.Layout, m manifest, auditor filesystem.Auditor, result map[string]any) (map[string]any, error) {
@@ -352,7 +399,11 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		return nil, fail("CANDIDATE_INVALID", false, errors.New("invalid boot revision"))
 	}
 	if sourceDir == nil {
-		if err := checkSourceHead(l.RepoDir(), revision); err != nil {
+		check := func() error { return checkSourceHead(l.RepoDir(), revision) }
+		if action == "verify-takeover" {
+			check = func() error { return gitrepo.VerifyTrackedCheckout(ctx, l, l.RepoDir(), revision) }
+		}
+		if err := check(); err != nil {
 			return nil, fail("ENVIRONMENT_MISMATCH", false, err)
 		}
 	}
@@ -415,6 +466,25 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 						return fail("VERSION_REVOKED", false, err)
 					}
 					return fail("CANDIDATE_INVALID", false, err)
+				}
+			}
+			if action == "verify-takeover" {
+				type release struct {
+					Package string `json:"package"`
+					Version string `json:"version"`
+				}
+				releases := make([]release, 0, len(verified.Wheels))
+				for _, wheel := range verified.Wheels {
+					releases = append(releases, release{wheel.Package, wheel.Version})
+				}
+				querySource := l.RepoDir()
+				if sourceDir != nil && !sourceActivated {
+					querySource = components[1].candidate
+				}
+				result["candidateVerification"] = map[string]any{
+					"venvDir": relativeDirectory(l, path), "sourceDir": relativeDirectory(l, querySource),
+					"candidateDigest": verified.CandidateDigest, "lockSha256": verified.LockSHA256,
+					"releases": releases,
 				}
 			}
 			return nil

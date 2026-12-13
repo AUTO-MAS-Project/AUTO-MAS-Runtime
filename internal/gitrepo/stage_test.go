@@ -173,8 +173,15 @@ func TestStageInstalledReleaseReusesExactCheckoutWithoutTouchingActive(t *testin
 	request.Target = mustParseTarget(t, "v1.1.0")
 	repo, commit := createVerifiedRepository(t, request.Target.Version(), recoverySourceURL(t))
 	request.ReleaseCommit = commit
-	path, err := layout.CandidateRepoDir(request.OperationID)
+	path, err := layout.ReleaseSourceStageDir(request.OperationID)
 	if err != nil {
+		t.Fatal(err)
+	}
+	// 留下强制退出时未能执行清理的半成品。用同一操作号重试。
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "partial"), []byte("interrupted"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	fetches := 0

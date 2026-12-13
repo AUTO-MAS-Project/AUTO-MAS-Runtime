@@ -95,20 +95,21 @@ func splitOperationCleanup(err error) (error, error) {
 type DeleteKind string
 
 const (
-	DeleteUVCache           DeleteKind = "uv_cache"
-	DeleteUVVersion         DeleteKind = "uv_version"
-	DeleteManagedVenv       DeleteKind = "managed_venv"
-	DeleteManagedPython     DeleteKind = "managed_python"
-	DeleteRepositoryUpdate  DeleteKind = "repository_update"
-	DeleteRepositoryRetired DeleteKind = "repository_retired"
-	DeleteDownloadTemporary DeleteKind = "download_temporary"
-	DeleteUVStaging         DeleteKind = "uv_staging"
-	DeletePythonCache       DeleteKind = "python_cache"
-	DeleteBuildCache        DeleteKind = "build_cache"
-	DeleteDependencySync    DeleteKind = "dependency_sync"
-	DeleteSolveStaging      DeleteKind = "solve_staging"
-	DeleteCandidateVenv     DeleteKind = "candidate_venv"
-	DeleteCandidateRepo     DeleteKind = "candidate_repo"
+	DeleteUVCache            DeleteKind = "uv_cache"
+	DeleteUVVersion          DeleteKind = "uv_version"
+	DeleteManagedVenv        DeleteKind = "managed_venv"
+	DeleteManagedPython      DeleteKind = "managed_python"
+	DeleteRepositoryUpdate   DeleteKind = "repository_update"
+	DeleteRepositoryRetired  DeleteKind = "repository_retired"
+	DeleteDownloadTemporary  DeleteKind = "download_temporary"
+	DeleteUVStaging          DeleteKind = "uv_staging"
+	DeletePythonCache        DeleteKind = "python_cache"
+	DeleteBuildCache         DeleteKind = "build_cache"
+	DeleteDependencySync     DeleteKind = "dependency_sync"
+	DeleteSolveStaging       DeleteKind = "solve_staging"
+	DeleteCandidateVenv      DeleteKind = "candidate_venv"
+	DeleteCandidateRepo      DeleteKind = "candidate_repo"
+	DeleteReleaseSourceStage DeleteKind = "release_source_stage"
 )
 
 func (k DeleteKind) String() string { return string(k) }
@@ -127,7 +128,7 @@ func (k DeleteKind) Valid() bool {
 		DeleteBuildCache,
 		DeleteDependencySync,
 		DeleteSolveStaging,
-		DeleteCandidateVenv, DeleteCandidateRepo:
+		DeleteCandidateVenv, DeleteCandidateRepo, DeleteReleaseSourceStage:
 		return true
 	default:
 		return false
