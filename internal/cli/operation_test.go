@@ -8,9 +8,49 @@ import (
 	"testing"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/lock"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 )
+
+func TestOperationLeaseProtocol(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("operation coordinator requires Windows")
+	}
+	root := t.TempDir()
+	args := []string{"--output", "ndjson", "--app-root", root, "operation", "lease"}
+	lease := runCLI(t, t.Context(), args...)
+	events := parseNDJSON(t, lease.stdout)
+	if lease.exitCode != 0 || len(events) != 3 {
+		t.Fatalf("exit=%d events=%v stderr=%s", lease.exitCode, events, lease.stderr)
+	}
+	hello, acquired, result := events[0].object, events[1].object, events[2].object
+	if !slices.Contains(hello["capabilities"].([]any), any(string(protocol.CapabilityOperationCoordinator))) ||
+		acquired["type"] != "state" || acquired["status"] != "running" ||
+		acquired["stage"] != "workspace.verify" || acquired["operationId"] != hello["operationId"] ||
+		acquired["details"].(map[string]any)["leaseAcquired"] != true || result["success"] != true {
+		t.Fatal(events)
+	}
+
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := filesystem.OpenOperationCoordinator(t.Context(), layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = next.Close() })
+	contended := runCLI(t, t.Context(), args...)
+	if contended.exitCode != protocol.ExitCodeOperationConflict {
+		t.Fatalf("same root did not contend: %d %s %s", contended.exitCode, contended.stdout, contended.stderr)
+	}
+	for _, event := range parseNDJSON(t, contended.stdout) {
+		if eventType(event) == string(protocol.TypeState) {
+			t.Fatalf("unexpected lease acceptance: %s", event.raw)
+		}
+	}
+}
 
 func requireOperationTestPlatform(t *testing.T) {
 	t.Helper()

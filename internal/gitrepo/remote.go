@@ -20,6 +20,10 @@ func (s *Service) CheckRemote(ctx context.Context, policy mirror.Policy) (Remote
 	if !current.Healthy {
 		return RemoteCheckResult{Current: current}, nil
 	}
+	skipped, err := skippedCommits(ctx, s.layout)
+	if err != nil {
+		return RemoteCheckResult{}, err
+	}
 	target, err := ParseTarget(current.Version)
 	if err != nil {
 		return RemoteCheckResult{}, serviceCheckReadError(err)
@@ -32,7 +36,7 @@ func (s *Service) CheckRemote(ctx context.Context, policy mirror.Policy) (Remote
 	if err != nil {
 		return RemoteCheckResult{}, err
 	}
-	return RemoteCheckResult{Current: current, RemoteCommit: commit, UpdateAvailable: commit != current.Commit}, nil
+	return RemoteCheckResult{Current: current, RemoteCommit: commit, UpdateAvailable: commit != current.Commit && !skipped[commit]}, nil
 }
 
 // resolveRemoteCommit 将网络预算与镜像轮换绑定，检查失败不产生本地副作用。

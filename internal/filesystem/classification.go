@@ -59,6 +59,12 @@ func (o *Operator) expectedDeletePath(
 	case DeleteCandidateVenv:
 		path, err := o.layout.CandidateVenvDir(request.OperationID)
 		return path, true, wrapLayoutArgument(err)
+	case DeleteCandidateRepo:
+		if !protocol.ValidOperationID(request.OperationID) || request.ExpectedIdentity == nil {
+			return "", false, ErrInvalidArgument
+		}
+		path, err := o.layout.CandidateRepoDir(request.OperationID)
+		return path, true, wrapLayoutArgument(err)
 	default:
 		return "", false, ErrInvalidArgument
 	}

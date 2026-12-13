@@ -73,11 +73,15 @@ func workspaceCheckCommand(deps *deps) *cobra.Command {
 
 // workspaceStageCommand 注册允许后端继续运行的后台仓库准备。
 func workspaceStageCommand(deps *deps) *cobra.Command {
+	var releaseCommit, id string
 	command := &cobra.Command{
 		Use:   "stage",
 		Short: "后台准备后端仓库更新",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if releaseCommit != "" && protocol.ValidOperationID(id) {
+				deps.handoffID = id
+			}
 			deps.exitCode = runOperationWithStdinCancel(
 				deps.ctx,
 				deps,
@@ -85,6 +89,12 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 				protocol.StageWorkspaceClone,
 				[]string{string(protocol.CapabilityStdinCancel)},
 				func(ctx context.Context, emitter *protocol.Emitter) (sessionSuccess, error) {
+					if (releaseCommit == "") != (id == "") || (releaseCommit != "" && !protocol.ValidOperationID(id)) {
+						return sessionSuccess{}, &commandError{
+							code: protocol.CodeInvalidArgument, stage: protocol.StageWorkspaceClone,
+							message: "发行候选暂存必须同时指定提交和有效的操作编号",
+						}
+					}
 					versions, err := depsVersionValues(cmd)
 					if err != nil {
 						return sessionSuccess{}, err
@@ -105,7 +115,8 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 					control := workspaceControlFromContext(ctx)
 					result, err := stager.Stage(ctx, gitrepo.StageRequest{
 						Target: target, Policy: deps.global.mirrorPolicy, OperationID: emitter.OperationID(),
-						PID: uint32(os.Getpid()), Emitter: emitter,
+						ReleaseCommit: releaseCommit,
+						PID:           uint32(os.Getpid()), Emitter: emitter,
 						LoggerFactory: func(loggerContext context.Context, command string, operationID string) (gitrepo.OperationLogger, error) {
 							logger, loggerErr := deps.options.workspaceLoggerFactory(loggerContext, deps.global.layout, deps.io.Err, command, operationID, deps.options.clock)
 							if loggerErr == nil {
@@ -127,6 +138,9 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 					details := map[string]any{
 						"version": result.Revision.Version(), "branch": result.Revision.Branch(), "commit": result.Revision.Commit(), "staged": result.Staged,
 					}
+					if releaseCommit != "" {
+						details["stagedSourceDir"] = result.StagedSource
+					}
 					if result.Staged && result.CommitMessage != "" {
 						details["commitMessage"] = result.CommitMessage
 					}
@@ -137,6 +151,8 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 		},
 	}
 	command.Flags().StringArray("version", nil, "目标版本（例如 v5.4.0-beta.1）")
+	command.Flags().StringVar(&releaseCommit, "release-commit", "", "将安装收据的固定提交暂存到独立候选目录")
+	command.Flags().StringVar(&id, "operation-id", "", "发行候选的操作编号")
 	return command
 }
 

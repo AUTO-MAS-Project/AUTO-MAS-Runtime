@@ -61,6 +61,7 @@ type FetchRequest struct {
 	Target        Target
 	OperationID   string
 	StageReporter StageReporter
+	releaseCommit string
 }
 
 // FetchResult 保存已验证临时仓库的安全路径和最终来源事实。
@@ -246,6 +247,9 @@ func (f *Fetcher) Fetch(ctx context.Context, request FetchRequest) (FetchResult,
 		return FetchResult{}, f.cancelledError(err)
 	}
 	repositoryPath, err := f.layout.RepoUpdateDir(request.OperationID)
+	if request.releaseCommit != "" {
+		repositoryPath, err = f.layout.CandidateRepoDir(request.OperationID)
+	}
 	if err != nil {
 		return FetchResult{}, newError(
 			protocol.CodeInternalError,
@@ -411,7 +415,7 @@ func (f *Fetcher) fetchAttempt(
 			false,
 		)
 	}
-	if !containsBranch(references, request.Target.Branch()) {
+	if request.releaseCommit == "" && !containsBranch(references, request.Target.Branch()) {
 		return f.finishFailedAttempt(
 			ctx,
 			request,
@@ -470,10 +474,16 @@ func (f *Fetcher) fetchAttempt(
 	heartbeat := newCloneHeartbeat(f.emitProgress, f.newTicker, cloneHeartbeatInterval, cancelClone)
 	heartbeat.start()
 	access := repositoryAccess{path: repositoryPath, lease: lease}
+	reference := plumbing.NewBranchReferenceName(request.Target.Branch())
+	if request.releaseCommit != "" {
+		ref, exact := pinnedReleaseReference(references, request)
+		access.release = &pinnedRelease{branch: reference, commit: request.releaseCommit, exact: exact}
+		reference = ref
+	}
 	cloneErr := f.git.Clone(cloneCtx, access, git.CloneOptions{
 		URL:               attempt.Source.BaseURL(),
 		RemoteName:        "origin",
-		ReferenceName:     plumbing.NewBranchReferenceName(request.Target.Branch()),
+		ReferenceName:     reference,
 		SingleBranch:      true,
 		NoCheckout:        true,
 		Depth:             1,
@@ -616,6 +626,11 @@ func (f *Fetcher) fetchAttempt(
 			lease,
 		)
 	}
+	if request.releaseCommit != "" && verification.Commit() != request.releaseCommit {
+		return f.finishFailedAttempt(ctx, request, repositoryPath, mirror.OutcomeIntegrityFailure,
+			failureVersionMismatch, newError(protocol.CodeGitVersionMismatch, protocol.StageWorkspaceVerify,
+				messageForCode(protocol.CodeGitVersionMismatch), nil, errors.New("release commit differs from installation")), true, lease)
+	}
 	if err := f.bindRevision(ctx, access, verification); err != nil {
 		return f.finishFailedAttempt(ctx, request, repositoryPath, mirror.OutcomeTargetFailure,
 			failureRepositoryInvalid, invalidRepositoryError("version_mismatch", err), true, lease)
@@ -704,6 +719,22 @@ func (f *Fetcher) fetchAttempt(
 		Kind:         mirror.OutcomeSucceeded,
 		ActualCommit: verification.Commit(),
 	}
+}
+
+func pinnedReleaseReference(references []*plumbing.Reference, request FetchRequest) (plumbing.ReferenceName, bool) {
+	tag := plumbing.NewTagReferenceName(request.Target.Version())
+	branch := plumbing.NewBranchReferenceName(request.Target.Branch())
+	for _, ref := range references {
+		if ref != nil && ref.Hash().String() == request.releaseCommit {
+			if ref.Name() == tag || ref.Name().String() == tag.String()+"^{}" {
+				return tag, false
+			}
+			if ref.Name() == branch {
+				return branch, false
+			}
+		}
+	}
+	return branch, true
 }
 
 func (f *Fetcher) finishFailedAttempt(
@@ -836,8 +867,12 @@ func (f *Fetcher) cleanupTemporary(
 		return ErrInvalidFetcher
 	}
 	defer cancel()
+	kind := filesystem.DeleteRepositoryUpdate
+	if request.releaseCommit != "" {
+		kind = filesystem.DeleteCandidateRepo
+	}
 	result, err := f.remover.RemoveTree(cleanupCtx, filesystem.DeleteRequest{
-		Kind:             filesystem.DeleteRepositoryUpdate,
+		Kind:             kind,
 		Target:           repositoryPath,
 		OperationID:      request.OperationID,
 		Reason:           cloneCleanupReason,
@@ -845,11 +880,11 @@ func (f *Fetcher) cleanupTemporary(
 	})
 	if err != nil {
 		return withRepositoryCleanupDiagnostics(newError(protocol.CodeGitRepoCleanupFailed, protocol.StageWorkspaceCleanup,
-			messageForCode(protocol.CodeGitRepoCleanupFailed), map[string]any{}, fmt.Errorf("remove repository update: %w", err)), filesystem.DeleteRepositoryUpdate, result)
+			messageForCode(protocol.CodeGitRepoCleanupFailed), map[string]any{}, fmt.Errorf("remove staged repository: %w", err)), kind, result)
 	}
 	if result.Partial || !result.AuditCompleted {
 		return withRepositoryCleanupDiagnostics(newError(protocol.CodeGitRepoCleanupFailed, protocol.StageWorkspaceCleanup,
-			messageForCode(protocol.CodeGitRepoCleanupFailed), map[string]any{}, errors.New("repository update cleanup is incomplete")), filesystem.DeleteRepositoryUpdate, result)
+			messageForCode(protocol.CodeGitRepoCleanupFailed), map[string]any{}, errors.New("repository update cleanup is incomplete")), kind, result)
 	}
 	return nil
 }
@@ -1260,7 +1295,12 @@ func (c goGitClient) Clone(
 		Storer: diskStore,
 		init:   diskStore.Init,
 	}
-	repository, err := git.CloneContext(ctx, store, files.worktree, &options)
+	var repository *git.Repository
+	if access.release != nil && access.release.exact {
+		repository, err = fetchPinnedRelease(ctx, store, files, options, *access.release)
+	} else {
+		repository, err = git.CloneContext(ctx, store, files.worktree, &options)
+	}
 	if err != nil {
 		return err
 	}
@@ -1270,6 +1310,17 @@ func (c goGitClient) Clone(
 	head, err := repository.Head()
 	if err != nil {
 		return fmt.Errorf("read cloned HEAD: %w", err)
+	}
+	if access.release != nil && options.ReferenceName.IsTag() {
+		if err := repository.Storer.SetReference(plumbing.NewHashReference(access.release.branch, head.Hash())); err != nil {
+			return err
+		}
+		if err := repository.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, access.release.branch)); err != nil {
+			return err
+		}
+		if err := repository.Storer.RemoveReference(options.ReferenceName); err != nil {
+			return err
+		}
 	}
 	commit, err := repository.CommitObject(head.Hash())
 	if err != nil {
@@ -1294,6 +1345,25 @@ func (c goGitClient) Clone(
 		return fmt.Errorf("sparse checkout repository: %w", err)
 	}
 	return ctx.Err()
+}
+
+func fetchPinnedRelease(ctx context.Context, store cloneStorage, files gitFiles, options git.CloneOptions, release pinnedRelease) (*git.Repository, error) {
+	repository, err := git.InitWithOptions(store, files.worktree, git.InitOptions{DefaultBranch: release.branch})
+	if err != nil {
+		return nil, err
+	}
+	remote, err := repository.CreateRemote(&gitcfg.RemoteConfig{Name: options.RemoteName, URLs: []string{options.URL}})
+	if err != nil {
+		return nil, err
+	}
+	err = remote.FetchContext(ctx, &git.FetchOptions{
+		RefSpecs: []gitcfg.RefSpec{gitcfg.RefSpec("+" + release.commit + ":" + release.branch.String())},
+		Depth:    options.Depth, Tags: git.NoTags, Progress: options.Progress, CABundle: options.CABundle,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return repository, nil
 }
 
 var _ gitClient = goGitClient{}

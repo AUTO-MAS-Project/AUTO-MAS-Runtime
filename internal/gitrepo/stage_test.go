@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -163,6 +164,56 @@ func TestService_StageAndActivateOffline(t *testing.T) {
 	assertNoComponentTemporaryDirectories(t, layout)
 }
 
+func TestStageInstalledReleaseReusesExactCheckoutWithoutTouchingActive(t *testing.T) {
+	service, layout, request, _ := stagingFixture(t)
+	before, err := service.Check(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Target = mustParseTarget(t, "v1.1.0")
+	repo, commit := createVerifiedRepository(t, request.Target.Version(), recoverySourceURL(t))
+	request.ReleaseCommit = commit
+	path, err := layout.CandidateRepoDir(request.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetches := 0
+	service.newRuntime = func(ctx context.Context, l *config.Layout, req SyncRequest, logger OperationLogger) (syncRuntime, error) {
+		production, err := newProductionRuntime(ctx, l, req, logger)
+		if err != nil {
+			return nil, err
+		}
+		return stagedTestRuntime{syncRuntime: production, fetch: func(ctx context.Context, fetch FetchRequest) (FetchResult, error) {
+			fetches++
+			if fetch.releaseCommit != request.ReleaseCommit || fetch.Target != request.Target {
+				t.Fatalf("wrong release fetch: %#v", fetch)
+			}
+			if err := os.Rename(repo, path); err != nil {
+				return FetchResult{}, err
+			}
+			return service.readPreparedFetchAt(ctx, path, request.Target, request.ReleaseCommit)
+		}}, nil
+	}
+	for range 2 {
+		staged, err := service.Stage(t.Context(), request)
+		if err != nil || !staged.Staged || staged.Revision.Commit() != request.ReleaseCommit ||
+			staged.StagedSource != releaseCandidatePath(request.OperationID) {
+			t.Fatalf("stage release: %+v, %v", staged, err)
+		}
+	}
+	if fetches != 1 {
+		t.Fatalf("fetched an already verified commit: %d", fetches)
+	}
+	request.ReleaseCommit = strings.Repeat("f", 40)
+	if _, err := service.Stage(t.Context(), request); err == nil {
+		t.Fatal("accepted another commit from the candidate directory")
+	}
+	after, err := service.Check(t.Context())
+	if err != nil || before.Commit != after.Commit || before.Version != after.Version {
+		t.Fatalf("active checkout changed: %+v, %v", after, err)
+	}
+}
+
 func TestStagedCommitMessage_BoundsDisplayText(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -179,6 +230,54 @@ func TestStagedCommitMessage_BoundsDisplayText(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestService_RolledBackCommitIsNotStagedOrActivated(t *testing.T) {
+	s, layout, req, _ := stagingFixture(t)
+	current, err := s.Check(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := s.Stage(t.Context(), req)
+	if err != nil || !prepared.Staged {
+		t.Fatalf("initial Stage = %+v, %v", prepared, err)
+	}
+	skipped := prepared.Revision.Commit()
+	path := filepath.Join(layout.AppRoot(), "runtime-state", "operations", "skipped-commits.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"schemaVersion":1,"commits":["`+skipped+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.resolveRemote = func(context.Context, mirror.Plan, Target) (string, error) { return skipped, nil }
+	remote, err := s.CheckRemote(t.Context(), req.Policy)
+	if err != nil || remote.UpdateAvailable || remote.RemoteCommit != skipped {
+		t.Fatalf("CheckRemote with skipped commit = %+v, %v", remote, err)
+	}
+
+	req.OperationID = componentOperationID(71)
+	result, err := s.Sync(t.Context(), req)
+	if err != nil || result.Changed || result.Revision.Commit() != current.Commit {
+		t.Fatalf("Sync with blocked staged commit = %+v, %v", result, err)
+	}
+	assertNoComponentTemporaryDirectories(t, layout)
+
+	// A mirror can change after the ref lookup. Verify the fetched commit again.
+	s.resolveRemote = func(context.Context, mirror.Plan, Target) (string, error) { return strings.Repeat("b", 40), nil }
+	req.OperationID = componentOperationID(72)
+	result, err = s.Sync(t.Context(), req)
+	if err != nil || result.Changed || result.Revision.Commit() != current.Commit {
+		t.Fatalf("Sync when the fetched commit was rolled back = %+v, %v", result, err)
+	}
+	assertNoComponentTemporaryDirectories(t, layout)
+
+	req.OperationID = componentOperationID(73)
+	fetched, err := s.Stage(t.Context(), req)
+	if err != nil || fetched.Staged || fetched.Revision.Commit() != skipped {
+		t.Fatalf("Stage with blocked fetched commit = %+v, %v", fetched, err)
+	}
+	assertNoComponentTemporaryDirectories(t, layout)
 }
 
 func TestService_StageConflictDoesNotWriteTransactions(t *testing.T) {

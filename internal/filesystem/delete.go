@@ -108,6 +108,7 @@ const (
 	DeleteDependencySync    DeleteKind = "dependency_sync"
 	DeleteSolveStaging      DeleteKind = "solve_staging"
 	DeleteCandidateVenv     DeleteKind = "candidate_venv"
+	DeleteCandidateRepo     DeleteKind = "candidate_repo"
 )
 
 func (k DeleteKind) String() string { return string(k) }
@@ -126,7 +127,7 @@ func (k DeleteKind) Valid() bool {
 		DeleteBuildCache,
 		DeleteDependencySync,
 		DeleteSolveStaging,
-		DeleteCandidateVenv:
+		DeleteCandidateVenv, DeleteCandidateRepo:
 		return true
 	default:
 		return false

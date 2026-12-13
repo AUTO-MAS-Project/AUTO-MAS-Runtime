@@ -65,6 +65,7 @@ type SyncRequest struct {
 	StageReporter    StageReporter
 	ControlCommandID func() string
 	DeferSourceCheck bool
+	ReleaseCommit    string
 }
 
 // CheckResult 是 workspace check 的稳定业务结果，不携带路径或 remote URL。
@@ -403,6 +404,10 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 	if err != nil {
 		return SyncResult{}, err
 	}
+	skipped, err := skippedCommits(ctx, s.layout)
+	if err != nil {
+		return SyncResult{}, err
+	}
 	machine, err := protocol.NewLifecycleMachine(initialStatus)
 	if err != nil {
 		return SyncResult{}, serviceInternalError(protocol.StageWorkspaceCheck, err)
@@ -440,7 +445,7 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 	pending, pendingErr := runtime.ReadTransaction(ctx, state.TransactionUpdate)
 	if pendingErr == nil && pending.State().Command == "workspace stage" {
 		pendingState = pending.State()
-		if pendingState.TargetVersion != request.Target.Version() || !check.Healthy || check.Branch != request.Target.Branch() || pendingState.BaseCommit != check.Commit || pendingState.TargetCommit == check.Commit {
+		if pendingState.TargetVersion != request.Target.Version() || !check.Healthy || check.Branch != request.Target.Branch() || pendingState.BaseCommit != check.Commit || pendingState.TargetCommit == check.Commit || skipped[pendingState.TargetCommit] {
 			if _, err := runtime.Recover(ctx, RecoveryRequest{LogPath: logger.LogPath(), DiscardStaged: true}); err != nil {
 				return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, err)
 			}
@@ -468,12 +473,15 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 		unchanged := request.UseCurrent || plan.Offline()
 		if !unchanged {
 			commit, err := s.resolveRemote(ctx, plan, request.Target)
-			unchanged = err == nil && commit == check.Commit
+			unchanged = err == nil && (commit == check.Commit || skipped[commit])
 			if ctx.Err() != nil {
 				return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, serviceCancelledError(protocol.StageWorkspaceCheck, ctx.Err()))
 			}
 		}
 		if unchanged {
+			if skipped[check.Commit] {
+				return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, serviceCheckReadError(errors.New("active commit was previously rolled back")))
+			}
 			return s.restoreOrFinishUnchanged(ctx, request, runtime, machine, check, environment, logger.LogPath())
 		}
 	}
@@ -510,7 +518,11 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 	if err := advanceTransactions(ctx, runtime, &mutation, &update, protocol.StageWorkspaceVerify); err != nil {
 		return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, err)
 	}
-	if check.Healthy && check.Version == fetched.Revision.Version() && check.Commit == fetched.Revision.Commit() {
+	skipFetched := skipped[fetched.Revision.Commit()]
+	if skipFetched && (!sameTarget || skipped[check.Commit]) {
+		return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, serviceCheckReadError(errors.New("target commit was previously rolled back")))
+	}
+	if skipFetched || check.Healthy && check.Version == fetched.Revision.Version() && check.Commit == fetched.Revision.Commit() {
 		if _, err := runtime.Recover(ctx, RecoveryRequest{LogPath: logger.LogPath()}); err != nil {
 			return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, err)
 		}

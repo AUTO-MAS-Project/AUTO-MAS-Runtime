@@ -45,12 +45,15 @@ func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, st
 		Short: short,
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
+			opID, flagErr := c.Flags().GetString("operation-id")
+			if flagErr == nil && protocol.ValidOperationID(opID) {
+				deps.handoffID = opID
+			}
 			deps.exitCode = runOperationWithStdinCancel(
 				deps.ctx, deps, commandPath(c), stage,
 				append([]string{string(protocol.CapabilityStdinCancel)}, candidateCapabilities()...),
 				func(ctx context.Context, emitter *protocol.Emitter) (success sessionSuccess, returnErr error) {
-					opID, err := c.Flags().GetString("operation-id")
-					if err != nil || !protocol.ValidOperationID(opID) {
+					if flagErr != nil || !protocol.ValidOperationID(opID) {
 						return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: stage, message: "缺少或无效的 --operation-id（必须为 26 位规范 ULID）", details: map[string]any{"field": "operation-id"}, cause: errors.New("invalid operation-id")}
 					}
 					if stagingLock {

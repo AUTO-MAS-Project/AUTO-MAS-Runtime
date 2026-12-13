@@ -134,6 +134,11 @@ func (l *Layout) StateDir() string { return l.paths.stateDir }
 // OperationsDir 返回跨进程操作记录与产物根目录（增补 3 C24）。
 func (l *Layout) OperationsDir() string { return l.paths.operationsDir }
 
+// OperationCoordinatorFile 返回 Electron 交接操作的持久锁文件。
+func (l *Layout) OperationCoordinatorFile() string {
+	return filepath.Join(l.OperationsDir(), "operation.lock")
+}
+
 // CandidatesDir 返回独立候选空间根目录（增补 3 C24）。
 func (l *Layout) CandidatesDir() string { return l.paths.candidatesDir }
 

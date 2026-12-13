@@ -3,6 +3,7 @@ package gitrepo
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ type StageResult struct {
 	Revision      Revision
 	Staged        bool
 	CommitMessage string
+	StagedSource  string
 }
 
 const maxStagedCommitMessageRunes = 1000
@@ -37,6 +39,9 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 	}
 	if request.MutationLease != nil {
 		return StageResult{}, serviceInvalidArgumentError(errors.New("staging requires its own mutex lease"))
+	}
+	if request.ReleaseCommit != "" && (!validCommit(request.ReleaseCommit) || !protocol.ValidOperationID(request.OperationID)) {
+		return StageResult{}, serviceInvalidArgumentError(errors.New("release staging requires an exact commit and operation ID"))
 	}
 	if request.Clock == nil {
 		request.Clock = time.Now
@@ -70,12 +75,23 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 	if nilMutationLease(lease) {
 		return StageResult{}, serviceInternalError(protocol.StageWorkspaceClone, errInvalidService)
 	}
+	if request.ReleaseCommit != "" {
+		runtime, err = s.newRuntime(ctx, s.layout, request, logger)
+		if err != nil || nilSyncRuntime(runtime) {
+			return StageResult{}, serviceInternalError(protocol.StageWorkspaceClone, errors.Join(err, errInvalidServiceRequest))
+		}
+		return s.stageRelease(ctx, request, runtime)
+	}
 	current, err := s.Check(ctx)
 	if err != nil {
 		return StageResult{}, err
 	}
 	if !current.Healthy || current.Version != request.Target.Version() || current.Branch != request.Target.Branch() {
 		return StageResult{}, serviceInvalidArgumentError(errors.New("stage target must match the active release branch"))
+	}
+	skipped, err := skippedCommits(ctx, s.layout)
+	if err != nil {
+		return StageResult{}, err
 	}
 	runtime, err = s.newRuntime(ctx, s.layout, request, logger)
 	if err != nil {
@@ -95,7 +111,9 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 			if err != nil {
 				return StageResult{}, err
 			}
-			return StageResult{Revision: fetched.Revision, Staged: fetched.Revision.Commit() != current.Commit, CommitMessage: fetched.CommitMessage}, nil
+			if !skipped[fetched.Revision.Commit()] {
+				return StageResult{Revision: fetched.Revision, Staged: fetched.Revision.Commit() != current.Commit, CommitMessage: fetched.CommitMessage}, nil
+			}
 		}
 		if _, err := runtime.Recover(ctx, RecoveryRequest{LogPath: logger.LogPath(), DiscardStaged: true}); err != nil {
 			return StageResult{}, err
@@ -125,7 +143,7 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 		_, cleanupErr := runtime.Recover(cleanupCtx, RecoveryRequest{LogPath: logger.LogPath(), DiscardStaged: true})
 		return StageResult{}, errors.Join(err, cleanupErr)
 	}
-	if fetched.Revision.Commit() == current.Commit {
+	if fetched.Revision.Commit() == current.Commit || skipped[fetched.Revision.Commit()] {
 		_, err := runtime.Recover(ctx, RecoveryRequest{LogPath: logger.LogPath(), DiscardStaged: true})
 		return StageResult{Revision: fetched.Revision}, err
 	}
@@ -141,11 +159,59 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 	return StageResult{Revision: prepared.Revision, Staged: true, CommitMessage: prepared.CommitMessage}, nil
 }
 
+// An installed release has a fixed source revision. Retrying a verified candidate
+// reuses it without consulting a moving remote or changing the active workspace.
+func (s *Service) stageRelease(ctx context.Context, request StageRequest, runtime syncRuntime) (StageResult, error) {
+	dir, err := s.layout.CandidateRepoDir(request.OperationID)
+	if err != nil {
+		return StageResult{}, err
+	}
+	info, err := filesystem.InspectManagedDirectory(ctx, s.layout, dir)
+	if err != nil {
+		return StageResult{}, err
+	}
+	if info.Exists {
+		if err := VerifyTrackedCheckout(ctx, s.layout, dir, request.ReleaseCommit); err != nil {
+			return StageResult{}, invalidRepositoryError("release_candidate_mismatch", err)
+		}
+		prepared, err := s.readPreparedFetchAt(ctx, dir, request.Target, request.ReleaseCommit)
+		if err != nil {
+			return StageResult{}, err
+		}
+		return StageResult{Revision: prepared.Revision, Staged: true, StagedSource: releaseCandidatePath(request.OperationID)}, nil
+	}
+	parent, err := filesystem.EnsureManagedDirectory(ctx, s.layout, filepath.Dir(dir))
+	if err != nil {
+		return StageResult{}, err
+	}
+	if err := parent.Close(); err != nil {
+		return StageResult{}, err
+	}
+	plan, err := s.buildPlan(ctx, request.Policy)
+	if err != nil {
+		return StageResult{}, servicePolicyArgumentError(err)
+	}
+	fetched, err := runtime.Fetch(ctx, FetchRequest{Plan: plan, Target: request.Target, OperationID: request.OperationID,
+		StageReporter: request.StageReporter, releaseCommit: request.ReleaseCommit})
+	if err != nil {
+		return StageResult{}, err
+	}
+	return StageResult{Revision: fetched.Revision, Staged: true, StagedSource: releaseCandidatePath(request.OperationID)}, nil
+}
+
+func releaseCandidatePath(operationID string) string {
+	return "runtime/candidates/" + operationID + "/repo"
+}
+
 func (s *Service) readPreparedFetch(ctx context.Context, transaction state.TransactionState, target Target) (FetchResult, error) {
 	path, err := s.layout.RepoUpdateDir(transaction.OperationID)
 	if err != nil {
 		return FetchResult{}, serviceInternalError(protocol.StageWorkspaceVerify, err)
 	}
+	return s.readPreparedFetchAt(ctx, path, target, transaction.TargetCommit)
+}
+
+func (s *Service) readPreparedFetchAt(ctx context.Context, path string, target Target, commit string) (FetchResult, error) {
 	lease, err := filesystem.PinManagedDirectory(ctx, s.layout, path)
 	if err != nil || lease == nil {
 		if err == nil {
@@ -160,7 +226,7 @@ func (s *Service) readPreparedFetch(ctx context.Context, transaction state.Trans
 		return FetchResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "prepared_update_unreadable", errors.Join(inspectErr, closeErr))
 	}
 	identity, err := repositoryIdentityFromSnapshot(snapshot)
-	if err != nil || identity.version != target.Version() || identity.branch != target.Branch() || identityToken == nil || (transaction.TargetCommit != "" && identity.commit != transaction.TargetCommit) {
+	if err != nil || identity.version != target.Version() || identity.branch != target.Branch() || identityToken == nil || (commit != "" && identity.commit != commit) {
 		if err == nil {
 			err = errors.New("prepared repository identity does not match target")
 		}

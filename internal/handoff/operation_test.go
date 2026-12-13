@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -214,6 +215,107 @@ func TestHotUpdatePartialPair(t *testing.T) {
 	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
 	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
 }
+func TestDiscardCandidateKeepsRepairEvidenceAndPreviousEnvironment(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "full_upgrade"
+	f.m.Status = "needs_repair"
+	put(t, filepath.Join(f.prev, "version"), "previous")
+	for _, stage := range []string{"handoff_pending", "swapping", "verifying_boot", "rolling_back"} {
+		f.m.Stage = stage
+		_, err := f.run(t, "discard-candidate")
+		requireCode(t, err, "INVALID_STAGE")
+		checkText(t, filepath.Join(f.cand, "version"), "new")
+	}
+
+	f.m.Stage = "preparing"
+	installMarker := filepath.Join(f.l.AppRoot(), ".auto-mas-installing")
+	put(t, installMarker, "{}")
+	_, err := f.run(t, "discard-candidate")
+	requireCode(t, err, "INSTALLATION_UNCONFIRMED")
+	checkText(t, filepath.Join(f.cand, "version"), "new")
+	if err := os.Remove(installMarker); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if result := f.success(t, "discard-candidate"); result["cleanupPending"] != false {
+			t.Fatal(result)
+		}
+	}
+	if _, err := os.Stat(f.cand); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("candidate still exists: %v", err)
+	}
+	body, err := json.Marshal(f.m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkText(t, manifestPath(f.l), string(body))
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+	checkText(t, filepath.Join(f.prev, "version"), "previous")
+	checkText(t, filepath.Join(f.data, "config", "file"), "config")
+}
+
+func TestHotUpdateSettlementRequiresActiveTarget(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "same_sdk_hot_update"
+	f.m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
+	staged := filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir)
+	f.m.Target.TargetSourceCommit = initRepo(t, staged, "target")
+	f.success(t, "swap")
+	f.m.Stage = "completed"
+	f.m.Status = "ready"
+
+	target := f.m.Target.TargetSourceCommit
+	f.m.Target.TargetSourceCommit = f.m.Baseline.SourceCommit
+	_, err := f.run(t, "settle")
+	requireCode(t, err, "ENVIRONMENT_MISMATCH")
+	checkText(t, filepath.Join(f.prev, "version"), "old")
+
+	f.m.Target.TargetSourceCommit = target
+	if result := f.success(t, "settle"); result["cleanupPending"] != false {
+		t.Fatal(result)
+	}
+	if _, err := os.Stat(f.prev); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("previous environment still exists: %v", err)
+	}
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "target")
+}
+
+func TestStartupHotUpdateRecoveryRestoresSourceEnvironmentAndData(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "same_sdk_hot_update"
+	f.m.Baseline.AppVersion = f.m.Target.AppVersion
+	f.m.Target.SDKVersion = "1.1.0"
+	f.m.Baseline.SDKVersion = f.m.Target.SDKVersion
+	f.m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
+	staged := filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir)
+	f.m.Target.TargetSourceCommit = initRepo(t, staged, "target")
+	f.success(t, "swap")
+	f.m.Stage = "rolling_back"
+	for _, dir := range []string{"config", "data", "history"} {
+		put(t, filepath.Join(f.data, dir, "file"), "changed by new backend")
+	}
+	_, err := f.run(t, "recover-startup")
+	requireCode(t, err, "YANKS_INCOMPLETE")
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "target")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+	checkText(t, filepath.Join(f.data, "config", "file"), "changed by new backend")
+
+	f.m.FailureEvidence.RollbackYanksStatus = "ok"
+	f.m.FailureEvidence.T02YanksStatus = "ok"
+	for range 2 {
+		r := f.success(t, "recover-startup")
+		if r["recoveryResult"] != "restored_previous" || r["dataRestored"] != true ||
+			r["skippedCommit"] != f.m.Target.TargetSourceCommit {
+			t.Fatal(r)
+		}
+	}
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+	for _, dir := range []string{"config", "data", "history"} {
+		checkText(t, filepath.Join(f.data, dir, "file"), dir)
+	}
+}
+
 func TestFullUpgradeRestoresDataKeepsEnvironment(t *testing.T) {
 	f := setup(t)
 	f.m.Kind = "full_upgrade"
@@ -225,6 +327,37 @@ func TestFullUpgradeRestoresDataKeepsEnvironment(t *testing.T) {
 		t.Fatal(r)
 	}
 	checkText(t, filepath.Join(f.data, "config", "file"), "config")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+}
+
+func TestDirectInstallationRequiresReceiptAndRestoresDataAfterSwap(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "full_upgrade"
+	f.m.Stage = "backing_up"
+	f.m.Target.OriginAppVersion = f.m.Baseline.AppVersion
+	f.m.ProcessHandoff.OldBackend = nil
+	f.m.InstallationReceiptSHA256 = strings.Repeat("f", 64)
+	f.m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
+	f.m.Target.TargetSourceCommit = initRepo(t, filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir), "new source")
+	_, err := f.run(t, "verify-takeover")
+	requireCode(t, err, "BACKEND_EXIT_UNCONFIRMED")
+	put(t, filepath.Join(f.l.AppRoot(), ".auto-mas-version"), "1.1.0\r\n"+f.m.InstallationReceiptSHA256)
+	f.success(t, "verify-takeover")
+	f.m.Stage = "swapping"
+	f.success(t, "swap")
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "new source")
+	f.m.Stage = "rolling_back"
+	for _, dir := range []string{"config", "data", "history"} {
+		put(t, filepath.Join(f.data, dir, "file"), "changed by first boot")
+	}
+	result := f.success(t, "recover")
+	if result["recoveryResult"] != "retained_new_sdk_restored_data" {
+		t.Fatal(result)
+	}
+	for _, dir := range []string{"config", "data", "history"} {
+		checkText(t, filepath.Join(f.data, dir, "file"), dir)
+	}
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "new source")
 	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
 }
 func requireCode(t *testing.T, err error, code string) {

@@ -45,6 +45,23 @@ func TestCloneStorage_DoesNotExposePackfileWriter(t *testing.T) {
 	}
 }
 
+func TestPinnedReleaseReferenceUsesTagWhenBranchHasMoved(t *testing.T) {
+	target := mustParseTarget(t, "v5.4.0-beta.4")
+	tag := plumbing.NewTagReferenceName(target.Version())
+	branch := plumbing.NewBranchReferenceName(target.Branch())
+	commit := strings.Repeat("a", 40)
+	request := FetchRequest{Target: target, releaseCommit: commit}
+	moved := plumbing.NewHashReference(branch, plumbing.NewHash(strings.Repeat("b", 40)))
+	tagObject := plumbing.NewHashReference(tag, plumbing.NewHash(strings.Repeat("c", 40)))
+	peeled := plumbing.NewHashReference(plumbing.ReferenceName(tag.String()+"^{}"), plumbing.NewHash(commit))
+	if ref, exact := pinnedReleaseReference([]*plumbing.Reference{moved, tagObject, peeled}, request); ref != tag || exact {
+		t.Fatalf("annotated release: got %s exact=%t", ref, exact)
+	}
+	if ref, exact := pinnedReleaseReference([]*plumbing.Reference{moved, tagObject}, request); ref != branch || !exact {
+		t.Fatalf("unadvertised release: got %s exact=%t", ref, exact)
+	}
+}
+
 func TestFetcher_CloneSingleBranchDepthOneWithoutTags(t *testing.T) {
 	target := mustParseTarget(t, "v5.4.0-beta.4")
 	plan := mustGitPlan(t, "cnb")
