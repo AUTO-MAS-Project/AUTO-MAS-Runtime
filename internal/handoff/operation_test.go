@@ -327,6 +327,7 @@ func TestOfflineRecoveryBeforeRevocationCheck(t *testing.T) {
 				}
 				r := f.success(t, "recover")
 				if r["recoveryResult"] != "restored_previous" || r["restoreManifest"] != manifestPath(f.l) ||
+					r["dataRestored"] != true ||
 					(kind == "same_sdk_hot_update" && r["skippedCommit"] != m.Target.TargetSourceCommit) {
 					t.Fatal(r)
 				}
@@ -337,7 +338,7 @@ func TestOfflineRecoveryBeforeRevocationCheck(t *testing.T) {
 				t.Fatal("offline restore must not publish ready-to-start revision before yanks verification")
 			}
 			for _, dir := range []string{"config", "data", "history"} {
-				checkText(t, filepath.Join(f.data, dir, "file"), "changed by new backend")
+				checkText(t, filepath.Join(f.data, dir, "file"), dir)
 			}
 			m.FailureEvidence.RollbackYanksStatus = ""
 			m.FailureEvidence.T02YanksStatus = "yanked"
@@ -434,6 +435,11 @@ func TestRevocationBothDirections(t *testing.T) {
 			f.m.Stage = "rolling_back"
 		}
 		f.m.FailureEvidence.ExcludedVersions = map[string][]string{"pkg": {"1.0.0"}}
+		if !previous {
+			if r := f.success(t, "verify-takeover"); r["swapUnstarted"] != true {
+				t.Fatalf("read-only verify-takeover must report swapUnstarted even with prior exclusions: %+v", r)
+			}
+		}
 		act := "swap"
 		if previous {
 			act = "recover"

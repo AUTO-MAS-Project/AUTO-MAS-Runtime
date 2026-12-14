@@ -416,12 +416,14 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 				verified.StagedSourceDir != m.Candidate.StagedSourceDir {
 				return fail("CANDIDATE_INVALID", false, errors.New("verified candidate does not match operation manifest"))
 			}
-			for _, wheel := range verified.Wheels {
-				if err := uv.CheckExcludedVersion(wheel.Package, wheel.Version, m.FailureEvidence.ExcludedVersions); err != nil {
-					if errors.Is(err, uv.ErrVersionRevoked) {
-						return fail("VERSION_REVOKED", false, err)
+			if action != "verify-takeover" {
+				for _, wheel := range verified.Wheels {
+					if err := uv.CheckExcludedVersion(wheel.Package, wheel.Version, m.FailureEvidence.ExcludedVersions); err != nil {
+						if errors.Is(err, uv.ErrVersionRevoked) {
+							return fail("VERSION_REVOKED", false, err)
+						}
+						return fail("CANDIDATE_INVALID", false, err)
 					}
-					return fail("CANDIDATE_INVALID", false, err)
 				}
 			}
 			if action == "verify-takeover" {
@@ -445,7 +447,11 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 			}
 			return nil
 		}
-		plan, e := c.plan(ctx, l, first, rollback, m.FailureEvidence.ExcludedVersions, checkCandidate)
+		excluded := m.FailureEvidence.ExcludedVersions
+		if action == "verify-takeover" {
+			excluded = nil
+		}
+		plan, e := c.plan(ctx, l, first, rollback, excluded, checkCandidate)
 		if e != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -508,6 +514,16 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	}
 	if err := applyMoves(ctx, l, auditor, id, moves); err != nil {
 		return nil, err
+	}
+	if action != "verify-takeover" && offlineRestore {
+		if err := oparchive.Restore(ctx, l, dataRoot, id, m.Backup, auditor); err != nil {
+			var cleanup *oparchive.CleanupPending
+			if !errors.As(err, &cleanup) {
+				return nil, fail("RESTORE_FAILED", true, err)
+			}
+			result["cleanupPending"] = true
+		}
+		result["dataRestored"] = true
 	}
 	if action != "verify-takeover" && !offlineRestore {
 		if e := state.PublishActivatedRevision(ctx, l, version, revision); e != nil {
