@@ -257,6 +257,20 @@ func TestDiscardCandidateKeepsRepairEvidenceAndPreviousEnvironment(t *testing.T)
 	checkText(t, filepath.Join(f.data, "config", "file"), "config")
 }
 
+func TestInstallerMarkerBlocksHandoffCommands(t *testing.T) {
+	f := setup(t)
+	put(t, filepath.Join(f.l.AppRoot(), ".auto-mas-installing"), "{}")
+
+	for _, action := range []string{"verify-takeover", "backup-quiescent", "swap", "recover", "settle"} {
+		t.Run(action, func(t *testing.T) {
+			_, err := f.run(t, action)
+			requireCode(t, err, "INSTALLATION_UNCONFIRMED")
+		})
+	}
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+	checkText(t, filepath.Join(f.cand, "version"), "new")
+}
+
 func TestHotUpdateSettlementRequiresActiveTarget(t *testing.T) {
 	f := setup(t)
 	f.m.Kind = "same_sdk_hot_update"

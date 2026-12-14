@@ -188,13 +188,11 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	if err != nil {
 		return nil, fail("INVALID_OPERATION", false, err)
 	}
+	if _, err := os.Lstat(filepath.Join(l.AppRoot(), ".auto-mas-installing")); !errors.Is(err, os.ErrNotExist) {
+		return nil, fail("INSTALLATION_UNCONFIRMED", true, errors.Join(errors.New("installation may be in progress"), err))
+	}
 	if action == "settle" {
 		return settle(ctx, l, m, auditor)
-	}
-	if action == "discard-candidate" || action == "recover" || action == "seed-source" {
-		if _, err := os.Lstat(filepath.Join(l.AppRoot(), ".auto-mas-installing")); !errors.Is(err, os.ErrNotExist) {
-			return nil, fail("INSTALLATION_UNCONFIRMED", true, errors.Join(errors.New("installation may be in progress"), err))
-		}
 	}
 	if action == "discard-candidate" {
 		if m.Status != "needs_repair" || m.Kind == "online_plugin_batch" ||

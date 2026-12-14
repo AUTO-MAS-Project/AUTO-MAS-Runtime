@@ -11,11 +11,10 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 )
 
-// skippedCommits reads the same rollback ledger used by the desktop hot-update planner.
+// skippedCommits 读取桌面端落盘的热更回退列表。
 func skippedCommits(ctx context.Context, layout *config.Layout) (map[string]bool, error) {
-	const maxLedgerSize = 256 * 1024
-	path := filepath.Join(layout.AppRoot(), "runtime-state", "operations", "skipped-commits.json")
-	raw, err := filesystem.ReadExternalFile(ctx, path, maxLedgerSize)
+	path := filepath.Join(layout.OperationsDir(), "skipped-commits.json")
+	raw, err := filesystem.ReadExternalFile(ctx, path, filesystem.MaxStateFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -25,6 +24,10 @@ func skippedCommits(ctx context.Context, layout *config.Layout) (map[string]bool
 	var ledger struct {
 		SchemaVersion int      `json:"schemaVersion"`
 		Commits       []string `json:"commits"`
+	}
+	// 读满上限的前缀可能是合法 JSON，不能据此认定回退列表完整。
+	if int64(len(raw)) >= filesystem.MaxStateFileBytes {
+		return nil, serviceCheckReadError(errors.New("hot-update rollback ledger exceeds the read limit"))
 	}
 	if err := json.Unmarshal(raw, &ledger); err != nil || ledger.SchemaVersion != 1 || ledger.Commits == nil {
 		return nil, serviceCheckReadError(errors.Join(errors.New("invalid hot-update rollback ledger"), err))

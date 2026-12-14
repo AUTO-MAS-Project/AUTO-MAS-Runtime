@@ -322,6 +322,9 @@ func (s *Set) finishThread(exit workerExit) error {
 	return errors.Join(exit.err, waitErr, threadCloseErr)
 }
 
+// initialThreadID 在包初始化时记录 Go 的初始系统线程。Go 不会终止该线程。
+var initialThreadID = windows.GetCurrentThreadId()
+
 func runWorker(
 	ctx context.Context,
 	api windowsAPI,
@@ -333,6 +336,31 @@ func runWorker(
 	requests <-chan workerRequest,
 ) {
 	runtime.LockOSThread()
+	if windows.GetCurrentThreadId() == initialThreadID {
+		// 所有权不确定时依赖线程退出来弃置 Mutex，不能在初始线程上持锁。
+		pinned := make(chan struct{})
+		go func() {
+			runtime.LockOSThread()
+			close(pinned)
+			runPinnedWorker(ctx, api, root, backendName, mutationName, handshake, ready, requests)
+		}()
+		<-pinned
+		runtime.UnlockOSThread()
+		return
+	}
+	runPinnedWorker(ctx, api, root, backendName, mutationName, handshake, ready, requests)
+}
+
+func runPinnedWorker(
+	ctx context.Context,
+	api windowsAPI,
+	root rootResource,
+	backendName string,
+	mutationName string,
+	handshake chan<- threadHandshake,
+	ready chan<- workerReady,
+	requests <-chan workerRequest,
+) {
 	currentProcess := api.currentProcess()
 	currentThread := api.currentThread()
 	var thread windows.Handle
