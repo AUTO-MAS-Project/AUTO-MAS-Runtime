@@ -175,7 +175,7 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 			result, err := s.Stage(t.Context(), request)
 			if tc.limit {
 				assertGitrepoCode(t, err, protocol.CodeUpdateStateAmbiguous)
-				if _, err := os.Stat(candidatePath); !errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Stat(filepath.Dir(candidatePath)); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("candidate remains after the skip list could not be read: %v", err)
 				}
 				return
@@ -189,7 +189,7 @@ func TestService_StageHotUpdateCandidate(t *testing.T) {
 				t.Fatalf("unexpected stage result: %+v", result)
 			}
 			if tc.needsUpgrade || tc.skip {
-				if _, err := os.Stat(candidatePath); !errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Stat(filepath.Dir(candidatePath)); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("incompatible source remains or could not be checked: %v", err)
 				}
 			} else if result.StagedSource != "runtime/candidates/"+request.OperationID+"/repo" {

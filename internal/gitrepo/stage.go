@@ -2,9 +2,7 @@ package gitrepo
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -165,25 +163,24 @@ func (s *Service) stageCandidate(ctx context.Context, request StageRequest, curr
 	if err != nil {
 		return StageResult{}, serviceInvalidArgumentError(err)
 	}
-	lease, err := filesystem.EnsureManagedDirectory(ctx, s.layout, parent)
-	if err != nil {
-		return StageResult{}, serviceInternalError(protocol.StageWorkspaceClone, err)
-	}
-	defer func() { returnErr = errors.Join(returnErr, lease.Close()) }()
 	plan, err := s.buildPlan(ctx, request.Policy)
 	if err != nil {
 		return StageResult{}, servicePolicyArgumentError(err)
 	}
-	fetched, err := runtime.Fetch(ctx, FetchRequest{
-		Plan: plan, Target: request.Target, OperationID: request.OperationID, StageReporter: request.StageReporter, candidate: true,
-	})
+	base, err := filesystem.EnsureManagedDirectory(ctx, s.layout, filepath.Dir(parent))
 	if err != nil {
-		return StageResult{}, err
+		return StageResult{}, serviceInternalError(protocol.StageWorkspaceClone, err)
 	}
-	result = StageResult{Revision: fetched.Revision, BaseCommit: current.Commit}
+	defer func() { returnErr = errors.Join(returnErr, base.Close()) }()
+	attempt, err := filesystem.PrepareManagedDirectory(ctx, s.layout, parent)
+	if err != nil {
+		return StageResult{}, serviceInternalError(protocol.StageWorkspaceClone, err)
+	}
 	keep := false
 	defer func() {
-		if keep {
+		closeErr := attempt.Close()
+		returnErr = errors.Join(returnErr, closeErr)
+		if keep || closeErr != nil {
 			return
 		}
 		cleanupCtx, cancel := serviceCleanupContext(ctx)
@@ -192,25 +189,32 @@ func (s *Service) stageCandidate(ctx context.Context, request StageRequest, curr
 		if err == nil {
 			var removed filesystem.DeleteResult
 			removed, err = operator.RemoveTree(cleanupCtx, filesystem.DeleteRequest{
-				Kind: filesystem.DeleteCandidateRepo, Target: fetched.RepositoryPath, OperationID: request.OperationID,
-				Reason: "discard unaccepted hot-update source", ExpectedIdentity: fetched.DirectoryIdentity,
+				Kind: filesystem.DeleteHandoff, Target: parent, OperationID: request.OperationID,
+				Reason: "discard unaccepted hot-update candidate", ExpectedIdentity: attempt.Identity(),
 			})
 			if err == nil && (removed.Partial || !removed.AuditCompleted) {
-				err = errors.New("candidate source cleanup is incomplete")
+				err = errors.New("candidate cleanup is incomplete")
 			}
 		}
 		if err != nil {
 			returnErr = errors.Join(returnErr, serviceInternalError(protocol.StageWorkspaceCleanup, err))
 		}
 	}()
+	fetched, err := runtime.Fetch(ctx, FetchRequest{
+		Plan: plan, Target: request.Target, OperationID: request.OperationID, StageReporter: request.StageReporter, candidate: true,
+	})
+	if err != nil {
+		return StageResult{}, err
+	}
+	result = StageResult{Revision: fetched.Revision, BaseCommit: current.Commit}
 	if fetched.Revision.Commit() == current.Commit {
 		return result, nil
 	}
-	skipped, err := s.skippedHotUpdate(ctx, fetched.Revision.Commit())
+	skipped, err := skippedCommits(ctx, s.layout)
 	if err != nil {
 		return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "hot_update_skip_list_unreadable", err)
 	}
-	if skipped {
+	if skipped[fetched.Revision.Commit()] {
 		result.Skipped = true
 		return result, nil
 	}
@@ -231,32 +235,6 @@ func (s *Service) stageCandidate(ctx context.Context, request StageRequest, curr
 	result.CommitMessage = message
 	result.StagedSource = filepath.ToSlash(filepath.Join("runtime", "candidates", request.OperationID, "repo"))
 	return result, nil
-}
-
-func (s *Service) skippedHotUpdate(ctx context.Context, commit string) (bool, error) {
-	path := filepath.Join(s.layout.OperationsDir(), "skipped-commits.json")
-	raw, err := filesystem.ReadExternalFile(ctx, path, filesystem.MaxStateFileBytes)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	var ledger struct {
-		SchemaVersion int      `json:"schemaVersion"`
-		Commits       []string `json:"commits"`
-	}
-	// 某些平台达到上限时只返回前缀，拒绝等长结果以免把截断记录当作有效 JSON。
-	if int64(len(raw)) >= filesystem.MaxStateFileBytes || json.Unmarshal(raw, &ledger) != nil ||
-		ledger.SchemaVersion != 1 || ledger.Commits == nil {
-		return false, errors.New("invalid hot-update skip list")
-	}
-	for _, skipped := range ledger.Commits {
-		if !validCommit(skipped) {
-			return false, errors.New("invalid commit in hot-update skip list")
-		}
-	}
-	return slices.Contains(ledger.Commits, commit), nil
 }
 
 type hotUpdateContractEntry struct {
