@@ -33,7 +33,7 @@ func operationGroup(deps *deps) *cobra.Command {
 	group.PersistentFlags().StringVar(&id, "operation-id", "", "当前 Electron 操作编号")
 	group.PersistentFlags().StringVar(&root, "data-root", "", "用户数据根目录（默认应用根）")
 	group.AddCommand(operationLeaseCommand(deps))
-	for _, action := range []string{"baseline-digest", "verify-takeover", "seed-source", "backup-quiescent", "swap", "recover", "recover-startup", "settle", "discard-candidate"} {
+	for _, action := range []string{"baseline-digest", "verify-takeover", "seed-source", "backup-quiescent", "swap", "recover", "settle", "discard-candidate"} {
 		cmd := &cobra.Command{Use: action, Args: cobra.NoArgs, Short: "执行 " + action, RunE: func(cmd *cobra.Command, _ []string) error {
 			if protocol.ValidOperationID(id) {
 				deps.handoffID = id

@@ -191,7 +191,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	if action == "settle" {
 		return settle(ctx, l, m, auditor)
 	}
-	if action == "discard-candidate" || action == "recover-startup" || action == "seed-source" {
+	if action == "discard-candidate" || action == "recover" || action == "seed-source" {
 		if _, err := os.Lstat(filepath.Join(l.AppRoot(), ".auto-mas-installing")); !errors.Is(err, os.ErrNotExist) {
 			return nil, fail("INSTALLATION_UNCONFIRMED", true, errors.Join(errors.New("installation may be in progress"), err))
 		}
@@ -208,34 +208,34 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	}
 	result = map[string]any{"oldBackendExited": true}
 	if action == "seed-source" {
-		return seedFirstRunSource(ctx, l, m, auditor, result)
+		return seedFirstRunSource(ctx, l, dataRoot, m, auditor, result)
 	}
-	if action == "verify-takeover" && m.Kind == "same_sdk_hot_update" && m.Stage == "rolling_back" {
-		return verifyHotUpdateRollback(ctx, l, dataRoot, m, result)
-	}
-	if action == "verify-takeover" && m.Stage != "swapping" {
-		return result, nil
-	}
-	first := m.Kind == "first_run"
 	if action == "backup-quiescent" {
 		return backup(ctx, l, dataRoot, m, result)
 	}
-	restoreStartup := action == "recover-startup"
-	if restoreStartup {
-		if m.Kind != "same_sdk_hot_update" || m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad ||
-			m.Target.AppVersion != m.Baseline.AppVersion || m.Target.SDKVersion == "" || m.Target.SDKVersion != m.Baseline.SDKVersion ||
-			m.Target.TargetSourceCommit == m.Baseline.SourceCommit {
-			return nil, fail("INVALID_STAGE", false, errors.New("startup rollback requires a pending same-SDK hot update"))
-		}
-		if m.FailureEvidence.RollbackYanksStatus != "ok" {
-			return nil, fail("YANKS_INCOMPLETE", true, errors.New("rollback snapshot revocation has not been cleared"))
-		}
-		action = "recover"
+	hot := m.Kind == "same_sdk_hot_update"
+	offlineRestore := m.Stage == "rolling_back" && m.FailureEvidence.RollbackYanksStatus == "pending" &&
+		(hot || m.Kind == "online_plugin_batch" || m.Kind == "existing_install_repair")
+	verifyRollback := action == "verify-takeover" && m.Stage == "rolling_back" && (hot || offlineRestore)
+	if action == "verify-takeover" && m.Stage != "swapping" && !verifyRollback {
+		return result, nil
 	}
-	rollback := action == "recover"
+	rollback := action == "recover" || verifyRollback
 	if rollback && m.Stage != "rolling_back" || !rollback && m.Stage != "swapping" {
 		return nil, fail("INVALID_STAGE", false, errors.New("incorrect operation stage"))
 	}
+	if (verifyRollback || offlineRestore) && (m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad) {
+		return nil, fail("INVALID_STAGE", false, errors.New("missing rollback state or backup"))
+	}
+	if offlineRestore {
+		if m.Target.AppVersion != m.Baseline.AppVersion || m.Target.SDKVersion == "" || m.Target.SDKVersion != m.Baseline.SDKVersion ||
+			hot != (m.Target.TargetSourceCommit != m.Baseline.SourceCommit) || hot != (m.Candidate.StagedSourceDir != "") {
+			return nil, fail("INVALID_STAGE", false, errors.New("offline restore requires the original application and SDK"))
+		}
+		// 仅在本次停稳还原中按摘要核验旧环境。落盘排除集仍由 Electron 在启动前复核。
+		m.FailureEvidence.ExcludedVersions = nil
+	}
+	first := m.Kind == "first_run"
 	if first && m.Backup.Executor == "none" {
 		if rollback || m.Backup.VerifiedAtStop != "not_needed" || !emptyData(dataRoot) {
 			return nil, fail("BACKUP_REQUIRED", false, errors.New("invalid first_run exemption"))
@@ -253,65 +253,24 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		}
 	}
 	if rollback && m.Kind == "full_upgrade" {
-		if err := restoreHandoffData(ctx, l, dataRoot, m, auditor, result); err != nil {
-			return nil, err
+		if err := oparchive.Restore(ctx, l, dataRoot, id, m.Backup, auditor); err != nil {
+			var cleanup *oparchive.CleanupPending
+			if !errors.As(err, &cleanup) {
+				return nil, fail("RESTORE_FAILED", true, err)
+			}
+			result["cleanupPending"] = true
 		}
 		result["recoveryResult"] = "retained_new_sdk_restored_data"
 		return result, nil
 	}
-	if action != "verify-takeover" && !restoreStartup {
+	if action != "verify-takeover" && !offlineRestore {
 		switch m.FailureEvidence.T02YanksStatus {
 		case "", "ok", "yanked":
 		default:
 			return nil, fail("YANKS_INCOMPLETE", true, errors.New("revocation query incomplete"))
 		}
 	}
-	result, err = activate(ctx, l, m, action, auditor, result, verifyCandidate, offline, dataRoot)
-	if err != nil || !restoreStartup {
-		return result, err
-	}
-	if err := restoreHandoffData(ctx, l, dataRoot, m, auditor, result); err != nil {
-		return nil, err
-	}
-	result["dataRestored"] = true
-	return result, nil
-}
-
-func verifyHotUpdateRollback(ctx context.Context, l *config.Layout, dataRoot string, m manifest, result map[string]any) (map[string]any, error) {
-	venv, err := l.CandidateVenvDir(m.OperationID)
-	if err != nil {
-		return nil, err
-	}
-	repo, err := l.CandidateRepoDir(m.OperationID)
-	if err != nil {
-		return nil, err
-	}
-	if m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad ||
-		m.Candidate.VenvDir != relativeDirectory(l, venv) || m.Candidate.StagedSourceDir != relativeDirectory(l, repo) {
-		return nil, fail("INVALID_STAGE", false, errors.New("missing rollback source, environment or backup"))
-	}
-	if err := oparchive.Verify(dataRoot, m.OperationID, m.Backup); err != nil {
-		return nil, fail("BACKUP_INVALID", false, err)
-	}
-	previous := filepath.Join(l.AppRoot(), "runtime", "previous", m.OperationID)
-	for _, item := range []struct {
-		key string
-		component
-	}{
-		{"venvDir", component{l.VenvDir(), venv, filepath.Join(previous, "venv"), m.Baseline.EnvironmentDigest, "", false}},
-		{"sourceDir", component{l.RepoDir(), repo, filepath.Join(previous, "repo"), m.Baseline.SourceCommit, "", true}},
-	} {
-		moves, err := item.plan(ctx, l, false, true, m.FailureEvidence.ExcludedVersions, nil)
-		if err != nil {
-			return nil, fail("ENVIRONMENT_MISMATCH", false, err)
-		}
-		location := item.active
-		if len(moves) > 0 {
-			location = item.previous
-		}
-		result[item.key] = relativeDirectory(l, location)
-	}
-	return result, nil
+	return activate(ctx, l, m, action, auditor, result, verifyCandidate, offline, offlineRestore, dataRoot)
 }
 
 func relativeDirectory(l *config.Layout, path string) string {
@@ -319,7 +278,7 @@ func relativeDirectory(l *config.Layout, path string) string {
 	return filepath.ToSlash(relative)
 }
 
-func seedFirstRunSource(ctx context.Context, l *config.Layout, m manifest, auditor filesystem.Auditor, result map[string]any) (map[string]any, error) {
+func seedFirstRunSource(ctx context.Context, l *config.Layout, dataRoot string, m manifest, auditor filesystem.Auditor, result map[string]any) (map[string]any, error) {
 	if m.Kind != "first_run" || m.Stage != "preparing" || m.Status != "in_progress" ||
 		!commit.MatchString(m.Target.TargetSourceCommit) {
 		return nil, fail("INVALID_STAGE", false, errors.New("release source may only seed a first-run preparation"))
@@ -328,55 +287,52 @@ func seedFirstRunSource(ctx context.Context, l *config.Layout, m manifest, audit
 	if err != nil || venv.Exists {
 		return nil, fail("ENVIRONMENT_MISMATCH", false, errors.Join(err, errors.New("existing managed environment")))
 	}
-	active, err := filesystem.InspectManagedDirectory(ctx, l, l.RepoDir())
+	if _, err := os.Lstat(filepath.Join(dataRoot, "config", "plugin_registry.yaml")); !errors.Is(err, os.ErrNotExist) {
+		return nil, fail("ENVIRONMENT_MISMATCH", false, errors.Join(err, errors.New("cannot confirm absence of plugin registry")))
+	}
+	staged, err := l.CandidateRepoDir(m.OperationID)
 	if err != nil {
+		return nil, err
+	}
+	previous := filepath.Join(l.AppRoot(), "runtime", "previous", m.OperationID, "repo")
+	source := component{l.RepoDir(), staged, previous, m.Baseline.SourceCommit, m.Target.TargetSourceCommit, true}
+	verify := func(path string) error {
+		if err := source.check(ctx, l, path, source.newID, nil); err != nil {
+			return fail("CANDIDATE_INVALID", false, err)
+		}
+		return nil
+	}
+	if source.oldID != "" && source.oldID == source.newID {
+		if err := verify(source.active); err != nil {
+			return nil, fail("ENVIRONMENT_MISMATCH", false, err)
+		}
+		result["sourceCommit"] = m.Target.TargetSourceCommit
+		return result, nil
+	}
+	moves, err := source.plan(ctx, l, source.oldID == "", false, nil, verify)
+	if err != nil {
+		var failure *Failure
+		if errors.As(err, &failure) {
+			return nil, err
+		}
 		return nil, fail("ENVIRONMENT_MISMATCH", false, err)
 	}
-	if !active.Exists {
-		stagedPath, err := l.CandidateRepoDir(m.OperationID)
-		if err != nil {
-			return nil, err
-		}
-		staged, err := filesystem.InspectManagedDirectory(ctx, l, stagedPath)
-		if err != nil || !staged.Exists {
-			return nil, fail("CANDIDATE_INVALID", false, errors.Join(err, errors.New("release source candidate is absent")))
-		}
-		if err := gitrepo.VerifyTrackedCheckout(ctx, l, stagedPath, m.Target.TargetSourceCommit); err != nil {
-			return nil, fail("CANDIDATE_INVALID", false, err)
-		}
-		operator, err := filesystem.New(ctx, l, auditor)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := operator.AtomicRename(ctx, filesystem.RenameRequest{
-			Kind: filesystem.RenameHandoff, Source: stagedPath, Destination: l.RepoDir(),
-			OperationID: m.OperationID, Reason: "seed first-run release source", ExpectedSourceIdentity: staged.Identity,
-		}); err != nil {
-			return nil, fail("RENAME_FAILED", true, err)
-		}
+	if err := applyMoves(ctx, l, auditor, m.OperationID, moves); err != nil {
+		return nil, err
 	}
-	if err := gitrepo.VerifyTrackedCheckout(ctx, l, l.RepoDir(), m.Target.TargetSourceCommit); err != nil {
-		return nil, fail("CANDIDATE_INVALID", false, err)
+	if len(moves) != 0 {
+		if err := verify(source.active); err != nil {
+			return nil, err
+		}
 	}
 	result["sourceCommit"] = m.Target.TargetSourceCommit
 	return result, nil
 }
 
-func restoreHandoffData(ctx context.Context, l *config.Layout, dataRoot string, m manifest, auditor filesystem.Auditor, result map[string]any) error {
-	if err := oparchive.Restore(ctx, l, dataRoot, m.OperationID, m.Backup, auditor); err != nil {
-		var cleanup *oparchive.CleanupPending
-		if !errors.As(err, &cleanup) {
-			return fail("RESTORE_FAILED", true, err)
-		}
-		result["cleanupPending"] = true
-	}
-	return nil
-}
-
-func activate(ctx context.Context, l *config.Layout, m manifest, action string, auditor filesystem.Auditor, result map[string]any, verifyCandidate VerifyCandidate, offline bool, dataRoot string) (map[string]any, error) {
+func activate(ctx context.Context, l *config.Layout, m manifest, action string, auditor filesystem.Auditor, result map[string]any, verifyCandidate VerifyCandidate, offline bool, offlineRestore bool, dataRoot string) (map[string]any, error) {
 	id := m.OperationID
 	first := m.Kind == "first_run"
-	rollback := action == "recover"
+	rollback := m.Stage == "rolling_back"
 	rel := "runtime/candidates/" + id + "/"
 	if m.Candidate.VenvDir != rel+"venv" {
 		return nil, fail("CANDIDATE_INVALID", false, errors.New("unexpected candidate venv path"))
@@ -503,6 +459,17 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 			}
 			return nil, fail("ENVIRONMENT_MISMATCH", false, e)
 		}
+		if rollback && action == "verify-takeover" {
+			location := c.active
+			if len(plan) > 0 {
+				location = c.previous
+			}
+			key := "venvDir"
+			if c.repo {
+				key = "sourceDir"
+			}
+			result[key] = relativeDirectory(l, location)
+		}
 		if len(plan) != 2 && !(first && len(plan) == 1) {
 			unstarted = false
 		}
@@ -526,32 +493,23 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		}
 	}
 	if action == "verify-takeover" {
+		if rollback {
+			return result, nil
+		}
+		result["swapUnstarted"] = unstarted
 		if len(moves) > 0 || !hasActivatedRevision(ctx, l, version, revision) {
 			return result, nil
 		}
 	}
-	op, e := filesystem.New(ctx, l, auditor)
-	if e != nil {
-		return nil, e
-	}
-	for _, move := range moves {
-		parent, e := filesystem.EnsureManagedDirectory(ctx, l, filepath.Dir(move.dst))
-		if e != nil {
-			return nil, e
-		}
-		if e = parent.Close(); e != nil {
-			return nil, e
-		}
-		_, e = op.AtomicRename(ctx, filesystem.RenameRequest{Kind: filesystem.RenameHandoff, Source: move.src, Destination: move.dst, OperationID: id, Reason: "operation-handoff", ExpectedSourceIdentity: move.identity})
-		if e != nil {
-			var fe *filesystem.Error
-			if errors.As(e, &fe) && fe.Code() == protocol.CodeDirectoryOccupied {
-				return nil, fail("DIRECTORY_OCCUPIED", true, e)
-			}
-			return nil, fail("RENAME_FAILED", true, e)
+	if action != "verify-takeover" && offlineRestore {
+		if e := os.Remove(l.EnvironmentStateFile()); e != nil && !errors.Is(e, os.ErrNotExist) {
+			return nil, fail("ENVIRONMENT_STATE_FAILED", true, e)
 		}
 	}
-	if action != "verify-takeover" {
+	if err := applyMoves(ctx, l, auditor, id, moves); err != nil {
+		return nil, err
+	}
+	if action != "verify-takeover" && !offlineRestore {
 		if e := state.PublishActivatedRevision(ctx, l, version, revision); e != nil {
 			return nil, fail("ENVIRONMENT_STATE_FAILED", true, e)
 		}
@@ -569,6 +527,34 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		}
 	}
 	return result, nil
+}
+
+func applyMoves(ctx context.Context, l *config.Layout, auditor filesystem.Auditor, id string, moves []move) error {
+	if len(moves) == 0 {
+		return nil
+	}
+	op, e := filesystem.New(ctx, l, auditor)
+	if e != nil {
+		return e
+	}
+	for _, move := range moves {
+		parent, e := filesystem.EnsureManagedDirectory(ctx, l, filepath.Dir(move.dst))
+		if e != nil {
+			return e
+		}
+		if e = parent.Close(); e != nil {
+			return e
+		}
+		_, e = op.AtomicRename(ctx, filesystem.RenameRequest{Kind: filesystem.RenameHandoff, Source: move.src, Destination: move.dst, OperationID: id, Reason: "operation-handoff", ExpectedSourceIdentity: move.identity})
+		if e != nil {
+			var fe *filesystem.Error
+			if errors.As(e, &fe) && fe.Code() == protocol.CodeDirectoryOccupied {
+				return fail("DIRECTORY_OCCUPIED", true, e)
+			}
+			return fail("RENAME_FAILED", true, e)
+		}
+	}
+	return nil
 }
 
 func hasActivatedRevision(ctx context.Context, l *config.Layout, version, revision string) bool {

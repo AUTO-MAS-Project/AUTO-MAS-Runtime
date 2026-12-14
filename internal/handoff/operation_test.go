@@ -139,9 +139,12 @@ func TestLostResultAndResume(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		if r := f.success(t, "verify-takeover"); r["swapUnstarted"] != !interrupted {
+			t.Fatalf("interrupted=%v: %+v", interrupted, r)
+		}
 		f.success(t, "swap")
 		for range 2 {
-			if r := f.success(t, "verify-takeover"); r["nextStage"] != "verifying_boot" {
+			if r := f.success(t, "verify-takeover"); r["swapUnstarted"] != false || r["nextStage"] != "verifying_boot" {
 				t.Fatal(r)
 			}
 			f.success(t, "swap")
@@ -280,43 +283,76 @@ func TestHotUpdateSettlementRequiresActiveTarget(t *testing.T) {
 	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "target")
 }
 
-func TestStartupHotUpdateRecoveryRestoresSourceEnvironmentAndData(t *testing.T) {
-	f := setup(t)
-	f.m.Kind = "same_sdk_hot_update"
-	f.m.Baseline.AppVersion = f.m.Target.AppVersion
-	f.m.Target.SDKVersion = "1.1.0"
-	f.m.Baseline.SDKVersion = f.m.Target.SDKVersion
-	f.m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
-	staged := filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir)
-	f.m.Target.TargetSourceCommit = initRepo(t, staged, "target")
-	f.success(t, "swap")
-	f.m.Stage = "rolling_back"
-	if before := f.success(t, "verify-takeover"); before["sourceDir"] != "runtime/previous/"+opID+"/repo" ||
-		before["venvDir"] != "runtime/previous/"+opID+"/venv" {
-		t.Fatalf("rollback verification must identify the old source and environment: %+v", before)
-	}
-	for _, dir := range []string{"config", "data", "history"} {
-		put(t, filepath.Join(f.data, dir, "file"), "changed by new backend")
-	}
-	_, err := f.run(t, "recover-startup")
-	requireCode(t, err, "YANKS_INCOMPLETE")
-	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "target")
-	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
-	checkText(t, filepath.Join(f.data, "config", "file"), "changed by new backend")
+func TestOfflineRecoveryBeforeRevocationCheck(t *testing.T) {
+	for _, kind := range []string{"same_sdk_hot_update", "existing_install_repair", "online_plugin_batch"} {
+		t.Run(kind, func(t *testing.T) {
+			f := setup(t)
+			m := &f.m
+			m.Kind = kind
+			m.Baseline.AppVersion = m.Target.AppVersion
+			m.Baseline.SDKVersion, m.Target.SDKVersion = "1.1.0", "1.1.0"
+			if kind == "same_sdk_hot_update" {
+				m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
+				m.Target.TargetSourceCommit = initRepo(t, filepath.Join(f.l.AppRoot(), m.Candidate.StagedSourceDir), "target")
+			}
+			f.success(t, "swap")
+			m.Stage = "rolling_back"
+			m.FailureEvidence.T02YanksStatus = "incomplete"
+			m.FailureEvidence.ExcludedVersions = map[string][]string{"pkg": {"1.0.0"}}
+			_, err := f.run(t, "recover")
+			requireCode(t, err, "YANKS_INCOMPLETE")
+			checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
 
-	f.m.FailureEvidence.RollbackYanksStatus = "ok"
-	f.m.FailureEvidence.T02YanksStatus = "incomplete"
-	for range 2 {
-		r := f.success(t, "recover-startup")
-		if r["recoveryResult"] != "restored_previous" || r["dataRestored"] != true ||
-			r["skippedCommit"] != f.m.Target.TargetSourceCommit {
-			t.Fatal(r)
-		}
-	}
-	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
-	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
-	for _, dir := range []string{"config", "data", "history"} {
-		checkText(t, filepath.Join(f.data, dir, "file"), dir)
+			m.FailureEvidence.RollbackYanksStatus = "pending"
+			m.Status = "needs_repair"
+			_, err = f.run(t, "recover")
+			requireCode(t, err, "INVALID_STAGE")
+			m.Status = "in_progress"
+			digest := m.Baseline.EnvironmentDigest
+			m.Baseline.EnvironmentDigest = m.Candidate.CandidateDigest
+			_, err = f.run(t, "verify-takeover")
+			requireCode(t, err, "ENVIRONMENT_MISMATCH")
+			_, err = f.run(t, "recover")
+			requireCode(t, err, "ENVIRONMENT_MISMATCH")
+			checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+			m.Baseline.EnvironmentDigest = digest
+			for _, dir := range []string{"config", "data", "history"} {
+				put(t, filepath.Join(f.data, dir, "file"), "changed by new backend")
+			}
+			for attempt := range 2 {
+				before := f.success(t, "verify-takeover")
+				if attempt == 0 && kind == "same_sdk_hot_update" &&
+					(before["sourceDir"] != "runtime/previous/"+opID+"/repo" || before["venvDir"] != "runtime/previous/"+opID+"/venv") {
+					t.Fatalf("rollback verification must locate the previous pair: %+v", before)
+				}
+				r := f.success(t, "recover")
+				if r["recoveryResult"] != "restored_previous" || r["restoreManifest"] != manifestPath(f.l) ||
+					(kind == "same_sdk_hot_update" && r["skippedCommit"] != m.Target.TargetSourceCommit) {
+					t.Fatal(r)
+				}
+			}
+			checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
+			checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+			if hasActivatedRevision(t.Context(), f.l, m.Baseline.AppVersion, m.Baseline.SourceCommit) {
+				t.Fatal("offline restore must not publish ready-to-start revision before yanks verification")
+			}
+			for _, dir := range []string{"config", "data", "history"} {
+				checkText(t, filepath.Join(f.data, dir, "file"), "changed by new backend")
+			}
+			m.FailureEvidence.RollbackYanksStatus = ""
+			m.FailureEvidence.T02YanksStatus = "yanked"
+			_, err = f.run(t, "recover")
+			requireCode(t, err, "VERSION_REVOKED")
+			if hasActivatedRevision(t.Context(), f.l, m.Baseline.AppVersion, m.Baseline.SourceCommit) {
+				t.Fatal("revoked rollback environment must not publish ready-to-start revision")
+			}
+			m.FailureEvidence.T02YanksStatus = "ok"
+			m.FailureEvidence.ExcludedVersions = map[string][]string{}
+			f.success(t, "recover")
+			if !hasActivatedRevision(t.Context(), f.l, m.Baseline.AppVersion, m.Baseline.SourceCommit) {
+				t.Fatal("verified rollback recovery must publish ready-to-start revision")
+			}
+		})
 	}
 }
 
@@ -406,6 +442,53 @@ func TestRevocationBothDirections(t *testing.T) {
 		requireCode(t, e, "VERSION_REVOKED")
 	}
 }
+func TestSeedSourceReplacesOnlyVerifiedFirstRun(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		f := setup(t)
+		f.m.Kind, f.m.Stage = "first_run", "preparing"
+		staged := filepath.Join(filepath.Dir(f.cand), "repo")
+		previous := filepath.Join(filepath.Dir(f.prev), "repo")
+		f.m.Target.TargetSourceCommit = initRepo(t, staged, "replacement")
+		_, err := f.run(t, "seed-source")
+		requireCode(t, err, "ENVIRONMENT_MISMATCH")
+		if err := os.Rename(f.l.VenvDir(), filepath.Join(f.l.AppRoot(), "test-venv")); err != nil {
+			t.Fatal(err)
+		}
+		original := f.m.Baseline.SourceCommit
+		f.m.Baseline.SourceCommit = strings.Repeat("f", 40)
+		_, err = f.run(t, "seed-source")
+		requireCode(t, err, "ENVIRONMENT_MISMATCH")
+		f.m.Baseline.SourceCommit = original
+		put(t, filepath.Join(staged, "file"), "changed")
+		_, err = f.run(t, "seed-source")
+		requireCode(t, err, "CANDIDATE_INVALID")
+		checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
+		put(t, filepath.Join(staged, "file"), "replacement")
+		if interrupted {
+			if err := os.MkdirAll(filepath.Dir(previous), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(f.l.RepoDir(), previous); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 {
+			if r := f.success(t, "seed-source"); r["sourceCommit"] != f.m.Target.TargetSourceCommit {
+				t.Fatal(r)
+			}
+			checkText(t, filepath.Join(f.l.RepoDir(), "file"), "replacement")
+			checkText(t, filepath.Join(previous, "file"), "baseline")
+		}
+		if !interrupted {
+			f.m.Baseline.SourceCommit = f.m.Target.TargetSourceCommit
+			initRepo(t, staged, "replacement")
+			if r := f.success(t, "seed-source"); r["sourceCommit"] != f.m.Target.TargetSourceCommit {
+				t.Fatal(r)
+			}
+		}
+	}
+}
+
 func TestFirstRunExemptionRequiresEmptyUserData(t *testing.T) {
 	f := setup(t)
 	f.m.Kind = "first_run"
