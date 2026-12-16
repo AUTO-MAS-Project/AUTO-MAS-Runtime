@@ -93,6 +93,7 @@ func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, st
 	}
 	cmd.Flags().String("operation-id", "", "本次操作的 26 位规范 ULID 编号")
 	if use == "verify" {
+		cmd.Flags().Bool("lock-only", false, "仅核验原生锁和证据，供恢复前复查撤包")
 		cmd.Flags().String("expected-digest", "", "可选：期望的 candidateDigest（sha256:<64hex>）")
 	}
 	return cmd
@@ -153,12 +154,21 @@ func runCandidatePrepare(ctx context.Context, deps *deps, _ *cobra.Command, emit
 
 func runCandidateVerify(ctx context.Context, deps *deps, cmd *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, line uv.LineFunc) (sessionSuccess, error) {
 	expectedDigest, _ := cmd.Flags().GetString("expected-digest")
+	lockOnly, _ := cmd.Flags().GetBool("lock-only")
+	if lockOnly && expectedDigest != "" {
+		return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: protocol.StageCandidateVerify, message: "仅核验锁时不可指定环境摘要"}
+	}
 	if err := emitM5Progress(emitter, protocol.StageCandidateVerify, protocol.ProgressRunning, "正在核验独立候选环境完整性"); err != nil {
 		return sessionSuccess{}, err
 	}
-	res, err := svc.VerifyCandidate(ctx, uv.CandidateVerifyRequest{OperationID: opID, ExpectedDigest: expectedDigest, Offline: deps.global.mirrorPolicy.Offline(), Line: line})
+	res, err := svc.VerifyCandidate(ctx, uv.CandidateVerifyRequest{OperationID: opID, LockOnly: lockOnly, ExpectedDigest: expectedDigest, Offline: deps.global.mirrorPolicy.Offline(), Line: line})
 	if err != nil {
 		return sessionSuccess{}, err
+	}
+	if lockOnly {
+		return sessionSuccess{message: "候选原生锁核验通过", details: map[string]any{
+			"operationId": res.OperationID, "lockVerified": true, "lockSha256": res.LockSHA256, "wheels": res.Wheels,
+		}}, nil
 	}
 	if err := emitM5Progress(emitter, protocol.StageCandidateVerify, protocol.ProgressSucceeded, "独立候选环境核验通过"); err != nil {
 		return sessionSuccess{}, err

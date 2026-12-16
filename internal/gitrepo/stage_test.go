@@ -466,3 +466,28 @@ func TestService_CancelAfterRecoveryPreservesStagedOwnership(t *testing.T) {
 		t.Fatalf("pending ownership lost: %v", err)
 	}
 }
+
+func TestService_StageReleaseKeepsActiveCheckout(t *testing.T) {
+	s, l, req, calls := stagingFixture(t, true)
+	current, err := s.Check(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ReleaseCommit = current.Commit
+	got, err := s.Stage(t.Context(), req)
+	if err != nil || !got.Staged || got.Revision.Commit() != current.Commit {
+		t.Fatalf("stage = %+v, %v", got, err)
+	}
+	candidate, err := l.CandidateRepoDir(req.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{l.RepoDir(), candidate} {
+		if err := VerifyTrackedCheckout(t.Context(), l, dir, current.Commit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = s.Stage(t.Context(), req); err == nil || *calls != 1 {
+		t.Fatalf("existing candidate overwritten: %v, calls %d", err, *calls)
+	}
+}

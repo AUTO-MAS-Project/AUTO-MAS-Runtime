@@ -3,11 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
-	"path/filepath"
+	"regexp"
 
 	"github.com/spf13/cobra"
 
-	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/gitrepo"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
@@ -69,6 +68,8 @@ func environmentCheckCommand(deps *deps) *cobra.Command {
 	}
 }
 
+var releaseCommitPattern = regexp.MustCompile("^[0-9a-f]{40}$")
+
 func environmentEnsureCommand(deps *deps) *cobra.Command {
 	var toolsID, commit string
 	cmd := &cobra.Command{
@@ -83,6 +84,9 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 				protocol.StageUVCheck,
 				[]string{string(protocol.CapabilityStdinCancel), string(protocol.CapabilityStateV1)},
 				func(ctx context.Context, emitter *protocol.Emitter) (success sessionSuccess, returnErr error) {
+					if (cmd.Flags().Changed("tools-for") || cmd.Flags().Changed("release-commit")) && (!protocol.ValidOperationID(toolsID) || !releaseCommitPattern.MatchString(commit)) {
+						return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: protocol.StageWorkspaceVerify, message: "启动工具缺少有效的操作和目标提交"}
+					}
 					store, err := deps.options.environmentStateStoreFactory(ctx, deps.global.layout, deps.options.clock)
 					if err != nil {
 						return sessionSuccess{}, stateStoreError(protocol.StageUVCheck, err)
@@ -188,39 +192,9 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 						return sessionSuccess{}, err
 					}
 					if toolsID != "" {
-						layout := deps.global.layout
-						repo, e := layout.CandidateRepoDir(toolsID)
-						if e != nil || !protocol.ValidOperationID(toolsID) || len(commit) != 40 {
-							return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: protocol.StageWorkspaceVerify, message: "启动工具缺少有效的操作和目标提交"}
-						}
-						if e = gitrepo.VerifyTrackedCheckout(ctx, layout, repo, commit); e != nil {
-							return sessionSuccess{}, e
-						}
-						tools := filepath.Join(filepath.Dir(repo), "tools")
-						dir, e := filesystem.EnsureManagedDirectory(ctx, layout, tools)
-						if e != nil {
-							return sessionSuccess{}, e
-						}
-						if e = dir.Close(); e != nil {
-							return sessionSuccess{}, e
-						}
-						py, e := service.PreparePython(ctx, uv.PythonRequest{
-							ProjectDir: repo, ProjectEnvDir: tools, PythonInstallDir: layout.PythonDir(), CacheDir: layout.UVCacheDir(),
-							Commit: commit, MirrorPolicy: deps.global.mirrorPolicy, Line: uvLogLine(logger),
-						})
-						if e != nil {
-							return sessionSuccess{}, e
-						}
-						runner, e := uv.NewRunner(uv.RunnerConfig{Executable: executable, ProjectDir: repo, ProjectEnvDir: tools, PythonInstallDir: layout.PythonDir(), CacheDir: layout.UVCacheDir()})
-						if e != nil {
-							return sessionSuccess{}, e
-						}
-						args := []string{"sync", "--frozen", "--only-group", "startup", "--no-install-workspace", "--no-python-downloads", "--python", py.Spec.Version.String()}
-						if deps.global.mirrorPolicy.Offline() {
-							args = append(args, "--offline")
-						}
-						if _, e = runner.Run(ctx, args, uv.RunOptions{Stage: protocol.StageDependenciesSync, Line: uvLogLine(logger)}); e != nil {
-							return sessionSuccess{}, e
+						if err := uv.PrepareStartupTools(ctx, deps.global.layout, service, toolsID, commit, deps.global.mirrorPolicy, uvLogLine(logger)); err != nil {
+							revision, _ := activeEnvironmentRevision(initial)
+							return sessionSuccess{}, persistM5FailureWithLifecycle(ctx, emitter, store, deps.global.layout, initial, revision, "", uv.PythonSpec{}, logger, machine, protocol.StageDependenciesSync, err)
 						}
 					}
 					cleanupContext, cancelCleanup := m5TransactionCleanupContext(ctx)

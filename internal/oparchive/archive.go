@@ -3,6 +3,7 @@ package oparchive
 
 import (
 	"archive/zip"
+	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -198,9 +199,8 @@ func scan(ctx context.Context, root string, z *zip.Writer) (string, error) {
 	return fmt.Sprintf("sha256:%x", h.Sum(nil)), nil
 }
 
-// visit validates the whole namespace before consuming any file. The destination, when
-// supplied, is a newly created private directory on the destination volume.
-func visit(z *zip.Reader, dest string) error {
+// validateEntries 在读取或解压内容之前校验整个归档命名空间。
+func validateEntries(z *zip.Reader) error {
 	seen := map[string]bool{}
 	folded := map[string]bool{}
 	for _, f := range z.File {
@@ -233,6 +233,13 @@ func visit(z *zip.Reader, dest string) error {
 				return fmt.Errorf("orphaned database sidecar %q", n)
 			}
 		}
+	}
+	return nil
+}
+
+func visit(z *zip.Reader, dest string) error {
+	if err := validateEntries(z); err != nil {
+		return err
 	}
 	for _, f := range z.File {
 		n := filepath.Join(dest, filepath.FromSlash(f.Name))
@@ -402,7 +409,9 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 		return Record{}, err
 	}
 	defer os.Remove(tmp.Name())
-	z := zip.NewWriter(tmp)
+	archiveHash := sha256.New()
+	z := zip.NewWriter(io.MultiWriter(tmp, archiveHash))
+	z.RegisterCompressor(zip.Deflate, func(w io.Writer) (io.WriteCloser, error) { return flate.NewWriter(w, flate.BestSpeed) })
 	captured, err := scan(ctx, root, z)
 	if err == nil {
 		err = z.SetComment(captured)
@@ -418,10 +427,15 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	if current != captured {
 		return Record{}, errors.New("source changed during quiescent backup")
 	}
-	result.ArchiveSHA256, _, err = inspect(tmp.Name(), "", "")
+	// 发布前仍检查目录、重名和数据库伴随文件。换入前 VerifyAtStop 再完整校验归档内容。
+	archive, err := zip.OpenReader(tmp.Name())
 	if err != nil {
 		return Record{}, err
 	}
+	if err = errors.Join(validateEntries(&archive.Reader), archive.Close()); err != nil {
+		return Record{}, err
+	}
+	result.ArchiveSHA256 = fmt.Sprintf("sha256:%x", archiveHash.Sum(nil))
 	// After publishing the replacement archive, report its checkpoint even if a cancel races the rename.
 	if err := ctx.Err(); err != nil {
 		return Record{}, err

@@ -356,12 +356,17 @@ func (s *ProductionEnvironment) candidateService() (*CandidateService, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewCandidateService(
+	candidate, err := NewCandidateService(
 		s.layout,
 		runner,
 		filesystemDependencyRemover{layout: s.layout, command: "candidate"},
 		s.plan,
 	)
+	if err != nil {
+		return nil, err
+	}
+	candidate.syncFrozen = s.SyncDependencies
+	return candidate, nil
 }
 
 // Check 只读取固定 uv、Python 契约和锁文件状态。

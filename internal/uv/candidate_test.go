@@ -577,6 +577,20 @@ func TestCandidateService_VerifyDetectsDriftAndStagedVersionMismatch(t *testing.
 			},
 		},
 		{
+			name: "static SDK version unchanged but project bytes modified",
+			mutate: func(t *testing.T, _ *config.Layout, _ uv.SolverInput, stagedRepoDir string) {
+				t.Helper()
+				path := filepath.Join(stagedRepoDir, "plugins", "auto_mas_core", "pyproject.toml")
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, append(b, "\n# changed\n"...), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
 			name: "modified staged SDK pyproject rejected even when root pyproject matches",
 			mutate: func(t *testing.T, _ *config.Layout, _ uv.SolverInput, stagedRepoDir string) {
 				_ = os.WriteFile(filepath.Join(stagedRepoDir, "pyproject.toml"), []byte("[project]\nname = \"auto-mas\"\nversion = \"5.10.0.dev3\"\n"), 0o600)

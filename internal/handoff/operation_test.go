@@ -434,3 +434,115 @@ func TestMutationLockConflictPreservesProtocolCode(t *testing.T) {
 		}
 	}
 }
+
+func TestSettleRolledBackRemovesOnlyEmptyPrevious(t *testing.T) {
+	for _, nonempty := range []bool{true, false} {
+		f := setup(t)
+		f.m.Stage = "completed"
+		f.m.Status = "rolled_back"
+		dir := filepath.Dir(f.prev)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if nonempty {
+			put(t, filepath.Join(dir, "retained"), "old")
+		}
+		f.success(t, "settle")
+		if nonempty {
+			checkText(t, filepath.Join(dir, "retained"), "old")
+		} else if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("empty previous left: %v", err)
+		}
+	}
+}
+
+func setupSourceOnly(t *testing.T) *fixture {
+	t.Helper()
+	f := setup(t)
+	f.m.Kind = "same_sdk_hot_update"
+	f.m.Target.AppVersion = f.m.Baseline.AppVersion
+	f.m.Target.SDKVersion = "5.10.0b2"
+	f.m.Baseline.SDKVersion = f.m.Target.SDKVersion
+	f.m.Candidate.ReuseActiveVenv = true
+	f.m.Candidate.VenvDir = ""
+	f.m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
+	f.m.FailureEvidence.T02YanksStatus = "ok"
+	put(t, filepath.Join(f.l.VenvDir(), uv.ManagedPluginsMarker), "")
+	var err error
+	f.m.Baseline.EnvironmentDigest, err = uv.EnvironmentDigest(t.Context(), f.l, f.l.VenvDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.Candidate.CandidateDigest = f.m.Baseline.EnvironmentDigest
+	dir := filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir)
+	initRepo(t, dir, "target")
+	const name = "plugins/auto_mas_core/pyproject.toml"
+	put(t, filepath.Join(dir, name), "[project]\nname='auto-mas-core'\nversion='5.10.0b2'\n")
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tree.Add(name); err != nil {
+		t.Fatal(err)
+	}
+	sha, err := tree.Commit("core", &git.CommitOptions{Author: &object.Signature{Name: "test", Email: "test@test.local", When: time.Now()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.Target.TargetSourceCommit = sha.String()
+	return f
+}
+
+func TestHotUpdateSourceOnly(t *testing.T) {
+	f := setupSourceOnly(t)
+	f.verifyErr = errors.New("unexpected candidate venv verification")
+	before, err := os.Stat(f.l.VenvDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		r := f.success(t, "swap")
+		if r["environmentDigest"] != f.m.Baseline.EnvironmentDigest || r["preservedPrevious"].(map[string]any)["venvDir"] != nil {
+			t.Fatal(r)
+		}
+		checkText(t, filepath.Join(f.l.RepoDir(), "file"), "target")
+	}
+	f.m.Stage = "rolling_back"
+	f.m.Backup.RestoreRequiredBeforeConfigLoad = true
+	f.m.FailureEvidence.RestoreBeforeQuery = true
+	put(t, filepath.Join(f.data, "config", "file"), "changed")
+	r := f.success(t, "recover")
+	if r["dataRestored"] != true || r["skippedCommit"] != f.m.Target.TargetSourceCommit {
+		t.Fatal(r)
+	}
+	checkText(t, filepath.Join(f.data, "config", "file"), "config")
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
+	after, err := os.Stat(f.l.VenvDir())
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("source-only update replaced active environment")
+	}
+}
+
+func TestHotUpdateSourceOnlyRejectsDrift(t *testing.T) {
+	for _, key := range []string{"venv", "sdk", "yanks"} {
+		t.Run(key, func(t *testing.T) {
+			f := setupSourceOnly(t)
+			switch key {
+			case "venv":
+				put(t, filepath.Join(f.l.VenvDir(), "pyvenv.cfg"), "version = 3.12.12\n")
+			case "sdk":
+				f.m.Target.SDKVersion = "5.10.0b3"
+			case "yanks":
+				f.m.FailureEvidence.T02YanksStatus = "yanked"
+			}
+			if _, err := f.run(t, "swap"); err == nil {
+				t.Fatal("accepted drift")
+			}
+			checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
+		})
+	}
+}

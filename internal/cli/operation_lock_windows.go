@@ -6,7 +6,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// shareMode 为零，安装器和其他宿主都无法同时打开。句柄不可继承。
+// shareMode 为零，其他宿主无法同时打开。安装器另用安装互斥量与安装标记。句柄不可继承。
 func openOperationLock(path string) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {

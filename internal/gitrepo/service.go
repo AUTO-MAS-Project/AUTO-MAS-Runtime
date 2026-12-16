@@ -453,7 +453,7 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 	prepared := pendingState.Command == "workspace stage" && pendingState.Stage == protocol.StageWorkspaceVerify
 	sameTarget := (request.ReleaseCommit == "" || request.ReleaseCommit == check.Commit) && check.Healthy && check.Version == request.Target.Version() && check.Branch == request.Target.Branch()
 	// 本地恢复和启用已暂存版本都不消费远端源，只有查询或获取仓库才测速。
-	if !prepared && !plan.Offline() && !(sameTarget && request.UseCurrent) {
+	if !prepared && !plan.Offline() && !(sameTarget && (request.UseCurrent || request.ReleaseCommit != "")) {
 		plan, err = s.buildPlan(ctx, request.Policy)
 		if err != nil {
 			failure := serviceInternalError(protocol.StageWorkspaceClone, err)

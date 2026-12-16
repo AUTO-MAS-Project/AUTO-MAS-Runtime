@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/lock"
@@ -124,5 +128,23 @@ func TestOperationCommand_MutationLockConflict(t *testing.T) {
 		if _, hasRepair := details["recoveryResult"]; hasRepair {
 			t.Errorf("%s lock conflict unexpectedly set recoveryResult=%v", act, details["recoveryResult"])
 		}
+	}
+}
+
+func TestOperationLeaseCancellation(t *testing.T) {
+	in, out := io.Pipe()
+	defer out.Close()
+	defer in.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	result := make(chan error, 1)
+	go func() { result <- waitForOperationOwner(ctx, in) }()
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancellation = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("lease blocked on stdin")
 	}
 }

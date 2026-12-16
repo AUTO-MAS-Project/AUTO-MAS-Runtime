@@ -394,3 +394,37 @@ func TestDependencies_OfflineNeverStartsRelay(t *testing.T) {
 		t.Fatalf("relay starts = %d, want 0 offline", factory.starts)
 	}
 }
+
+func TestDependencies_FrozenStartupAndCandidateUseRelay(t *testing.T) {
+	for _, tools := range []bool{true, false} {
+		session := &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}
+		fixture := newRelayFixture(t, &fakeRelayFactory{session: session})
+		request := fixture.request(t, mirror.PolicySpec{MirrorOnly: true})
+		request.frozen = true
+		request.startupOnly = tools
+		orig, err := os.ReadFile(fixture.layout.UVLockFile())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var staged string
+		fixture.runner.onRun = func(args []string, _ RunOptions) {
+			b, e := os.ReadFile(filepath.Join(args[2], "uv.lock"))
+			if e != nil {
+				t.Fatal(e)
+			}
+			staged = string(b)
+		}
+		if _, err := fixture.service.Sync(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+		args := strings.Join(fixture.runner.calls[0].args, " ")
+		if !strings.Contains(args, "--frozen") || strings.Contains(args, "--only-group startup") != tools ||
+			!strings.Contains(staged, session.baseURL+"/packages/") || strings.Contains(staged, "files.pythonhosted.org") {
+			t.Fatalf("tools=%t invalid staged download: %s", tools, args)
+		}
+		after, err := os.ReadFile(fixture.layout.UVLockFile())
+		if err != nil || string(orig) != string(after) {
+			t.Fatal("source lock changed")
+		}
+	}
+}

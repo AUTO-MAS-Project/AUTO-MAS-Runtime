@@ -21,6 +21,9 @@ const maxUVLockFileBytes = 16 << 20
 
 // DependenciesRequest 描述一次主项目依赖操作的固定工作区和 Python 身份。
 type DependenciesRequest struct {
+	// 由受管源码或原生锁校验过的启动项目不重算锁，回退官方源和离线时也必须冻结。
+	frozen        bool
+	startupOnly   bool
 	ProjectDir    string
 	ProjectEnvDir string
 	PythonVersion string
@@ -180,6 +183,9 @@ func (s *DependenciesService) Sync(
 	if err := s.validateRequest(ctx, &request); err != nil {
 		return DependenciesResult{}, err
 	}
+	if request.frozen {
+		return s.syncLocked(ctx, request)
+	}
 	if err := s.checkLockfile(ctx, request, ""); err != nil {
 		return DependenciesResult{}, err
 	}
@@ -215,7 +221,7 @@ func (s *DependenciesService) syncOffline(
 ) (DependenciesResult, error) {
 	result, err := s.runner.Run(
 		ctx,
-		lockedSyncArguments(request.ProjectDir, request.PythonVersion),
+		request.syncArguments(request.ProjectDir, ""),
 		withOfflineUV(s.runOptions(request, protocol.StageDependenciesSync)),
 	)
 	if err != nil || result.ExitCode != 0 {

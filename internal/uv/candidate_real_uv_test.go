@@ -434,6 +434,10 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	if solveRes.SelectedSource != "mirror-good" || solveRes.AttemptCount != 2 || len(solveRes.Wheels) != 2 {
 		t.Fatalf("Solve() = %+v, want mirror-good with 2 attempts and 2 locked artifacts", solveRes)
 	}
+	preflight, err := service.Verify(t.Context(), uv.CandidateVerifyRequest{OperationID: opID, LockOnly: true})
+	if err != nil || preflight.Verified || preflight.LockSHA256 != solveRes.LockSHA256 || len(preflight.Wheels) != len(solveRes.Wheels) {
+		t.Fatalf("lock preflight = %+v, %v", preflight, err)
+	}
 	evidenceRaw, err := os.ReadFile(filepath.Join(layout.AppRoot(), filepath.FromSlash(solveRes.EvidencePath)))
 	if err != nil {
 		t.Fatalf("read evidence.json: %v", err)
@@ -555,7 +559,8 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 		if err := os.Rename(layout.VenvDir(), filepath.Join(previous, "venv")); err != nil {
 			t.Fatal(err)
 		}
-		if details := run("swap"); details["nextStage"] != "verifying_boot" {
+		swapped := run("swap")
+		if details := swapped; details["nextStage"] != "verifying_boot" {
 			t.Fatalf("partial swap did not converge: %v", details)
 		}
 		if _, err := os.Stat(filepath.Join(layout.VenvDir(), uv.ManagedPluginsMarker)); err != nil {
@@ -564,6 +569,9 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 		beforeImport, err := uv.EnvironmentDigest(t.Context(), layout, layout.VenvDir(), nil)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if swapped["environmentDigest"] != beforeImport {
+			t.Fatalf("swap digest %v != baseline %s", swapped["environmentDigest"], beforeImport)
 		}
 		python := config.PythonExecutableInVenv(layout.VenvDir())
 		probe := exec.CommandContext(t.Context(), python, "-E", "-c",

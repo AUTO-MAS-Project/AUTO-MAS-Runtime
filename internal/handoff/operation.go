@@ -45,11 +45,14 @@ func lockFailure(err error) error {
 type manifest struct {
 	SchemaVersion, HandoffProtocol           int
 	OperationID, Kind, Stage, Status, Writer string
-	Baseline                                 struct{ AppVersion, EnvironmentDigest, SourceCommit string }
-	Candidate                                struct{ VenvDir, StagedSourceDir, CandidateDigest string }
-	Target                                   struct{ AppVersion, TargetSourceCommit string }
-	Backup                                   oparchive.Record
-	FailureEvidence                          struct {
+	Baseline                                 struct{ AppVersion, EnvironmentDigest, SourceCommit, SDKVersion string }
+	Candidate                                struct {
+		VenvDir, StagedSourceDir, CandidateDigest string
+		ReuseActiveVenv                           bool
+	}
+	Target          struct{ AppVersion, TargetSourceCommit, SDKVersion string }
+	Backup          oparchive.Record
+	FailureEvidence struct {
 		ExcludedVersions   map[string][]string
 		T02YanksStatus     string
 		RestoreBeforeQuery bool
@@ -96,7 +99,7 @@ func load(ctx context.Context, l *config.Layout, id string) (manifest, error) {
 	return m, nil
 }
 func manifestPath(l *config.Layout) string {
-	return filepath.Join(l.AppRoot(), "runtime-state", "operations", "active.json")
+	return l.ActiveOperationFile()
 }
 func confirmExit(ctx context.Context, l *config.Layout, m manifest) error {
 	store, err := state.NewStore(ctx, l)
@@ -248,11 +251,21 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	first := m.Kind == "first_run"
 	rollback := action == "recover"
 	rel := "runtime/candidates/" + id + "/"
-	if m.Candidate.VenvDir != rel+"venv" {
+	sourceOnly := m.Candidate.ReuseActiveVenv
+	if sourceOnly {
+		if m.Kind != "same_sdk_hot_update" || m.Candidate.VenvDir != "" || m.Target.SDKVersion == "" ||
+			m.Target.SDKVersion != m.Baseline.SDKVersion || m.Target.AppVersion != m.Baseline.AppVersion ||
+			!digest.MatchString(m.Baseline.EnvironmentDigest) || m.Candidate.CandidateDigest != m.Baseline.EnvironmentDigest {
+			return nil, fail("CANDIDATE_INVALID", false, errors.New("invalid source-only operation"))
+		}
+	} else if m.Candidate.VenvDir != rel+"venv" {
 		return nil, fail("CANDIDATE_INVALID", false, errors.New("unexpected candidate venv path"))
 	}
 	previous := "runtime/previous/" + id + "/"
 	components := []component{{l.VenvDir(), filepath.Join(l.AppRoot(), rel, "venv"), filepath.Join(l.AppRoot(), previous, "venv"), m.Baseline.EnvironmentDigest, m.Candidate.CandidateDigest, false}}
+	if sourceOnly {
+		components = nil
+	}
 	var sourceDir any
 	if m.Kind == "same_sdk_hot_update" || m.Candidate.StagedSourceDir != "" {
 		if m.Candidate.StagedSourceDir != rel+"repo" || !commit.MatchString(m.Target.TargetSourceCommit) || (!first && !commit.MatchString(m.Baseline.SourceCommit)) {
@@ -275,7 +288,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	}
 	sourceActivated := false
 	if !rollback && sourceDir != nil {
-		staged, err := filesystem.InspectManagedDirectory(ctx, l, components[1].candidate)
+		staged, err := filesystem.InspectManagedDirectory(ctx, l, components[len(components)-1].candidate)
 		if err != nil {
 			return nil, fail("CANDIDATE_INVALID", false, err)
 		}
@@ -284,6 +297,36 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	var moves []move
 	unstarted := true
 	var revoked error
+	if sourceOnly {
+		// 活跃环境不参与移动。即使是换入中断续做也必须重读实际摘要和目标提交。
+		marked, err := uv.HasManagedPluginsMarker(l.VenvDir())
+		if err != nil || !marked {
+			return nil, fail("ENVIRONMENT_MISMATCH", false, errors.New("source-only update requires managed plugins"))
+		}
+		actual, err := uv.EnvironmentDigest(ctx, l, l.VenvDir(), m.FailureEvidence.ExcludedVersions)
+		if !rollback && (errors.Is(err, uv.ErrVersionRevoked) || m.FailureEvidence.T02YanksStatus == "yanked") {
+			revoked = uv.ErrVersionRevoked
+			if err != nil {
+				actual, err = uv.EnvironmentDigest(ctx, l, l.VenvDir(), nil)
+			}
+		}
+		if err != nil || actual != m.Baseline.EnvironmentDigest {
+			return nil, fail("ENVIRONMENT_MISMATCH", false, errors.Join(errors.New("source-only environment changed"), err))
+		}
+		if !rollback {
+			if m.FailureEvidence.T02YanksStatus == "" {
+				return nil, fail("YANKS_INCOMPLETE", true, errors.New("missing source-only revocation check"))
+			}
+			target := components[0].candidate
+			if sourceActivated {
+				target = l.RepoDir()
+			}
+			if err := uv.VerifyStagedSource(l, target, m.Target.TargetSourceCommit, m.Target.SDKVersion); err != nil {
+				return nil, fail("CANDIDATE_INVALID", false, err)
+			}
+		}
+		result["environmentDigest"] = actual
+	}
 	for _, c := range components {
 		checkCandidate := func(path string) error {
 			if c.repo {
@@ -300,7 +343,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 				return fail("CANDIDATE_INVALID", false, errors.Join(errors.New("candidate plugins marker missing or invalid"), err))
 			}
 			verified, err := verifyCandidate(ctx, uv.CandidateVerifyRequest{
-				OperationID: id, VenvDir: path, ExpectedDigest: c.newID,
+				OperationID: id, VenvDir: path, ExpectedDigest: c.newID, IncludeEnvironmentDigest: action == "swap",
 				Offline: offline, SourceActivated: sourceActivated,
 			})
 			if err != nil {
@@ -326,6 +369,9 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 				verified.TargetSourceCommit != m.Target.TargetSourceCommit ||
 				verified.StagedSourceDir != m.Candidate.StagedSourceDir {
 				return fail("CANDIDATE_INVALID", false, errors.New("verified candidate does not match operation manifest"))
+			}
+			if verified.EnvironmentDigest != "" {
+				result["environmentDigest"] = verified.EnvironmentDigest
 			}
 			for _, wheel := range verified.Wheels {
 				if err := uv.CheckExcludedVersion(wheel.Package, wheel.Version, m.FailureEvidence.ExcludedVersions); err != nil {
@@ -445,7 +491,11 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	} else {
 		result["nextStage"] = "verifying_boot"
 		if !first {
-			result["preservedPrevious"] = map[string]any{"venvDir": previous + "venv", "sourceDir": sourceDir, "capturedAt": time.Now().UTC()}
+			var previousVenv any
+			if !sourceOnly {
+				previousVenv = previous + "venv"
+			}
+			result["preservedPrevious"] = map[string]any{"venvDir": previousVenv, "sourceDir": sourceDir, "capturedAt": time.Now().UTC()}
 		}
 	}
 	return result, nil
@@ -498,6 +548,23 @@ func settle(ctx context.Context, l *config.Layout, m manifest, auditor filesyste
 		return nil, fail("BUSINESS_NOT_READY", false, errors.New("settle requires a terminal operation"))
 	}
 	paths := []string{filepath.Join(l.AppRoot(), "runtime", "candidates", id)}
+	if m.Status == "rolled_back" {
+		// 回退已将旧副本移回现役。仅清理空目录，意外残留仍保留供诊断。
+		previous := filepath.Join(l.AppRoot(), "runtime", "previous", id)
+		info, err := filesystem.InspectManagedDirectory(ctx, l, previous)
+		if err != nil {
+			return nil, err
+		}
+		if info.Exists {
+			entries, err := os.ReadDir(previous)
+			if err != nil {
+				return nil, err
+			}
+			if len(entries) == 0 {
+				paths = append(paths, previous)
+			}
+		}
+	}
 	if m.Status == "ready" || restored {
 		if restored {
 			if err := checkSourceHead(l.RepoDir(), m.Target.TargetSourceCommit); err != nil {

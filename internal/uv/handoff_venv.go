@@ -57,6 +57,10 @@ func HasManagedPluginsMarker(dir string) (bool, error) {
 
 // EnvironmentDigest verifies a managed venv's interpreter and installed RECORDs without running it.
 func EnvironmentDigest(ctx context.Context, layout *config.Layout, dir string, excluded map[string][]string) (result string, err error) {
+	return environmentDigestWithRecords(ctx, layout, dir, excluded, "")
+}
+
+func environmentDigestWithRecords(ctx context.Context, layout *config.Layout, dir string, excluded map[string][]string, digest string) (result string, err error) {
 	root, err := resolveManagedPath(layout, dir)
 	if err != nil {
 		return "", err
@@ -98,12 +102,15 @@ func EnvironmentDigest(ctx context.Context, layout *config.Layout, dir string, e
 	if version.Major == 0 {
 		return "", errors.New("missing Python version in pyvenv.cfg")
 	}
-	digest, _, mismatches, err := verifyInstalledEnvironment(ctx, root, SolverInput{ExcludedVersions: excluded}, resolvedTarget{pyVer: version}, markerEnvironment{}, nil, true)
-	if err != nil {
-		return "", err
-	}
-	if len(mismatches) != 0 {
-		return "", errors.New(strings.Join(mismatches, "; "))
+	if digest == "" {
+		var mismatches []string
+		digest, _, mismatches, err = verifyInstalledEnvironment(ctx, root, SolverInput{ExcludedVersions: excluded}, resolvedTarget{pyVer: version}, markerEnvironment{}, nil, true, nil)
+		if err != nil {
+			return "", err
+		}
+		if len(mismatches) != 0 {
+			return "", errors.New(strings.Join(mismatches, "; "))
+		}
 	}
 	resolved, err := filepath.EvalSymlinks(python)
 	if err != nil {
