@@ -497,6 +497,17 @@ func setupSourceOnly(t *testing.T) *fixture {
 	return f
 }
 
+func TestHotUpdateSourceOnlyCancelled(t *testing.T) {
+	f := setupSourceOnly(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := verifyReusedEnvironment(ctx, f.l, f.m, false)
+	var failure *Failure
+	if !errors.Is(err, context.Canceled) || errors.As(err, &failure) {
+		t.Fatalf("got %v, want original cancellation", err)
+	}
+}
+
 func TestHotUpdateSourceOnly(t *testing.T) {
 	f := setupSourceOnly(t)
 	f.verifyErr = errors.New("unexpected candidate venv verification")

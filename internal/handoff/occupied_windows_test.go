@@ -1,6 +1,7 @@
 package handoff
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -43,4 +44,17 @@ func TestDirectoryOccupiedAndSettlementRetry(t *testing.T) {
 	if _, e := os.Stat(f.prev); !os.IsNotExist(e) {
 		t.Fatalf("previous still exists: %v", e)
 	}
+}
+
+func TestHotUpdateSourceOnlyOccupied(t *testing.T) {
+	f := setupSourceOnly(t)
+	release := exclusive(t, filepath.Join(f.l.VenvDir(), "pyvenv.cfg"))
+	_, err := f.run(t, "swap")
+	release()
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Code != "DIRECTORY_OCCUPIED" || !failure.Retryable {
+		t.Fatalf("got %v, want retryable DIRECTORY_OCCUPIED", err)
+	}
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
+	f.success(t, "swap")
 }
