@@ -19,7 +19,7 @@ const gitProbePath = "info/refs?service=git-upload-pack"
 // newNetworkRanker 为本次操作创建按实测排序的 PlanFunc 提供者，并把 uv 与 git 两类静态探针目标登记好。
 //
 // 每个源探测完成发一条 network.probe running，一轮排序完成发一条 succeeded；探测本身失败只落操作日志，
-// 不会让操作失败（C16 第 4 条）。返回的 Ranker 只在本进程内有效，缓存也随进程结束。
+// 不会让操作失败（C16 第 4 条）。命中近期测速缓存时不重报事件或实测数据。
 func newNetworkRanker(emitter *protocol.Emitter, opLog *workspaceLogBinding, extraOptions ...mirror.RankerOption) (*mirror.Ranker, error) {
 	catalog, err := mirror.DefaultCatalog()
 	if err != nil {
@@ -136,7 +136,7 @@ func networkProbeDetails(ranker *mirror.Ranker) map[string]any {
 	details := make(map[string]any, len(mirror.AllKinds()))
 	for _, kind := range mirror.AllKinds() {
 		results := ranker.Results(kind)
-		if results == nil {
+		if len(results) == 0 || results[0].Cached {
 			continue
 		}
 		entries := make([]map[string]any, 0, len(results))

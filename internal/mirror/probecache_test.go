@@ -1,10 +1,15 @@
 package mirror
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 )
 
 // cacheTestResults 让吞吐随 plan 位置递增，排序后顺序必然与输入相反，seal 才能区分两者。
@@ -199,4 +204,73 @@ func TestProbeCache_ZeroValueAndDefaults(t *testing.T) {
 		t.Fatal("nil cache Lookup() = hit, want miss")
 	}
 	nilCache.Store(KindGit, plan.Seal(), plan, nil)
+}
+
+// 每次建立独立的 Ranker，只有安装目录和测试时钟共享。
+func TestProbeCache_Shared(t *testing.T) {
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := newFakeProbeClock()
+	prober := &fakeRankerProber{speeds: map[string]int64{"github": 900, "gh-proxy": 500}}
+	completed := 0
+	probe := func(spec PolicySpec, wantCalls int) Plan {
+		t.Helper()
+		r, err := NewRanker(rankerTestCatalog(t),
+			withRankerSourceProber(prober),
+			WithRankerCache(NewSharedProbeCache(layout, clock.Now)),
+			WithRankerRanked(func(Kind, Plan, []ProbeResult) error { completed++; return nil }),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.SetTarget(KindUV, ProbeTarget{Kind: KindUV, Path: "test.zip", WindowBytes: DefaultProbeWindowBytes})
+		plan, err := r.Plan(t.Context(), rankerTestPolicy(t, spec), KindUV)
+		if err != nil || prober.probeCalls() != wantCalls || completed != wantCalls {
+			t.Fatalf("got probes=%d completions=%d err=%v, want %d live probes", prober.probeCalls(), completed, err, wantCalls)
+		}
+		if !plan.Offline() && len(r.Results(KindUV)) != len(plan.Sources()) {
+			t.Fatal("missing relay hints")
+		}
+		return plan
+	}
+	normal := PolicySpec{}
+	first := probe(normal, 1)
+	clock.Advance(4 * time.Minute)
+	if got := probe(normal, 1); got.Seal() != first.Seal() || got.Sources()[0].Key() != "github" {
+		t.Fatalf("got %s, want %s", planKeys(got), planKeys(first))
+	}
+	probe(PolicySpec{Offline: true}, 1)
+	clock.Advance(time.Minute)
+	probe(normal, 2)
+	clock.Advance(-time.Minute)
+	probe(normal, 3)
+	t.Setenv("HTTPS_PROXY", "http://user:private@127.0.0.1:8888")
+	probe(normal, 4)
+	path := filepath.Join(layout.DownloadCacheDir(), "probe-uv.json")
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "private") || strings.Contains(string(data), "://") {
+		t.Fatalf("unexpected cache contents or read error %v", err)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	probe(normal, 5)
+	pinned := PolicySpec{Preferred: map[Kind]string{KindUV: "gh-proxy"}}
+	probe(pinned, 6)
+	if got := probe(pinned, 6); got.Sources()[0].Key() != "gh-proxy" {
+		t.Fatalf("lost preferred source: %s", planKeys(got))
+	}
+	mirrors := PolicySpec{MirrorOnly: true}
+	probe(mirrors, 7)
+	for _, s := range probe(mirrors, 7).Sources() {
+		if s.Official() {
+			t.Fatal("mirror-only plan contains official source")
+		}
+	}
+	prober.speeds = nil
+	probe(normal, 8)
+	probe(normal, 9)
 }

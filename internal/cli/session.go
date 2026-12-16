@@ -8,6 +8,7 @@ import (
 	"runtime"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/logging"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/telemetry"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
@@ -116,7 +117,8 @@ func runOperationSession(
 	}
 	telemetryState.sessionStarted = true
 	// 测速器随会话建立：生产工厂从 holder 取实测顺序；建不出来只降级为目录顺序。
-	if ranker, rankerErr := newNetworkRanker(emitter, deps.opLog); rankerErr == nil {
+	cache := mirror.NewSharedProbeCache(deps.global.layout, deps.options.clock)
+	if ranker, rankerErr := newNetworkRanker(emitter, deps.opLog, mirror.WithRankerCache(cache)); rankerErr == nil {
 		deps.options.ranker.set(ranker)
 	}
 	if err := ctx.Err(); err != nil {

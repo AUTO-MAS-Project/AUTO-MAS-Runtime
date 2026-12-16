@@ -137,7 +137,13 @@ func TestProbeEvents_ShapeAndDetails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultCatalog() error = %v", err)
 	}
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ranker, err := mirror.NewRanker(catalog,
+		mirror.WithRankerCache(mirror.NewSharedProbeCache(layout, nil)),
 		mirror.WithRankerReport(probeProgress(emitter)),
 		mirror.WithRankerRanked(probeRanked(emitter)),
 		mirror.WithRankerProbeFunc(func(_ context.Context, plan mirror.Plan, _ mirror.ProbeTarget, report func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
@@ -192,6 +198,28 @@ func TestProbeEvents_ShapeAndDetails(t *testing.T) {
 	entries, ok := details["git"].([]map[string]any)
 	if !ok || len(entries) != 2 || entries[0]["source"] != "github" || entries[0]["ok"] != true || entries[1]["ok"] != false {
 		t.Fatalf("networkProbe details = %#v", details)
+	}
+	// 第二次命令复用分段提示，但不能把上次的测速当成这次的实时进度。
+	before := stdout.Len()
+	next, err := newNetworkRanker(emitter, nil,
+		mirror.WithRankerCache(mirror.NewSharedProbeCache(layout, nil)),
+		mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+			t.Fatal("unexpected live probe")
+			return nil, nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := next.Plan(t.Context(), policy, mirror.KindGit); err != nil {
+		t.Fatal(err)
+	}
+	hints := next.Results(mirror.KindGit)
+	if len(hints) != 2 || !hints[0].AcceptRanges || hints[0].Source.Key() != "github" {
+		t.Fatalf("unexpected cached hints: %+v", hints)
+	}
+	if stdout.Len() != before || networkProbeDetails(next) != nil {
+		t.Fatal("cache hit was reported as a live probe")
 	}
 	if networkProbeDetails(nil) != nil {
 		t.Fatal("networkProbeDetails(nil) != nil")

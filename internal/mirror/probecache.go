@@ -3,6 +3,8 @@ package mirror
 import (
 	"sync"
 	"time"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 )
 
 // DefaultProbeCacheTTL 是 C16 第 1 条规定的进程内测速结果有效期。
@@ -18,8 +20,9 @@ type cachedRanking struct {
 // ProbeCache 是进程内按 Kind 缓存的实测顺序，供长驻进程复用；过期即未命中。
 // 零值可用（默认时钟与 TTL），并发安全。
 type ProbeCache struct {
-	clock func() time.Time
-	ttl   time.Duration
+	layout *config.Layout
+	clock  func() time.Time
+	ttl    time.Duration
 
 	mu      sync.Mutex // 保护 entries 及其中每一项
 	entries map[Kind]cachedRanking
@@ -34,6 +37,13 @@ func NewProbeCache(clock func() time.Time, ttl time.Duration) *ProbeCache {
 		ttl = DefaultProbeCacheTTL
 	}
 	return &ProbeCache{clock: clock, ttl: ttl}
+}
+
+// NewSharedProbeCache 允许同一安装目录下的短命令复用近期测速结果。
+func NewSharedProbeCache(layout *config.Layout, clock func() time.Time) *ProbeCache {
+	cache := NewProbeCache(clock, DefaultProbeCacheTTL)
+	cache.layout = layout
+	return cache
 }
 
 // Lookup 返回 kind 下以 seal（输入 plan 的 Seal()）登记且未过期的实测顺序副本。
@@ -58,7 +68,13 @@ func (c *ProbeCache) Lookup(kind Kind, seal string) (Plan, []ProbeResult, bool) 
 // Store 登记 kind 的实测顺序，替换同 Kind 的既有项；输入不自洽时静默忽略——
 // 缓存只是加速，写不进去的后果仅是下次重新测速。
 func (c *ProbeCache) Store(kind Kind, seal string, plan Plan, results []ProbeResult) {
-	if c == nil || !kind.Valid() || seal == "" || !validPlan(plan) || plan.kind != kind {
+	if c != nil {
+		c.storeAt(kind, seal, plan, results, c.now())
+	}
+}
+
+func (c *ProbeCache) storeAt(kind Kind, seal string, plan Plan, results []ProbeResult, at time.Time) {
+	if !kind.Valid() || seal == "" || !validPlan(plan) || plan.kind != kind {
 		return
 	}
 	c.mu.Lock()
@@ -70,7 +86,7 @@ func (c *ProbeCache) Store(kind Kind, seal string, plan Plan, results []ProbeRes
 		seal:     seal,
 		plan:     plan,
 		results:  append([]ProbeResult(nil), results...),
-		storedAt: c.now(),
+		storedAt: at,
 	}
 }
 
