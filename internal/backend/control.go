@@ -332,12 +332,14 @@ func (m *ControlMailbox) SetStage(stage protocol.Stage) {
 var _ ControlReceiver = (*ControlMailbox)(nil)
 
 type controlAttempt struct {
-	process ManagedProcess
-	tx      TransactionHandle
-	logger  Logger
-	gate    *streamGate
-	stage   protocol.Stage
-	results <-chan controlResult
+	number      int
+	diagnostics attemptLog
+	process     ManagedProcess
+	tx          TransactionHandle
+	logger      Logger
+	gate        *streamGate
+	stage       protocol.Stage
+	results     <-chan controlResult
 }
 
 type controlResult struct {
@@ -756,7 +758,12 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 		return errors.Join(closeErr, err)
 	}
 	_ = environment
-	attempt, err := s.startControlAttempt(ctx, request, environment, revision, stateSnapshot, false, results)
+	var diagnostics attemptLog
+	if modeForRequest(request) == ModeManaged {
+		diagnostics = startAttemptLog(s.deps.AttemptLogger, request.OperationID)
+		defer diagnostics.finish()
+	}
+	attempt, err := s.startControlAttempt(ctx, request, environment, revision, stateSnapshot, diagnostics, false, results)
 	if err != nil {
 		var interrupted *controlInterruptError
 		if errors.As(err, &interrupted) {
@@ -856,6 +863,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				}
 				return s.finishControlShutdown(ctx, request, attempt, stateSnapshot, command.CommandID)
 			}
+			previousRootPID := attempt.process.PID()
 			cleanup := s.cleanupProcess(context.WithoutCancel(ctx), attempt.process, attempt.tx, attempt.logger)
 			gateFault := attempt.gate.Fault()
 			attempt = nil
@@ -955,7 +963,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				}
 				return s.emitControlFailure(request, stateSnapshot, newError(protocol.CodeBackendRestartFailed, protocol.StageBackendRestart, "后端重启前置检查失败", restartFailureDetails(restartFacts, err), err))
 			}
-			attempt, err = s.startControlAttempt(ctx, restartRequest, environment, revision, stateSnapshot, true, results)
+			attempt, err = s.startControlAttempt(ctx, restartRequest, environment, revision, stateSnapshot, diagnostics, true, results)
 			if err != nil {
 				var interrupted *controlInterruptError
 				if errors.As(err, &interrupted) {
@@ -976,8 +984,9 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				}
 				return s.emitControlFailure(request, stateSnapshot, newError(protocol.CodeBackendRestartFailed, protocol.StageBackendRestart, "后端重启失败", restartFailureDetails(restartFacts, err), err))
 			}
+			attempt.recordReplacement(request, previousRootPID, cleanup.observedRootExitCode)
 			if request.DeferBusinessStart {
-				if err := s.activateAutomaticWork(ctx, request, stateSnapshot, ""); err != nil {
+				if err := s.activateAutomaticWork(ctx, request, stateSnapshot, attempt, ""); err != nil {
 					cleanup := s.cleanupProcess(context.WithoutCancel(ctx), attempt.process, attempt.tx, attempt.logger)
 					return s.emitControlFailure(request, stateSnapshot, cleanup.failure(newError(protocol.CodeBackendRestartFailed, protocol.StageBackendRestart, "重启后无法确认自动业务放行", nil, err)))
 				}
@@ -1005,7 +1014,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 			}
 			switch result.command.Command {
 			case protocol.ControlActivate:
-				if err := s.activateAutomaticWork(ctx, request, stateSnapshot, result.command.CommandID); err != nil {
+				if err := s.activateAutomaticWork(ctx, request, stateSnapshot, attempt, result.command.CommandID); err != nil {
 					if !backendErrorHasCode(err, protocol.CodeOutputWriteFailed) {
 						_, _, details := stateSnapshot.snapshot()
 						details["startupActivation"] = "unknown"
@@ -1323,7 +1332,7 @@ func (s *ManagedSupervisor) removeBackendTransaction(ctx context.Context, tx Tra
 	return mapStateCleanupError(err)
 }
 
-func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Request, environment state.EnvironmentState, revision state.Revision, snapshot *controlState, restarting bool, results <-chan controlResult) (*controlAttempt, error) {
+func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Request, environment state.EnvironmentState, revision state.Revision, snapshot *controlState, diagnostics attemptLog, restarting bool, results <-chan controlResult) (*controlAttempt, error) {
 	if infraErr := controlInfrastructureError(request.Control); infraErr != nil {
 		return nil, newError(protocol.CodeInternalError, protocol.StageBackendSpawn, "stdin 控制通道读取失败", nil, infraErr)
 	}
@@ -1395,7 +1404,11 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 		}
 	}
 	gate := &streamGate{stage: protocol.StageBackendSpawn}
-	attempt := &controlAttempt{tx: tx, logger: logger, gate: gate, stage: protocol.StageBackendSpawn, results: results}
+	number := 1
+	if restarting {
+		number = 2
+	}
+	attempt := &controlAttempt{number: number, diagnostics: diagnostics, tx: tx, logger: logger, gate: gate, stage: protocol.StageBackendSpawn, results: results}
 	if infraErr := controlInfrastructureError(request.Control); infraErr != nil {
 		cleanupErr := errors.Join(
 			s.removeBackendTransaction(ctx, tx),
@@ -1472,6 +1485,9 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 		return nil, errors.Join(newError(protocol.CodeBackendSpawnFailed, protocol.StageBackendSpawn, "后端进程启动失败", nil, err), cleanupErr)
 	}
 	attempt.process = proc
+	if !restarting {
+		attempt.recordLocal(request, "backend_attempt_started", "")
+	}
 	if fault := gate.Fault(); fault != nil {
 		cleanup := s.cleanupProcess(context.WithoutCancel(ctx), proc, tx, logger)
 		failure := withFailureDetailsExtra(fault, logger, proc, cleanup.details)

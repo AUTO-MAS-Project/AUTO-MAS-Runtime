@@ -83,6 +83,13 @@ func NewProductionManagedSupervisor(
 			}
 			return productionLogger{logger: logger}, nil
 		},
+		AttemptLogger: func(logCtx context.Context, operationID string) (Logger, error) {
+			logger, err := logging.New(logCtx, layout, io.Discard, "backend-supervise-attempt", operationID, logging.WithClock(clock))
+			if err != nil {
+				return nil, err
+			}
+			return productionLogger{logger: logger}, nil
+		},
 		Clock:        clock,
 		UVPath:       uvExecutable,
 		PythonPaths:  []string{layout.VenvPythonExecutable(), layout.PythonExecutable()},

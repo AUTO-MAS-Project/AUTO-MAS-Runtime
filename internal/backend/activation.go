@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -142,7 +141,7 @@ func requestStartupActivation(ctx context.Context, port int, method, path string
 		return "", err
 	}
 	if response.StatusCode != http.StatusOK || len(body) > 4096 {
-		return "", fmt.Errorf("backend activation returned status %d", response.StatusCode)
+		return "", newActivationResponseError(method, response.StatusCode, body)
 	}
 	var result struct {
 		StartupActivation string `json:"startupActivation"`
@@ -179,7 +178,7 @@ func (s *ManagedSupervisor) refreshActivationStatus(ctx context.Context, request
 	}
 }
 
-func (s *ManagedSupervisor) activateAutomaticWork(ctx context.Context, request Request, snapshot *controlState, commandID string) error {
+func (s *ManagedSupervisor) activateAutomaticWork(ctx context.Context, request Request, snapshot *controlState, attempt *controlAttempt, commandID string) error {
 	if !request.DeferBusinessStart {
 		return nil
 	}
@@ -201,6 +200,7 @@ func (s *ManagedSupervisor) activateAutomaticWork(ctx context.Context, request R
 			if _, terminal := terminalCommand(request.Control); terminal {
 				return nil
 			}
+			attempt.recordActivationFailure(request, err)
 			return err
 		}
 		details["startupActivation"] = "active"

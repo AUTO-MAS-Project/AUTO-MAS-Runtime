@@ -848,12 +848,23 @@ func failureDetails(logger Logger, proc ManagedProcess, extra map[string]any) ma
 // 区分「根进程仍存活时被强杀」与「根进程已自行退出、只回收残留孤儿」（增补 1 C14），
 // orphans 是后一种情况下终止前快照到的残留成员（不含根进程）；快照失败时 orphansUnknown 为 true。
 type processCleanup struct {
-	details        map[string]any
-	err            error
-	forced         bool
-	rootForced     bool
-	orphans        []process.Info
-	orphansUnknown bool
+	details              map[string]any
+	observedRootExitCode *int
+	err                  error
+	forced               bool
+	rootForced           bool
+	orphans              []process.Info
+	orphansUnknown       bool
+}
+
+func (c *processCleanup) recordRootWait(result process.ExitResult, err error) {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		c.details["exitCode"] = result.ExitCode
+	}
+	// 诊断仅使用完整等待返回的退出码，不把超时的零值或无退出码的 -1 当证据。
+	if err == nil && result.ExitCode >= 0 {
+		c.observedRootExitCode = &result.ExitCode
+	}
 }
 
 func (s *ManagedSupervisor) cleanupProcess(ctx context.Context, proc ManagedProcess, tx TransactionHandle, logger Logger) processCleanup {
@@ -889,9 +900,7 @@ func (s *ManagedSupervisor) cleanupProcess(ctx context.Context, proc ManagedProc
 		}
 		waitEmptyErr = proc.WaitEmpty(cleanupCtx)
 		exitResult, waitErr := proc.Wait(cleanupCtx)
-		if !errors.Is(waitErr, context.DeadlineExceeded) {
-			outcome.details["exitCode"] = exitResult.ExitCode
-		}
+		outcome.recordRootWait(exitResult, waitErr)
 		processErr = errors.Join(processErr, mapCleanupProcessError("wait", withoutExpectedCancellation(waitErr, cleanupCtx.Err() != nil)))
 	default:
 		// 根进程仍存活：这是真正的强制终止，无论树里还有没有别的成员。
@@ -899,9 +908,7 @@ func (s *ManagedSupervisor) cleanupProcess(ctx context.Context, proc ManagedProc
 		processErr = errors.Join(processErr, mapCleanupProcessError("terminate", proc.Terminate(1)))
 		waitEmptyErr = proc.WaitEmpty(cleanupCtx)
 		exitResult, waitErr := proc.Wait(cleanupCtx)
-		if !errors.Is(waitErr, context.DeadlineExceeded) {
-			outcome.details["exitCode"] = exitResult.ExitCode
-		}
+		outcome.recordRootWait(exitResult, waitErr)
 		processErr = errors.Join(processErr, mapCleanupProcessError("wait", withoutExpectedCancellation(waitErr, cleanupCtx.Err() != nil)))
 	}
 	treeConfirmedEmpty := waitEmptyErr == nil
@@ -918,9 +925,7 @@ func (s *ManagedSupervisor) cleanupProcess(ctx context.Context, proc ManagedProc
 		forceEmptyErr := proc.WaitEmpty(forceCtx)
 		treeConfirmedEmpty = forceEmptyErr == nil
 		exitResult, waitErr := proc.Wait(forceCtx)
-		if !errors.Is(waitErr, context.DeadlineExceeded) {
-			outcome.details["exitCode"] = exitResult.ExitCode
-		}
+		outcome.recordRootWait(exitResult, waitErr)
 		forceCancel()
 		outcome.forced = forceEmptyErr == nil
 		// 首次收口因上下文预算触发强杀时属于可恢复事实；真实非上下文

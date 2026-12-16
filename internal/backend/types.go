@@ -81,6 +81,8 @@ type Dependencies struct {
 	Health     HealthChecker
 	Logger     LoggerFactory
 	Clock      func() time.Time
+	// AttemptLogger 为本机尝试诊断打开独立 sink，不能共享进程流日志的锁或句柄。
+	AttemptLogger func(context.Context, string) (Logger, error)
 	// WithStartupTimeout 创建启动工作预算作用域，默认使用 context.WithTimeoutCause。
 	WithStartupTimeout func(context.Context, time.Duration, error) (context.Context, context.CancelFunc)
 	UVPath             string
