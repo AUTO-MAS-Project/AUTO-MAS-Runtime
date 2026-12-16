@@ -57,6 +57,7 @@ var (
 
 // FetchRequest 固定一次 Git 获取操作的目标、镜像计划和目录所有者。
 type FetchRequest struct {
+	ReleaseCommit string
 	Plan          mirror.Plan
 	Target        Target
 	OperationID   string
@@ -469,7 +470,7 @@ func (f *Fetcher) fetchAttempt(
 	defer cancelClone()
 	heartbeat := newCloneHeartbeat(f.emitProgress, f.newTicker, cloneHeartbeatInterval, cancelClone)
 	heartbeat.start()
-	access := repositoryAccess{path: repositoryPath, lease: lease}
+	access := repositoryAccess{path: repositoryPath, lease: lease, pinned: request.ReleaseCommit}
 	cloneErr := f.git.Clone(cloneCtx, access, git.CloneOptions{
 		URL:               attempt.Source.BaseURL(),
 		RemoteName:        "origin",
@@ -836,10 +837,14 @@ func (f *Fetcher) cleanupTemporary(
 		return ErrInvalidFetcher
 	}
 	defer cancel()
-	result, err := f.remover.RemoveTree(cleanupCtx, filesystem.DeleteRequest{
+	return removeTemporaryCheckout(cleanupCtx, f.remover, repositoryPath, request.OperationID, expectedIdentity)
+}
+
+func removeTemporaryCheckout(ctx context.Context, remover treeRemover, repositoryPath, id string, expectedIdentity *filesystem.DirectoryIdentity) error {
+	result, err := remover.RemoveTree(ctx, filesystem.DeleteRequest{
 		Kind:             filesystem.DeleteRepositoryUpdate,
 		Target:           repositoryPath,
-		OperationID:      request.OperationID,
+		OperationID:      id,
 		Reason:           cloneCleanupReason,
 		ExpectedIdentity: expectedIdentity,
 	})
@@ -1260,7 +1265,19 @@ func (c goGitClient) Clone(
 		Storer: diskStore,
 		init:   diskStore.Init,
 	}
-	repository, err := git.CloneContext(ctx, store, files.worktree, &options)
+	var repository *git.Repository
+	if access.pinned == "" {
+		repository, err = git.CloneContext(ctx, store, files.worktree, &options)
+	} else {
+		// 发行分支可继续前移。只取安装收据指定的对象，保留 release 分支和浅克隆形态。
+		if !validCommit(access.pinned) {
+			return ErrInvalidVersion
+		}
+		repository, err = git.Init(store, files.worktree)
+		if err == nil {
+			err = fetchReleaseCommit(ctx, repository, options, access.pinned)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -1294,6 +1311,25 @@ func (c goGitClient) Clone(
 		return fmt.Errorf("sparse checkout repository: %w", err)
 	}
 	return ctx.Err()
+}
+
+func fetchReleaseCommit(ctx context.Context, repo *git.Repository, opts git.CloneOptions, sha string) error {
+	remote, err := repo.CreateRemote(&gitcfg.RemoteConfig{Name: opts.RemoteName, URLs: []string{opts.URL}})
+	if err != nil {
+		return err
+	}
+	err = remote.FetchContext(ctx, &git.FetchOptions{Depth: 1, Tags: git.NoTags, Progress: opts.Progress, CABundle: opts.CABundle, RefSpecs: []gitcfg.RefSpec{gitcfg.RefSpec(sha + ":" + opts.ReferenceName.String())}})
+	if err != nil {
+		return err
+	}
+	if err = repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, opts.ReferenceName)); err != nil {
+		return err
+	}
+	head, err := repo.Head()
+	if err != nil || head.Hash().String() != sha {
+		return errors.New("release commit not fetched")
+	}
+	return nil
 }
 
 var _ gitClient = goGitClient{}

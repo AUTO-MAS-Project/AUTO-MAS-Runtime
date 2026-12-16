@@ -73,6 +73,7 @@ func workspaceCheckCommand(deps *deps) *cobra.Command {
 
 // workspaceStageCommand 注册允许后端继续运行的后台仓库准备。
 func workspaceStageCommand(deps *deps) *cobra.Command {
+	var id, commit string
 	command := &cobra.Command{
 		Use:   "stage",
 		Short: "后台准备后端仓库更新",
@@ -103,8 +104,15 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 					}
 					binding := &workspaceLogBinding{}
 					control := workspaceControlFromContext(ctx)
+					operationID := emitter.OperationID()
+					if cmd.Flags().Changed("operation-id") || cmd.Flags().Changed("release-commit") {
+						if !protocol.ValidOperationID(id) || !releaseCommitPattern.MatchString(commit) {
+							return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: protocol.StageWorkspaceClone, message: "暂存发行源码需要有效的操作号与提交"}
+						}
+						operationID = id
+					}
 					result, err := stager.Stage(ctx, gitrepo.StageRequest{
-						Target: target, Policy: deps.global.mirrorPolicy, OperationID: emitter.OperationID(),
+						Target: target, Policy: deps.global.mirrorPolicy, OperationID: operationID, ReleaseCommit: commit,
 						PID: uint32(os.Getpid()), Emitter: emitter,
 						LoggerFactory: func(loggerContext context.Context, command string, operationID string) (gitrepo.OperationLogger, error) {
 							logger, loggerErr := deps.options.workspaceLoggerFactory(loggerContext, deps.global.layout, deps.io.Err, command, operationID, deps.options.clock)
@@ -136,6 +144,8 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 			return nil
 		},
 	}
+	command.Flags().StringVar(&id, "operation-id", "", "候选操作编号")
+	command.Flags().StringVar(&commit, "release-commit", "", "固定候选发行提交")
 	command.Flags().StringArray("version", nil, "目标版本（例如 v5.4.0-beta.1）")
 	return command
 }
@@ -161,6 +171,7 @@ func workspaceSyncCommand(deps *deps) *cobra.Command {
 		},
 	}
 	command.Flags().StringArray("version", nil, "目标版本（例如 v5.4.0-beta.1）")
+	command.Flags().String("release-commit", "", "安装包绑定的发行源码提交")
 	return command
 }
 
@@ -215,12 +226,14 @@ func runWorkspaceSync(
 		controlDone <- readErr
 	}()
 	binding := &workspaceLogBinding{}
+	pinned, _ := command.Flags().GetString("release-commit")
 	request := gitrepo.SyncRequest{
-		Target:      target,
-		Policy:      deps.global.mirrorPolicy,
-		OperationID: emitter.OperationID(),
-		PID:         uint32(os.Getpid()),
-		Emitter:     trackedEmitter,
+		ReleaseCommit: pinned,
+		Target:        target,
+		Policy:        deps.global.mirrorPolicy,
+		OperationID:   emitter.OperationID(),
+		PID:           uint32(os.Getpid()),
+		Emitter:       trackedEmitter,
 		LoggerFactory: func(
 			loggerContext context.Context,
 			command string,

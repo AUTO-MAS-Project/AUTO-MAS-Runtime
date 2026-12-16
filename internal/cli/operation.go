@@ -3,8 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
+	"io"
 	"runtime"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/handoff"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
@@ -23,7 +25,32 @@ func operationGroup(deps *deps) *cobra.Command {
 	var id, root string
 	group.PersistentFlags().StringVar(&id, "operation-id", "", "当前 Electron 操作编号")
 	group.PersistentFlags().StringVar(&root, "data-root", "", "用户数据根目录（默认应用根）")
-	for _, action := range []string{"baseline-digest", "verify-takeover", "backup-quiescent", "swap", "recover", "settle"} {
+	group.AddCommand(&cobra.Command{Use: "lease", Args: cobra.NoArgs, Short: "在宿主保持输入管道期间独占交接文件", Run: func(cmd *cobra.Command, args []string) {
+		deps.exitCode = runOperationWithCapabilities(deps.ctx, deps, commandPath(cmd), protocol.StageWorkspaceVerify, operationCapabilities(), func(ctx context.Context, emitter *protocol.Emitter) (sessionSuccess, error) {
+			layout := deps.global.layout
+			dir := layout.OperationsDir()
+			parent, err := filesystem.EnsureManagedDirectory(ctx, layout, dir)
+			if err != nil {
+				return sessionSuccess{}, err
+			}
+			lock, err := openOperationLock(layout.OperationLockFile())
+			closeErr := parent.Close()
+			if err != nil {
+				return sessionSuccess{}, &commandError{code: protocol.CodeMutationInProgress, stage: protocol.StageWorkspaceVerify, message: "无法独占交接锁，请退出其他启动进程后重试", cause: err}
+			}
+			defer lock.Close()
+			if closeErr != nil {
+				return sessionSuccess{}, closeErr
+			}
+			if err := emitter.EmitState(protocol.StateEvent{Stage: protocol.StageWorkspaceVerify, Status: protocol.StateRunning, Message: "已获取交接锁", Details: map[string]any{"locked": true}}); err != nil {
+				return sessionSuccess{}, err
+			}
+			// 宿主崩溃也会关闭匿名管道。文件本身无需删除。
+			err = waitForOperationOwner(ctx, deps.io.In)
+			return sessionSuccess{message: "已释放交接锁"}, err
+		})
+	}})
+	for _, action := range []string{"baseline-digest", "verify-takeover", "backup-quiescent", "swap", "recover", "settle", "discard-candidate"} {
 		cmd := &cobra.Command{Use: action, Args: cobra.NoArgs, Short: "执行 " + action, RunE: func(cmd *cobra.Command, _ []string) error {
 			if protocol.ValidOperationID(id) {
 				deps.handoffID = id
@@ -32,7 +59,7 @@ func operationGroup(deps *deps) *cobra.Command {
 			switch action {
 			case "baseline-digest", "verify-takeover", "backup-quiescent":
 				stage = protocol.StageWorkspaceVerify
-			case "settle":
+			case "settle", "discard-candidate":
 				stage = protocol.StageWorkspaceCleanup
 			}
 			deps.exitCode = runOperationWithStdinCancel(deps.ctx, deps, commandPath(cmd), stage, append(operationCapabilities(), string(protocol.CapabilityStdinCancel)), func(ctx context.Context, _ *protocol.Emitter) (sessionSuccess, error) {
@@ -91,4 +118,18 @@ func operationGroup(deps *deps) *cobra.Command {
 		group.AddCommand(cmd)
 	}
 	return group
+}
+
+func waitForOperationOwner(ctx context.Context, in io.Reader) error {
+	done := make(chan error, 1)
+	go func() { _, err := io.Copy(io.Discard, in); done <- err }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		if closer, ok := in.(io.Closer); ok {
+			_ = closer.Close()
+		}
+		return ctx.Err()
+	}
 }

@@ -292,6 +292,46 @@ func TestFirstRunExemptionRequiresEmptyUserData(t *testing.T) {
 	}
 }
 
+func TestStartupDirectUpgradeAndCandidateDiscard(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "full_upgrade"
+	f.m.ProcessHandoff.OldBackend = nil
+	f.m.Stage = "backing_up"
+	f.success(t, "backup-quiescent")
+	f.m.Status = "needs_repair"
+	staged := filepath.Join(filepath.Dir(f.cand), "repo", "tracked")
+	put(t, staged, "keep")
+	f.success(t, "discard-candidate")
+	checkText(t, staged, "keep")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+	if _, err := os.Stat(f.cand); !os.IsNotExist(err) {
+		t.Fatalf("candidate remained: %v", err)
+	}
+	f.m.Stage = "swapping"
+	_, err := f.run(t, "discard-candidate")
+	requireCode(t, err, "INVALID_STAGE")
+}
+
+func TestRevocationBeforeAnyMoveCanReplan(t *testing.T) {
+	f := setup(t)
+	f.m.FailureEvidence.ExcludedVersions = map[string][]string{"pkg": {"1"}}
+	_, err := f.run(t, "swap")
+	requireCode(t, err, "VERSION_REVOKED")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+}
+
+func TestRevokedDuringInterruptedSwap(t *testing.T) {
+	f := setup(t)
+	f.success(t, "swap")
+	f.m.FailureEvidence.ExcludedVersions = map[string][]string{"pkg": {"1"}}
+	for range 2 {
+		_, err := f.run(t, "swap")
+		requireCode(t, err, "VERSION_REVOKED")
+		checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+		checkText(t, filepath.Join(f.cand, "version"), "new")
+	}
+}
+
 func TestIdleLockWithoutProcessProof(t *testing.T) {
 	f := setup(t)
 	f.m.ProcessHandoff.OldBackend.PID = uint32(os.Getpid())
@@ -392,5 +432,128 @@ func TestMutationLockConflictPreservesProtocolCode(t *testing.T) {
 		if !errors.As(err, &failure) || failure.Code != string(protocol.CodeMutationInProgress) || !failure.Retryable {
 			t.Fatalf("%s: got %v, want retryable %s", act, err, protocol.CodeMutationInProgress)
 		}
+	}
+}
+
+func TestSettleRolledBackRemovesOnlyEmptyPrevious(t *testing.T) {
+	for _, nonempty := range []bool{true, false} {
+		f := setup(t)
+		f.m.Stage = "completed"
+		f.m.Status = "rolled_back"
+		dir := filepath.Dir(f.prev)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if nonempty {
+			put(t, filepath.Join(dir, "retained"), "old")
+		}
+		f.success(t, "settle")
+		if nonempty {
+			checkText(t, filepath.Join(dir, "retained"), "old")
+		} else if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("empty previous left: %v", err)
+		}
+	}
+}
+
+func setupSourceOnly(t *testing.T) *fixture {
+	t.Helper()
+	f := setup(t)
+	f.m.Kind = "same_sdk_hot_update"
+	f.m.Target.AppVersion = f.m.Baseline.AppVersion
+	f.m.Target.SDKVersion = "5.10.0b2"
+	f.m.Baseline.SDKVersion = f.m.Target.SDKVersion
+	f.m.Candidate.ReuseActiveVenv = true
+	f.m.Candidate.VenvDir = ""
+	f.m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
+	f.m.FailureEvidence.T02YanksStatus = "ok"
+	put(t, filepath.Join(f.l.VenvDir(), uv.ManagedPluginsMarker), "")
+	var err error
+	f.m.Baseline.EnvironmentDigest, err = uv.EnvironmentDigest(t.Context(), f.l, f.l.VenvDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.Candidate.CandidateDigest = f.m.Baseline.EnvironmentDigest
+	dir := filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir)
+	initRepo(t, dir, "target")
+	const name = "plugins/auto_mas_core/pyproject.toml"
+	put(t, filepath.Join(dir, name), "[project]\nname='auto-mas-core'\nversion='5.10.0b2'\n")
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tree.Add(name); err != nil {
+		t.Fatal(err)
+	}
+	sha, err := tree.Commit("core", &git.CommitOptions{Author: &object.Signature{Name: "test", Email: "test@test.local", When: time.Now()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.Target.TargetSourceCommit = sha.String()
+	return f
+}
+
+func TestHotUpdateSourceOnlyCancelled(t *testing.T) {
+	f := setupSourceOnly(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := verifyReusedEnvironment(ctx, f.l, f.m, false)
+	var failure *Failure
+	if !errors.Is(err, context.Canceled) || errors.As(err, &failure) {
+		t.Fatalf("got %v, want original cancellation", err)
+	}
+}
+
+func TestHotUpdateSourceOnly(t *testing.T) {
+	f := setupSourceOnly(t)
+	f.verifyErr = errors.New("unexpected candidate venv verification")
+	before, err := os.Stat(f.l.VenvDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		r := f.success(t, "swap")
+		if r["environmentDigest"] != f.m.Baseline.EnvironmentDigest || r["preservedPrevious"].(map[string]any)["venvDir"] != nil {
+			t.Fatal(r)
+		}
+		checkText(t, filepath.Join(f.l.RepoDir(), "file"), "target")
+	}
+	f.m.Stage = "rolling_back"
+	f.m.Backup.RestoreRequiredBeforeConfigLoad = true
+	f.m.FailureEvidence.RestoreBeforeQuery = true
+	put(t, filepath.Join(f.data, "config", "file"), "changed")
+	r := f.success(t, "recover")
+	if r["dataRestored"] != true || r["skippedCommit"] != f.m.Target.TargetSourceCommit {
+		t.Fatal(r)
+	}
+	checkText(t, filepath.Join(f.data, "config", "file"), "config")
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
+	after, err := os.Stat(f.l.VenvDir())
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("source-only update replaced active environment")
+	}
+}
+
+func TestHotUpdateSourceOnlyRejectsDrift(t *testing.T) {
+	for _, key := range []string{"venv", "sdk", "yanks"} {
+		t.Run(key, func(t *testing.T) {
+			f := setupSourceOnly(t)
+			switch key {
+			case "venv":
+				put(t, filepath.Join(f.l.VenvDir(), "pyvenv.cfg"), "version = 3.12.12\n")
+			case "sdk":
+				f.m.Target.SDKVersion = "5.10.0b3"
+			case "yanks":
+				f.m.FailureEvidence.T02YanksStatus = "yanked"
+			}
+			if _, err := f.run(t, "swap"); err == nil {
+				t.Fatal("accepted drift")
+			}
+			checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
+		})
 	}
 }

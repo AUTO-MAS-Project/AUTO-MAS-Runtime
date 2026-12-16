@@ -13,6 +13,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol/contracttest"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
@@ -110,6 +111,12 @@ func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
 			}, nil
 		},
 		prepareFn: func(_ context.Context, req uv.CandidatePrepareRequest) (uv.CandidatePrepareResult, error) {
+			if req.Progress == nil || req.RelayLog == nil {
+				return uv.CandidatePrepareResult{}, errors.New("missing relay callbacks")
+			}
+			if err := req.Progress(relay.Progress{Item: "test.whl", Source: "aliyun", Received: 20, Total: 100}); err != nil {
+				return uv.CandidatePrepareResult{}, err
+			}
 			return uv.CandidatePrepareResult{
 				OperationID:        req.OperationID,
 				VenvDir:            "runtime/candidates/" + opID + "/venv",
@@ -187,6 +194,17 @@ func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
 		}
 		if !foundCap {
 			t.Fatalf("%s hello.capabilities = %v, want %s", tc.name, caps, protocol.CapabilityCandidateSolveV1)
+		}
+		if tc.wantStage == "candidate.prepare" {
+			found := false
+			for _, event := range events {
+				if eventString(event, "stage") == tc.wantStage && eventString(event, "item") == "test.whl" && eventString(event, "source") == "aliyun" {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("missing candidate download progress: %s", stdout.String())
+			}
 		}
 		last := events[len(events)-1]
 		if got := eventString(last, "stage"); got != tc.wantStage {

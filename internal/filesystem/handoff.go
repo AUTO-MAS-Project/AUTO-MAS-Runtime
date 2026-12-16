@@ -50,6 +50,11 @@ func (o *Operator) handoffPaths(r RenameRequest) (string, string, error) {
 	if !protocol.ValidOperationID(r.OperationID) {
 		return "", "", ErrInvalidArgument
 	}
+	src, srcErr := o.layout.RepoUpdateDir(r.OperationID)
+	dst, dstErr := o.layout.CandidateRepoDir(r.OperationID)
+	if srcErr == nil && dstErr == nil && r.Source == src && r.Destination == dst {
+		return src, dst, nil
+	}
 	for _, component := range []struct{ name, active string }{{"venv", o.layout.VenvDir()}, {"repo", o.layout.RepoDir()}} {
 		for _, area := range []string{"previous", "candidates"} {
 			side := filepath.Join(o.layout.AppRoot(), "runtime", area, r.OperationID, component.name)

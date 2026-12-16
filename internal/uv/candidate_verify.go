@@ -16,12 +16,16 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/BurntSushi/toml"
 	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
@@ -31,16 +35,19 @@ import (
 // VenvDir 为空时默认核验 CandidateVenvDir(OperationID)；非空时允许 T08 在换入后二次接管时
 // 指定受管现役 VenvDir，复用同一套只读校验与 candidateDigest。
 type CandidateVerifyRequest struct {
-	OperationID     string
-	VenvDir         string
-	ExpectedDigest  string
-	Offline         bool
-	SourceActivated bool
-	Line            LineFunc
+	IncludeEnvironmentDigest bool
+	LockOnly                 bool
+	OperationID              string
+	VenvDir                  string
+	ExpectedDigest           string
+	Offline                  bool
+	SourceActivated          bool
+	Line                     LineFunc
 }
 
 // CandidateVerifyResult 保存独立候选核验通过后的稳定摘要。
 type CandidateVerifyResult struct {
+	EnvironmentDigest  string
 	OperationID        string
 	Verified           bool
 	LockSHA256         string
@@ -69,11 +76,19 @@ func (s *CandidateService) Verify(
 	if err != nil {
 		return CandidateVerifyResult{}, newError(protocol.CodeInvalidArgument, protocol.StageCandidateVerify, "待核验的虚拟环境路径无效或超出受管范围", map[string]any{"operationId": request.OperationID, "field": "venvDir"}, err)
 	}
-	plan, mismatches, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidateVerify, request.Offline, false, request.SourceActivated)
+	plan, mismatches, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidateVerify, request.Offline, request.LockOnly, request.SourceActivated)
 	if err != nil {
 		return CandidateVerifyResult{}, err
 	}
-	candidateDigest, distCount, venvMismatches, err := s.verifyPreparedVenv(ctx, venvDir, plan, request.ExpectedDigest, request.Line)
+	if request.LockOnly {
+		return CandidateVerifyResult{OperationID: request.OperationID, LockSHA256: plan.lockSHA, Wheels: plan.lockedWheels}, nil
+	}
+	var baselineRecords string
+	var baselineOut *string
+	if request.IncludeEnvironmentDigest {
+		baselineOut = &baselineRecords
+	}
+	candidateDigest, distCount, venvMismatches, err := s.verifyPreparedVenv(ctx, venvDir, plan, request.ExpectedDigest, request.Line, baselineOut)
 	if err != nil {
 		return CandidateVerifyResult{}, err
 	}
@@ -88,7 +103,15 @@ func (s *CandidateService) Verify(
 		)
 	}
 
+	var environmentDigest string
+	if baselineOut != nil {
+		environmentDigest, err = environmentDigestWithRecords(ctx, s.layout, venvDir, nil, baselineRecords)
+		if err != nil {
+			return CandidateVerifyResult{}, err
+		}
+	}
 	return CandidateVerifyResult{
+		EnvironmentDigest:  environmentDigest,
 		OperationID:        request.OperationID,
 		Verified:           true,
 		LockSHA256:         plan.lockSHA,
@@ -165,7 +188,7 @@ func (s *CandidateService) loadCandidateArtifacts(
 			// The manifest still identifies the original staging path after the rename.
 			sourceDir = s.layout.RepoDir()
 		}
-		if err := verifyStagedSource(s.layout, sourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
+		if err := VerifyStagedSource(s.layout, sourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
 			if failFast {
 				return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "暂存源码提交或 SDK 与目标不一致，拒绝准备候选", map[string]any{"operationId": operationID}, err)
 			}
@@ -190,6 +213,7 @@ func (s *CandidateService) verifyPreparedVenv(
 	plan validatedCandidatePlan,
 	expectedDigest string,
 	line LineFunc,
+	baselineOut *string,
 ) (string, int, []string, error) {
 	var mismatches []string
 	probedEnv, err := s.verifyCandidateInterpreter(ctx, venvDir, plan.input.Target.PythonVersion, plan.target, line)
@@ -200,7 +224,7 @@ func (s *CandidateService) verifyPreparedVenv(
 		mismatches = append(mismatches, fmt.Sprintf("candidate interpreter check failed: %v", err))
 	}
 	markerEnv := strictTargetMarkerEnvironment(plan.target, probedEnv)
-	recordDigest, distCount, installMismatches, err := verifyInstalledEnvironment(ctx, venvDir, plan.input, plan.target, markerEnv, plan.lockedWheels, false)
+	recordDigest, distCount, installMismatches, err := verifyInstalledEnvironment(ctx, venvDir, plan.input, plan.target, markerEnv, plan.lockedWheels, false, baselineOut)
 	if err != nil {
 		return "", 0, nil, err
 	}
@@ -422,7 +446,8 @@ func parseCoreVersionPy(raw []byte) (string, error) {
 	return found, nil
 }
 
-func verifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expectedSDK string) error {
+// VerifyStagedSource 核对暂存源码的指定提交和 Core 版本材料。
+func VerifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expectedSDK string) error {
 	resolved, err := resolveManagedPath(layout, stagedDir)
 	if err != nil {
 		return err
@@ -442,14 +467,69 @@ func verifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expect
 	if !strings.EqualFold(head.Hash().String(), strings.TrimSpace(expectedCommit)) {
 		return fmt.Errorf("staged source commit %q mismatches target %q", head.Hash().String(), expectedCommit)
 	}
-	versionPath := filepath.Join(resolved, "plugins", "auto_mas_core", "src", "auto_mas_core", "_version.py")
-	raw, err := readManagedRegularFile(versionPath, maxPyProjectFileBytes)
+	commit, err := repo.CommitObject(head.Hash())
 	if err != nil {
-		return fmt.Errorf("read staged source auto_mas_core/_version.py: %w", err)
+		return fmt.Errorf("read staged source commit: %w", err)
 	}
-	actualSDK, err := parseCoreVersionPy(raw)
+	tree, err := commit.Tree()
 	if err != nil {
-		return fmt.Errorf("parse staged source auto_mas_core/_version.py: %w", err)
+		return fmt.Errorf("read staged source tree: %w", err)
+	}
+	// 换入和后端启动使用暂存工作树，版本材料必须与 HEAD 中登记的普通文件一致。
+	read := func(name string) ([]byte, error) {
+		entry, err := tree.FindEntry(name)
+		if err != nil {
+			return nil, fmt.Errorf("find staged source %s: %w", name, err)
+		}
+		if entry.Mode != filemode.Regular && entry.Mode != filemode.Executable {
+			return nil, fmt.Errorf("staged source %s is not a tracked regular file", name)
+		}
+		raw, err := readManagedRegularFile(filepath.Join(resolved, filepath.FromSlash(name)), maxPyProjectFileBytes)
+		if err != nil {
+			return nil, fmt.Errorf("read staged source %s: %w", name, err)
+		}
+		if plumbing.ComputeHash(plumbing.BlobObject, raw) != entry.Hash {
+			return nil, fmt.Errorf("staged source %s differs from target commit", name)
+		}
+		return raw, nil
+	}
+	raw, err := read("plugins/auto_mas_core/pyproject.toml")
+	if err != nil {
+		return err
+	}
+	var sdkProject struct {
+		Project struct {
+			Version *string
+			Dynamic []string
+		}
+		Tool struct {
+			Setuptools struct {
+				Dynamic struct {
+					Version struct{ Attr string }
+				}
+			}
+		}
+	}
+	if _, err := toml.Decode(string(raw), &sdkProject); err != nil {
+		return fmt.Errorf("parse staged SDK pyproject.toml: %w", err)
+	}
+	var actualSDK string
+	dynamicVersion := slices.Contains(sdkProject.Project.Dynamic, "version")
+	switch {
+	case sdkProject.Project.Version != nil && !dynamicVersion:
+		actualSDK = *sdkProject.Project.Version
+	case sdkProject.Project.Version == nil && dynamicVersion &&
+		sdkProject.Tool.Setuptools.Dynamic.Version.Attr == "auto_mas_core._version.__version__":
+		raw, err := read("plugins/auto_mas_core/src/auto_mas_core/_version.py")
+		if err != nil {
+			return err
+		}
+		actualSDK, err = parseCoreVersionPy(raw)
+		if err != nil {
+			return err
+		}
+	default:
+		return errors.New("missing or unsupported staged SDK version declaration")
 	}
 	if !samePEP440Version(actualSDK, expectedSDK) {
 		return fmt.Errorf("staged source sdk %q mismatches target %q", actualSDK, expectedSDK)
@@ -501,7 +581,7 @@ func sameManagedPath(left, right string) bool {
 	return a == b
 }
 
-func verifyInstalledEnvironment(ctx context.Context, venvDir string, input SolverInput, target resolvedTarget, markerEnv markerEnvironment, locked []LockedWheelRecord, baseline bool) (string, int, []string, error) {
+func verifyInstalledEnvironment(ctx context.Context, venvDir string, input SolverInput, target resolvedTarget, markerEnv markerEnvironment, locked []LockedWheelRecord, baseline bool, baselineOut *string) (string, int, []string, error) {
 	pyVer, goos, goarch := target.pyVer, target.goos, target.goarch
 	sitePackages := filepath.Join(venvDir, "Lib", "site-packages")
 	if runtime.GOOS != "windows" {
@@ -562,7 +642,7 @@ func verifyInstalledEnvironment(ctx context.Context, venvDir string, input Solve
 	}
 	lockedSet := make(map[string]struct{}, len(locked))
 	recordedTopFiles := make(map[string]struct{})
-	var digestLines []string
+	var digestLines, metadataLines []string
 	for _, wheel := range locked {
 		if ctx.Err() != nil {
 			return "", 0, nil, ctx.Err()
@@ -576,14 +656,16 @@ func verifyInstalledEnvironment(ctx context.Context, venvDir string, input Solve
 		if dist.version != wheel.Version && !samePEP440Version(dist.version, wheel.Version) {
 			mismatches = append(mismatches, fmt.Sprintf("installed %s version %q mismatches locked %q", wheel.Package, dist.version, wheel.Version))
 		}
-		if baseline {
+		if baseline || baselineOut != nil {
 			for _, name := range []string{"METADATA", "RECORD"} {
 				hash, _, err := hashFileBase64URL(filepath.Join(dist.dirPath, name))
 				if err != nil {
 					mismatches = append(mismatches, err.Error())
 				}
-				digestLines = append(digestLines, fmt.Sprintf("%s|%s|%s", wheel.Package, name, hash))
+				metadataLines = append(metadataLines, fmt.Sprintf("%s|%s|%s", wheel.Package, name, hash))
 			}
+		}
+		if baseline {
 			if err := CheckExcludedVersion(wheel.Package, dist.version, input.ExcludedVersions); err != nil {
 				return "", 0, nil, err
 			}
@@ -593,7 +675,7 @@ func verifyInstalledEnvironment(ctx context.Context, venvDir string, input Solve
 		if _, pinned := pinnedSDK[wheel.Package]; pinned && !requiresExactSDK(dist.requiresDist, input.Target.SDKVersion, markerEnv) {
 			mismatches = append(mismatches, fmt.Sprintf("package %s METADATA does not pin %s==%s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
 		}
-		lines, topFiles, recErrs := verifyDistRecord(venvDir, sitePackages, dist.dirName, filepath.Join(dist.dirPath, "RECORD"))
+		lines, topFiles, recErrs := verifyDistRecord(ctx, venvDir, sitePackages, dist.dirName, filepath.Join(dist.dirPath, "RECORD"))
 		mismatches = append(mismatches, recErrs...)
 		for _, top := range topFiles {
 			recordedTopFiles[top] = struct{}{}
@@ -649,12 +731,23 @@ func verifyInstalledEnvironment(ctx context.Context, venvDir string, input Solve
 		mismatches = append(mismatches, fmt.Sprintf("unexpected unrecorded site-packages startup file %q", entry.Name()))
 	}
 
+	// 两种摘要共享 RECORD 文件哈希。候选摘要的历史口径不包含 METADATA/RECORD 的附加行。
+	if baselineOut != nil {
+		*baselineOut = hashRecordLines(append(slices.Clone(digestLines), metadataLines...))
+	}
+	if baseline {
+		digestLines = append(digestLines, metadataLines...)
+	}
+	return hashRecordLines(digestLines), len(installed), mismatches, ctx.Err()
+}
+
+func hashRecordLines(digestLines []string) string {
 	sort.Strings(digestLines)
 	h := sha256.New()
 	for _, line := range digestLines {
 		_, _ = io.WriteString(h, line+"\n")
 	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), len(installed), mismatches, ctx.Err()
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 func parseDistMetadata(path string) (name, version string, requiresDist []string, err error) {
@@ -917,7 +1010,7 @@ func markerAppliesUnconditionallyToTarget(marker string, env markerEnvironment) 
 	return err == nil && reachable
 }
 
-func verifyDistRecord(venvDir, sitePackages, distInfoDirName, recordPath string) ([]string, []string, []string) {
+func verifyDistRecord(ctx context.Context, venvDir, sitePackages, distInfoDirName, recordPath string) ([]string, []string, []string) {
 	info, err := os.Lstat(recordPath)
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, nil, []string{fmt.Sprintf("%s/RECORD is not a regular file", distInfoDirName)}
@@ -933,55 +1026,97 @@ func verifyDistRecord(venvDir, sitePackages, distInfoDirName, recordPath string)
 	if err != nil || len(rows) == 0 {
 		return nil, nil, []string{fmt.Sprintf("invalid or empty %s/RECORD", distInfoDirName)}
 	}
-	var digestLines, topFiles, mismatches []string
 	venvClean := filepath.Clean(venvDir)
 	resolvedRoot, err := filepath.EvalSymlinks(venvClean)
 	if err != nil {
 		return nil, nil, []string{err.Error()}
 	}
 	recordSelf := filepath.ToSlash(filepath.Join(distInfoDirName, "RECORD"))
-	for i, row := range rows {
-		rawRel := strings.TrimSpace(row[0])
-		relSlash := filepath.ToSlash(rawRel)
-		if relSlash == "" || strings.HasPrefix(relSlash, "/") || strings.Contains(relSlash, "\x00") || filepath.IsAbs(rawRel) || filepath.VolumeName(rawRel) != "" {
-			mismatches = append(mismatches, fmt.Sprintf("%s/RECORD row %d invalid path %q", distInfoDirName, i+1, row[0]))
-			continue
-		}
-		// PEP 376 允许 console_scripts 等条目以相对上级路径落在 venv/Scripts 或 venv/bin，
-		// 解析后的真实落点必须严格位于候选 venv 内，严禁逃逸。
-		target := filepath.Clean(filepath.Join(sitePackages, filepath.FromSlash(relSlash)))
-		venvRel, relErr := filepath.Rel(venvClean, target)
-		if relErr != nil || venvRel == "." || venvRel == ".." || strings.HasPrefix(venvRel, ".."+string(os.PathSeparator)) || filepath.IsAbs(venvRel) {
-			mismatches = append(mismatches, fmt.Sprintf("%s/RECORD row %d path escapes candidate venv %q", distInfoDirName, i+1, row[0]))
-			continue
-		}
-		if strings.EqualFold(relSlash, recordSelf) || strings.HasSuffix(strings.ToLower(relSlash), ".pyc") {
-			continue
-		}
-		wantHash, ok := strings.CutPrefix(strings.TrimSpace(row[1]), "sha256=")
-		wantSize, sizeErr := strconv.ParseInt(strings.TrimSpace(row[2]), 10, 64)
-		if !ok || wantHash == "" || sizeErr != nil || wantSize < 0 {
-			mismatches = append(mismatches, fmt.Sprintf("%s/RECORD entry %q missing valid sha256/size", distInfoDirName, relSlash))
-			continue
-		}
-		resolved, resolveErr := filepath.EvalSymlinks(target)
-		info, err := os.Lstat(target)
-		if resolveErr != nil || !sameManagedPath(resolved, filepath.Join(resolvedRoot, venvRel)) ||
-			err != nil || !info.Mode().IsRegular() {
-			mismatches = append(mismatches, fmt.Sprintf("installed file %q missing or not regular", relSlash))
-			continue
-		}
-		gotHash, gotSize, err := hashFileBase64URL(target)
-		if err != nil || gotSize != wantSize || gotHash != wantHash {
-			mismatches = append(mismatches, fmt.Sprintf("installed file %q integrity mismatch", relSlash))
-			continue
-		}
-		if siteRel, err := filepath.Rel(filepath.Clean(sitePackages), target); err == nil && !strings.ContainsRune(filepath.ToSlash(siteRel), '/') && siteRel != "." && siteRel != ".." {
-			topFiles = append(topFiles, strings.ToLower(siteRel))
-		}
-		digestLines = append(digestLines, fmt.Sprintf("%s|%s|%d", filepath.ToSlash(venvRel), gotHash, gotSize))
+	// 连续分片保留 RECORD 诊断顺序。每个工作协程最多持有一个已解析的父目录句柄。
+	type part struct{ lines, top, errors []string }
+	workers := min(runtime.GOMAXPROCS(0), 8, 1+len(rows)/32)
+	parts := make([]part, workers)
+	var wg sync.WaitGroup
+	for k := range workers {
+		wg.Go(func() {
+			var digestLines, topFiles, mismatches []string
+			var parent *os.Root
+			var parentPath string
+			defer func() {
+				if parent != nil {
+					_ = parent.Close()
+				}
+			}()
+			for i := k * len(rows) / workers; i < (k+1)*len(rows)/workers; i++ {
+				if ctx.Err() != nil {
+					return
+				}
+				row := rows[i]
+				rawRel := strings.TrimSpace(row[0])
+				relSlash := filepath.ToSlash(rawRel)
+				if relSlash == "" || strings.HasPrefix(relSlash, "/") || strings.Contains(relSlash, "\x00") || filepath.IsAbs(rawRel) || filepath.VolumeName(rawRel) != "" {
+					mismatches = append(mismatches, fmt.Sprintf("%s/RECORD row %d invalid path %q", distInfoDirName, i+1, row[0]))
+					continue
+				}
+				// PEP 376 允许 console_scripts 等条目以相对上级路径落在 venv/Scripts 或 venv/bin，
+				// 解析后的真实落点必须严格位于候选 venv 内，严禁逃逸。
+				target := filepath.Clean(filepath.Join(sitePackages, filepath.FromSlash(relSlash)))
+				venvRel, relErr := filepath.Rel(venvClean, target)
+				if relErr != nil || venvRel == "." || venvRel == ".." || strings.HasPrefix(venvRel, ".."+string(os.PathSeparator)) || filepath.IsAbs(venvRel) {
+					mismatches = append(mismatches, fmt.Sprintf("%s/RECORD row %d path escapes candidate venv %q", distInfoDirName, i+1, row[0]))
+					continue
+				}
+				if strings.EqualFold(relSlash, recordSelf) || strings.HasSuffix(strings.ToLower(relSlash), ".pyc") {
+					continue
+				}
+				wantHash, ok := strings.CutPrefix(strings.TrimSpace(row[1]), "sha256=")
+				wantSize, sizeErr := strconv.ParseInt(strings.TrimSpace(row[2]), 10, 64)
+				if !ok || wantHash == "" || sizeErr != nil || wantSize < 0 {
+					mismatches = append(mismatches, fmt.Sprintf("%s/RECORD entry %q missing valid sha256/size", distInfoDirName, relSlash))
+					continue
+				}
+				dir, name := filepath.Dir(target), filepath.Base(target)
+				if parent == nil || parentPath != dir {
+					if parent != nil {
+						_ = parent.Close()
+						parent = nil
+					}
+					resolved, e := filepath.EvalSymlinks(dir)
+					if e == nil && sameManagedPath(resolved, filepath.Dir(filepath.Join(resolvedRoot, venvRel))) {
+						parent, _ = os.OpenRoot(resolved)
+						parentPath = dir
+					}
+				}
+				if parent == nil {
+					mismatches = append(mismatches, fmt.Sprintf("installed file %q has invalid parent", relSlash))
+					continue
+				}
+				info, err := parent.Lstat(name)
+				if err != nil || !info.Mode().IsRegular() {
+					mismatches = append(mismatches, fmt.Sprintf("installed file %q missing or not regular", relSlash))
+					continue
+				}
+				gotHash, gotSize, err := hashOpenedFile(parent.Open(name))
+				if err != nil || gotSize != wantSize || gotHash != wantHash {
+					mismatches = append(mismatches, fmt.Sprintf("installed file %q integrity mismatch", relSlash))
+					continue
+				}
+				if siteRel, err := filepath.Rel(filepath.Clean(sitePackages), target); err == nil && !strings.ContainsRune(filepath.ToSlash(siteRel), '/') && siteRel != "." && siteRel != ".." {
+					topFiles = append(topFiles, strings.ToLower(siteRel))
+				}
+				digestLines = append(digestLines, fmt.Sprintf("%s|%s|%d", filepath.ToSlash(venvRel), gotHash, gotSize))
+			}
+			parts[k] = part{digestLines, topFiles, mismatches}
+		})
 	}
-	return digestLines, topFiles, mismatches
+	wg.Wait()
+	var result part
+	for _, p := range parts {
+		result.lines = append(result.lines, p.lines...)
+		result.top = append(result.top, p.top...)
+		result.errors = append(result.errors, p.errors...)
+	}
+	return result.lines, result.top, result.errors
 }
 
 func protocolErrorCode(err error) protocol.Code {
@@ -992,8 +1127,9 @@ func protocolErrorCode(err error) protocol.Code {
 	return ""
 }
 
-func hashFileBase64URL(path string) (string, int64, error) {
-	file, err := os.Open(path)
+func hashFileBase64URL(path string) (string, int64, error) { return hashOpenedFile(os.Open(path)) }
+
+func hashOpenedFile(file *os.File, err error) (string, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}

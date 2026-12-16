@@ -236,7 +236,7 @@ func (s *DependenciesService) runMirrorAttempt(
 	if fallback {
 		result, runErr := s.runner.Run(
 			ctx,
-			lockedSyncArguments(request.ProjectDir, request.PythonVersion),
+			request.syncArguments(request.ProjectDir, ""),
 			s.runOptions(request, protocol.StageDependenciesSync),
 		)
 		return s.finishAttempt(state, result, runErr)
@@ -327,7 +327,7 @@ func (s *DependenciesService) runStagedSyncWithEnvironment(
 	}
 	return s.runner.Run(
 		ctx,
-		mirrorSyncArguments(stagingDir, request.PythonVersion, rewrite.SimpleBase()),
+		request.syncArguments(stagingDir, rewrite.SimpleBase()),
 		options,
 	)
 }
@@ -417,6 +417,25 @@ func notifyMirrorAttempt(
 		return nil
 	}
 	return notify(ctx, attempt)
+}
+
+func (r DependenciesRequest) syncArguments(project, index string) []string {
+	if !r.frozen {
+		if index != "" {
+			return mirrorSyncArguments(project, r.PythonVersion, index)
+		}
+		return lockedSyncArguments(project, r.PythonVersion)
+	}
+	args := []string{"sync", "--project", project, "--python", r.PythonVersion, "--frozen", "--no-install-workspace", "--no-python-downloads"}
+	if r.startupOnly {
+		args = append(args, "--only-group", "startup")
+	} else {
+		args = append(args, "--no-default-groups")
+	}
+	if index != "" {
+		args = append(args, "--default-index", index)
+	}
+	return args
 }
 
 func mirrorSyncArguments(projectDir, pythonVersion, defaultIndex string) []string {

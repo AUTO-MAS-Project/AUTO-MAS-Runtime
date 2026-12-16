@@ -48,6 +48,23 @@ type componentProtectedSnapshot struct {
 	content   string
 }
 
+func TestPinnedReleaseAfterBranchAdvance(t *testing.T) {
+	r := newGitFixtureRepository(t, gitFixtureCommit{label: "shipped", version: "v1.0.0"}, gitFixtureCommit{label: "hotfix", version: "v1.0.0"})
+	r.setBranch(t, "v1.0.0", "hotfix")
+	server := newGitHTTPSFixture(t, map[string]*gitFixtureRepository{"origin": r})
+	source := server.source(t, "origin", "origin", true)
+	fetcher, _ := componentFetcher(t, componentLayout(t), server.caBundle)
+	sha := r.hash(t, "shipped").String()
+	result, err := fetcher.Fetch(t.Context(), FetchRequest{Plan: gitFixturePlan(t, []mirror.Source{source}, ""), Target: componentTarget(t, "v1.0.0"), OperationID: componentOperationID(1), ReleaseCommit: sha})
+	if err != nil {
+		t.Fatal(err, server.snapshotErrors())
+	}
+	if result.Revision.Commit() != sha {
+		t.Fatalf("got %s, want shipped commit %s", result.Revision.Commit(), sha)
+	}
+	assertCommitObjectAbsent(t, result.RepositoryPath, r.hash(t, "hotfix"))
+}
+
 func TestComponent_GitAcquisitionMatrix(t *testing.T) {
 	t.Run("preferred source succeeds with shallow single branch and no tags", func(t *testing.T) {
 		repository := newGitFixtureRepository(t,

@@ -20,6 +20,7 @@ import (
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
@@ -98,9 +99,8 @@ func writeTestSolverInput(t *testing.T, layout *config.Layout, input uv.SolverIn
 	return path
 }
 
-// createStagedGitRepo 构造暂存源码仓库：根 pyproject.toml 故意写入不同版本号，
-// 权威 SDK 版本位于 plugins/auto_mas_core/src/auto_mas_core/_version.py。
-func createStagedGitRepo(t *testing.T, dir, rootVersion, coreSDKVersion string) string {
+// createStagedGitRepo 构造暂存源码仓库，根项目版本与 Core SDK 版本独立。
+func createStagedGitRepo(t *testing.T, dir, rootVersion, coreSDKVersion string, dynamicSDK bool) string {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatalf("mkdir staged repo: %v", err)
@@ -113,24 +113,29 @@ func createStagedGitRepo(t *testing.T, dir, rootVersion, coreSDKVersion string) 
 	if err != nil {
 		t.Fatalf("Worktree: %v", err)
 	}
-	pyProject := fmt.Sprintf("[project]\nname = \"auto-mas\"\nversion = %q\nrequires-python = \"==3.12.*\"\n", rootVersion)
-	if err := os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte(pyProject), 0o600); err != nil {
-		t.Fatalf("write staged pyproject.toml: %v", err)
+	sdkProject := "[project]\nname = \"auto-mas-core\"\n"
+	files := map[string]string{
+		"pyproject.toml": fmt.Sprintf("[project]\nname = \"auto-mas\"\nversion = %q\nrequires-python = \"==3.12.*\"\n", rootVersion),
+		"plugins/auto_mas_core/src/auto_mas_core/__init__.py": "# Core SDK\n",
 	}
-	versionRel := filepath.Join("plugins", "auto_mas_core", "src", "auto_mas_core", "_version.py")
-	versionPath := filepath.Join(dir, versionRel)
-	if err := os.MkdirAll(filepath.Dir(versionPath), 0o700); err != nil {
-		t.Fatalf("mkdir _version.py dir: %v", err)
+	if dynamicSDK {
+		sdkProject += "dynamic = [\"version\"]\n[tool.setuptools.dynamic]\nversion = {attr = \"auto_mas_core._version.__version__\"}\n"
+		files["plugins/auto_mas_core/src/auto_mas_core/_version.py"] = fmt.Sprintf("__version__ = %q\n", coreSDKVersion)
+	} else {
+		sdkProject += fmt.Sprintf("version = %q\n", coreSDKVersion)
 	}
-	versionContent := fmt.Sprintf("\"\"\"由 scripts/changelog.py 生成。\"\"\"\n\n__version__ = %q\n", coreSDKVersion)
-	if err := os.WriteFile(versionPath, []byte(versionContent), 0o600); err != nil {
-		t.Fatalf("write _version.py: %v", err)
-	}
-	if _, err := worktree.Add("pyproject.toml"); err != nil {
-		t.Fatalf("git add pyproject.toml: %v", err)
-	}
-	if _, err := worktree.Add(filepath.ToSlash(versionRel)); err != nil {
-		t.Fatalf("git add _version.py: %v", err)
+	files["plugins/auto_mas_core/pyproject.toml"] = sdkProject
+	for name, value := range files {
+		file := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := worktree.Add(name); err != nil {
+			t.Fatal(err)
+		}
 	}
 	commit, err := worktree.Commit("staged hot-update", &git.CommitOptions{
 		Author: &object.Signature{
@@ -437,7 +442,7 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 func TestCandidateService_VerifyDetectsDriftAndStagedVersionMismatch(t *testing.T) {
 	t.Parallel()
 
-	setupValidCandidate := func(t *testing.T) (*config.Layout, *uv.CandidateService, uv.SolverInput, string) {
+	setupValidCandidate := func(t *testing.T, dynamicSDK bool) (*config.Layout, *uv.CandidateService, uv.SolverInput, string) {
 		t.Helper()
 		root := t.TempDir()
 		layout, err := config.NewLayout(root, root)
@@ -452,8 +457,7 @@ func TestCandidateService_VerifyDetectsDriftAndStagedVersionMismatch(t *testing.
 		if err != nil {
 			t.Fatalf("CandidateRepoDir: %v", err)
 		}
-		// 根 pyproject.toml 与 _version.py 故意不同步，证明 verifyStagedSource 只读 _version.py。
-		commitSHA := createStagedGitRepo(t, stagedRepoDir, "5.9.0", "5.10.0.dev3")
+		commitSHA := createStagedGitRepo(t, stagedRepoDir, "5.9.0", "5.10.0.dev3", dynamicSDK)
 
 		lockText := testCandidateLock(sourceURL, wheelSHA, "5.10.0.dev3", "0.1.4")
 		input := uv.SolverInput{
@@ -516,6 +520,41 @@ func TestCandidateService_VerifyDetectsDriftAndStagedVersionMismatch(t *testing.
 		return layout, service, input, stagedRepoDir
 	}
 
+	t.Run("frozen sync errors retain candidate identity", func(t *testing.T) {
+		layout, _, input, _ := setupValidCandidate(t, false)
+		// 原生锁完整，但临时安装根没有受管 uv；离线同步失败仍归属这个候选。
+		env, err := uv.NewProductionEnvironment(layout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, err := mirror.NewPolicy(mirror.PolicySpec{Offline: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = env.PrepareCandidate(t.Context(), uv.CandidatePrepareRequest{OperationID: input.OperationID, MirrorPolicy: policy})
+		var failure *uv.Error
+		if !errors.As(err, &failure) {
+			t.Fatalf("expected candidate error: %v", err)
+		}
+		if failure.Code() != protocol.CodeNetworkUnavailable || failure.Stage() != protocol.StageCandidatePrepare || failure.Details()["operationId"] != input.OperationID {
+			t.Fatalf("candidate error: %s, %s, %v", failure.Code(), failure.Stage(), failure.Details())
+		}
+	})
+
+	t.Run("legacy SDK explicitly declares dynamic version", func(t *testing.T) {
+		_, service, input, stagedDir := setupValidCandidate(t, true)
+		// 版本相同也要拒绝与目标提交不符的动态版本文件。
+		path := filepath.Join(stagedDir, "plugins", "auto_mas_core", "src", "auto_mas_core", "_version.py")
+		if err := os.WriteFile(path, []byte("__version__ = \"5.10.0.dev3\"\n# changed\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := service.Verify(t.Context(), uv.CandidateVerifyRequest{OperationID: input.OperationID})
+		var uvErr *uv.Error
+		if !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeCandidateVerifyFailed {
+			t.Fatalf("Verify() after modified legacy metadata got %v, want %s", err, protocol.CodeCandidateVerifyFailed)
+		}
+	})
+
 	mutations := []struct {
 		name   string
 		mutate func(t *testing.T, layout *config.Layout, input uv.SolverInput, stagedRepoDir string)
@@ -560,12 +599,26 @@ func TestCandidateService_VerifyDetectsDriftAndStagedVersionMismatch(t *testing.
 			},
 		},
 		{
-			name: "staged _version.py mismatch rejected even when root pyproject matches",
+			name: "static SDK version unchanged but project bytes modified",
+			mutate: func(t *testing.T, _ *config.Layout, _ uv.SolverInput, stagedRepoDir string) {
+				t.Helper()
+				path := filepath.Join(stagedRepoDir, "plugins", "auto_mas_core", "pyproject.toml")
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, append(b, "\n# changed\n"...), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "modified staged SDK pyproject rejected even when root pyproject matches",
 			mutate: func(t *testing.T, _ *config.Layout, _ uv.SolverInput, stagedRepoDir string) {
 				_ = os.WriteFile(filepath.Join(stagedRepoDir, "pyproject.toml"), []byte("[project]\nname = \"auto-mas\"\nversion = \"5.10.0.dev3\"\n"), 0o600)
-				versionPath := filepath.Join(stagedRepoDir, "plugins", "auto_mas_core", "src", "auto_mas_core", "_version.py")
-				if err := os.WriteFile(versionPath, []byte("__version__ = \"5.10.0.dev4\"\n"), 0o600); err != nil {
-					t.Fatalf("rewrite _version.py: %v", err)
+				versionPath := filepath.Join(stagedRepoDir, "plugins", "auto_mas_core", "pyproject.toml")
+				if err := os.WriteFile(versionPath, []byte("[project]\nversion = \"5.10.0.dev4\"\n"), 0o600); err != nil {
+					t.Fatalf("rewrite SDK pyproject.toml: %v", err)
 				}
 			},
 		},
@@ -596,7 +649,7 @@ func TestCandidateService_VerifyDetectsDriftAndStagedVersionMismatch(t *testing.
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			layout, service, input, stagedRepoDir := setupValidCandidate(t)
+			layout, service, input, stagedRepoDir := setupValidCandidate(t, false)
 			tc.mutate(t, layout, input, stagedRepoDir)
 
 			_, err := service.Verify(context.Background(), uv.CandidateVerifyRequest{OperationID: input.OperationID})

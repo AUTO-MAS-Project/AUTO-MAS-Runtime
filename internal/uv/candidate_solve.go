@@ -16,16 +16,18 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 )
 
 // CandidateService 承接受管 uv 按源隔离联合求解、独立候选准备与只读核验（T15.2 / #2442）。
 // 仅读写 T01 冻结产物路径，绝不写 active.json 或修改现役 venv/repo。
 type CandidateService struct {
-	layout  *config.Layout
-	runner  Runner
-	remover TreeRemover
-	plan    mirror.PlanFunc
-	clock   func() time.Time
+	syncFrozen func(context.Context, DependenciesRequest) (DependenciesResult, error)
+	layout     *config.Layout
+	runner     Runner
+	remover    TreeRemover
+	plan       mirror.PlanFunc
+	clock      func() time.Time
 }
 
 // NewCandidateService 创建候选求解与校验服务；plan 为 nil 时回退默认包索引目录顺序。
@@ -79,6 +81,8 @@ type CandidateSolveResult struct {
 
 // CandidatePrepareRequest 描述基于原生锁准备独立候选 venv 的请求。
 type CandidatePrepareRequest struct {
+	Progress     func(relay.Progress) error
+	RelayLog     func(level, message string, fields map[string]any)
 	OperationID  string
 	MirrorPolicy mirror.Policy
 	Line         LineFunc
@@ -113,7 +117,7 @@ func (s *CandidateService) Solve(
 		return CandidateSolveResult{}, err
 	}
 	if input.StagedSourceDir != "" {
-		if err := verifyStagedSource(s.layout, input.StagedSourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
+		if err := VerifyStagedSource(s.layout, input.StagedSourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
 			return CandidateSolveResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateSolve, "暂存源码提交或 SDK 与目标不一致", map[string]any{"operationId": request.OperationID}, err)
 		}
 	}
@@ -165,6 +169,19 @@ func (s *CandidateService) Solve(
 		defer cancel()
 		_ = saveEvidence(writeCtx, "query_incomplete", "", "", "")
 	}
+	// 首装仅复用安装收据绑定、与本次需求完全一致的原生锁。按新的操作身份重新生成证据。
+	if raw, source := s.presetLock(input, sources); raw != nil {
+		if wheels, e := verifyLockForInput(raw, input, target, []SolverSource{source}); e == nil {
+			if e = filesystem.WriteManagedFile(ctx, s.layout, lockPath, raw); e != nil {
+				return CandidateSolveResult{}, e
+			}
+			sha := sha256Hex(raw)
+			if e = saveEvidence(ctx, "solved", source.Key, source.SimpleURL, sha); e != nil {
+				return CandidateSolveResult{}, e
+			}
+			return CandidateSolveResult{OperationID: request.OperationID, Outcome: "solved", SelectedSource: source.Key, SelectedIndexURL: source.SimpleURL, LockPath: relativeToAppRoot(s.layout, lockPath), LockSHA256: sha, LockSizeBytes: int64(len(raw)), EvidencePath: relativeToAppRoot(s.layout, evidencePath), UVVersion: FixedVersion, Wheels: wheels}, nil
+		}
+	}
 	for index, source := range sources {
 		if err := ctx.Err(); err != nil {
 			saveEvidenceOnCancel()
@@ -176,14 +193,18 @@ func (s *CandidateService) Solve(
 			}
 		}
 
-		// 每源使用独立 attempt-NN/{project,cache,venv} 实现隔离，退出时由 defer 统一经受管 filesystem 清理。
+		// 项目与 venv 按次清理，缓存按索引地址隔离，不能用不可信的源名称拼接目录。
 		attemptDir := filepath.Join(stagingRoot, fmt.Sprintf("attempt-%02d", index+1))
 		attemptProjectDir := filepath.Join(attemptDir, "project")
-		attemptCacheDir := filepath.Join(attemptDir, "cache")
+		attemptCacheDir := s.layout.SolveCacheDir(strings.TrimRight(source.SimpleURL, "/"))
 		if err := writeSolveProject(attemptProjectDir, input, target); err != nil {
 			return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "无法构造候选求解项目", map[string]any{"operationId": request.OperationID}, err)
 		}
-		if err := os.MkdirAll(attemptCacheDir, 0o700); err != nil {
+		cache, err := filesystem.EnsureManagedDirectory(ctx, s.layout, attemptCacheDir)
+		if err == nil {
+			err = cache.Close()
+		}
+		if err != nil {
 			return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "无法创建候选求解缓存目录", map[string]any{"operationId": request.OperationID}, err)
 		}
 
@@ -337,38 +358,68 @@ func (s *CandidateService) Prepare(
 		return CandidatePrepareResult{}, err
 	}
 
-	args := []string{"sync", "--project", prepareProjectDir, "--python", plan.input.Target.PythonVersion, "--frozen", "--no-default-groups", "--no-install-workspace"}
-	runOpts := RunOptions{
-		Stage:            protocol.StageCandidatePrepare,
-		ProjectDir:       prepareProjectDir,
-		ProjectEnvDir:    candidateVenvDir,
-		PythonInstallDir: s.layout.PythonDir(),
-		CacheDir:         s.layout.UVCacheDir(),
-		PythonVersion:    plan.input.Target.PythonVersion,
-		Commit:           plan.input.Target.TargetSourceCommit,
-		Line:             request.Line,
-	}
-	if request.MirrorPolicy.Offline() {
-		runOpts = withOfflineUV(runOpts)
-	} else if plan.selectedSource.SimpleURL != "" {
-		args = append(args, "--default-index", plan.selectedSource.SimpleURL)
-	}
-
-	uvRes, runErr := s.runner.Run(ctx, args, runOpts)
-	if runErr != nil || uvRes.ExitCode != 0 {
-		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
-			return CandidatePrepareResult{}, runErr
+	// C17 只改写官方源的临时副本，原生锁、来源证据和哈希校验保持原样。
+	if s.syncFrozen != nil && strings.TrimRight(plan.selectedSource.SimpleURL, "/") == officialIndexPrefix {
+		_, err := s.syncFrozen(ctx, DependenciesRequest{
+			ProjectDir: prepareProjectDir, ProjectEnvDir: candidateVenvDir, OperationID: request.OperationID,
+			PythonVersion: plan.input.Target.PythonVersion, Commit: plan.input.Target.TargetSourceCommit,
+			MirrorPolicy: request.MirrorPolicy, Line: request.Line, frozen: true,
+			Progress: request.Progress, RelayLog: request.RelayLog,
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return CandidatePrepareResult{}, err
+			}
+			// 冻结安装复用依赖同步的错误码和中继诊断，对外仍归属当前候选。
+			details := map[string]any{"operationId": request.OperationID, "source": plan.selectedSource.Key}
+			var failure *Error
+			if errors.As(err, &failure) {
+				candidate := *failure
+				candidate.stage = protocol.StageCandidatePrepare
+				candidate.details = mergeDetails(failure.details, details)
+				candidate.cause = err
+				return CandidatePrepareResult{}, &candidate
+			}
+			code := protocolErrorCode(err)
+			if code == "" {
+				code = protocol.CodeDependencySyncFailed
+			}
+			return CandidatePrepareResult{}, newError(code, protocol.StageCandidatePrepare, "独立候选环境安装失败，已保留当前可用环境", details, err)
 		}
-		code, msg := protocol.CodeDependencySyncFailed, "独立候选环境安装失败，已保留当前可用环境"
+	} else {
+		args := []string{"sync", "--project", prepareProjectDir, "--python", plan.input.Target.PythonVersion, "--frozen", "--no-default-groups", "--no-install-workspace"}
+		runOpts := RunOptions{
+			Stage:            protocol.StageCandidatePrepare,
+			ProjectDir:       prepareProjectDir,
+			ProjectEnvDir:    candidateVenvDir,
+			PythonInstallDir: s.layout.PythonDir(),
+			CacheDir:         s.layout.UVCacheDir(),
+			PythonVersion:    plan.input.Target.PythonVersion,
+			Commit:           plan.input.Target.TargetSourceCommit,
+			Line:             request.Line,
+		}
 		if request.MirrorPolicy.Offline() {
-			code, msg = protocol.CodeNetworkUnavailable, "离线缓存不足，独立候选环境准备失败"
+			runOpts = withOfflineUV(runOpts)
+		} else if plan.selectedSource.SimpleURL != "" {
+			args = append(args, "--default-index", plan.selectedSource.SimpleURL)
 		}
-		failure := newError(code, protocol.StageCandidatePrepare, msg, mergeDetails(uvFailureDetails(uvRes, "candidate_prepare_nonzero"), map[string]any{"operationId": request.OperationID, "source": plan.selectedSource.Key}), nonNilRunError(runErr))
-		failure.diagnostics = executionDiagnostics(uvRes, runErr, "candidate_prepare")
-		return CandidatePrepareResult{}, failure
-	}
 
-	candidateDigest, distCount, mismatches, err := s.verifyPreparedVenv(ctx, candidateVenvDir, plan, "", request.Line)
+		uvRes, runErr := s.runner.Run(ctx, args, runOpts)
+		if runErr != nil || uvRes.ExitCode != 0 {
+			if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+				return CandidatePrepareResult{}, runErr
+			}
+			code, msg := protocol.CodeDependencySyncFailed, "独立候选环境安装失败，已保留当前可用环境"
+			if request.MirrorPolicy.Offline() {
+				code, msg = protocol.CodeNetworkUnavailable, "离线缓存不足，独立候选环境准备失败"
+			}
+			failure := newError(code, protocol.StageCandidatePrepare, msg, mergeDetails(uvFailureDetails(uvRes, "candidate_prepare_nonzero"), map[string]any{"operationId": request.OperationID, "source": plan.selectedSource.Key}), nonNilRunError(runErr))
+			failure.diagnostics = executionDiagnostics(uvRes, runErr, "candidate_prepare")
+			return CandidatePrepareResult{}, failure
+		}
+
+	}
+	candidateDigest, distCount, mismatches, err := s.verifyPreparedVenv(ctx, candidateVenvDir, plan, "", request.Line, nil)
 	if err != nil {
 		return CandidatePrepareResult{}, err
 	}
@@ -490,6 +541,59 @@ func (s *CandidateService) readEvidence(operationID string) (SolveEvidence, erro
 		return SolveEvidence{}, errors.New("evidence.json schemaVersion or operationId mismatch")
 	}
 	return evidence, nil
+}
+
+func (s *CandidateService) presetLock(input SolverInput, sources []SolverSource) ([]byte, SolverSource) {
+	var none SolverSource
+	if input.Baseline.EnvironmentDigest != "" || input.StagedSourceDir == "" || len(input.ExcludedVersions) > 0 {
+		return nil, none
+	}
+	root := s.layout.AppRoot()
+	if _, err := os.Lstat(s.layout.VenvDir()); !errors.Is(err, os.ErrNotExist) {
+		return nil, none
+	}
+	receipt, err := readManagedRegularFile(filepath.Join(root, ".auto-mas-version"), 1024)
+	if err != nil {
+		return nil, none
+	}
+	values := strings.Fields(string(receipt))
+	if len(values) != 2 || strings.TrimPrefix(values[0], "v") != strings.TrimPrefix(input.Target.AppVersion, "v") {
+		return nil, none
+	}
+	dir := filepath.Join(root, "resources", "preset")
+	manifest, err := readManagedRegularFile(filepath.Join(dir, "release.json"), maxUVLockFileBytes)
+	var release struct {
+		SHA256                  map[string]string
+		UVVersion, SourceCommit string
+	}
+	if err != nil || sha256Hex(manifest) != values[1] || json.Unmarshal(manifest, &release) != nil || release.UVVersion != FixedVersion || release.SourceCommit != input.Target.TargetSourceCommit {
+		return nil, none
+	}
+	read := func(name string) []byte {
+		b, e := readManagedRegularFile(filepath.Join(dir, name), maxUVLockFileBytes)
+		if e != nil || sha256Hex(b) != release.SHA256["resources/preset/"+name] {
+			return nil
+		}
+		return b
+	}
+	var preset SolverInput
+	if json.Unmarshal(read("solver-input.json"), &preset) != nil || len(preset.Sources) != 1 {
+		return nil, none
+	}
+	source := preset.Sources[0]
+	preset.OperationID, preset.StagedSourceDir, preset.Baseline, preset.Sources = input.OperationID, input.StagedSourceDir, input.Baseline, input.Sources
+	if preset.Digest() != input.Digest() {
+		return nil, none
+	}
+	for i, src := range sources {
+		if strings.TrimRight(src.SimpleURL, "/") == strings.TrimRight(source.SimpleURL, "/") {
+			if i > 0 && s.syncFrozen == nil {
+				return nil, none
+			}
+			return read("native.uv.lock"), src
+		}
+	}
+	return nil, none
 }
 
 func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput, policy mirror.Policy, stage protocol.Stage) ([]SolverSource, bool, error) {
