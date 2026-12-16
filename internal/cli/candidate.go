@@ -37,7 +37,7 @@ func candidateGroup(deps *deps) *cobra.Command {
 	return group
 }
 
-type candidateHandler func(ctx context.Context, deps *deps, cmd *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, line uv.LineFunc) (sessionSuccess, error)
+type candidateHandler func(ctx context.Context, deps *deps, cmd *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, logger workspaceLogger) (sessionSuccess, error)
 
 func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, stagingLock bool, handler candidateHandler) *cobra.Command {
 	cmd := &cobra.Command{
@@ -85,7 +85,7 @@ func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, st
 					if err := requireUVReady(ctx, service, line); err != nil {
 						return sessionSuccess{}, err
 					}
-					return handler(ctx, deps, c, emitter, candidateSvc, opID, line)
+					return handler(ctx, deps, c, emitter, candidateSvc, opID, logger)
 				},
 			)
 			return nil
@@ -99,14 +99,14 @@ func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, st
 	return cmd
 }
 
-func runCandidateSolve(ctx context.Context, deps *deps, _ *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, line uv.LineFunc) (sessionSuccess, error) {
+func runCandidateSolve(ctx context.Context, deps *deps, _ *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, logger workspaceLogger) (sessionSuccess, error) {
 	if err := emitM5Progress(emitter, protocol.StageCandidateSolve, protocol.ProgressRunning, "正在按源隔离执行联合求解"); err != nil {
 		return sessionSuccess{}, err
 	}
 	res, err := svc.SolveCandidate(ctx, uv.CandidateSolveRequest{
 		OperationID:  opID,
 		MirrorPolicy: deps.global.mirrorPolicy,
-		Line:         line,
+		Line:         uvLogLine(logger),
 		Attempt: func(_ context.Context, source uv.SolverSource, index, total int) error {
 			cur, tot := int64(index), int64(total)
 			return emitter.EmitProgress(protocol.ProgressEvent{Stage: protocol.StageCandidateSolve, Status: protocol.ProgressRunning, Current: &cur, Total: &tot, Source: source.Key, Message: fmt.Sprintf("正在使用包索引源 %s 执行联合求解", source.Key)})
@@ -129,11 +129,15 @@ func runCandidateSolve(ctx context.Context, deps *deps, _ *cobra.Command, emitte
 	}, nil
 }
 
-func runCandidatePrepare(ctx context.Context, deps *deps, _ *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, line uv.LineFunc) (sessionSuccess, error) {
+func runCandidatePrepare(ctx context.Context, deps *deps, _ *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, logger workspaceLogger) (sessionSuccess, error) {
 	if err := emitM5Progress(emitter, protocol.StageCandidatePrepare, protocol.ProgressRunning, "正在按原生锁准备独立候选环境"); err != nil {
 		return sessionSuccess{}, err
 	}
-	res, err := svc.PrepareCandidate(ctx, uv.CandidatePrepareRequest{OperationID: opID, MirrorPolicy: deps.global.mirrorPolicy, Line: line})
+	res, err := svc.PrepareCandidate(ctx, uv.CandidatePrepareRequest{
+		OperationID: opID, MirrorPolicy: deps.global.mirrorPolicy, Line: uvLogLine(logger),
+		Progress: relayProgress(emitter, protocol.StageCandidatePrepare, "正在下载候选环境依赖"),
+		RelayLog: relayLog(logger),
+	})
 	if err != nil {
 		return sessionSuccess{}, err
 	}
@@ -152,7 +156,7 @@ func runCandidatePrepare(ctx context.Context, deps *deps, _ *cobra.Command, emit
 	}, nil
 }
 
-func runCandidateVerify(ctx context.Context, deps *deps, cmd *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, line uv.LineFunc) (sessionSuccess, error) {
+func runCandidateVerify(ctx context.Context, deps *deps, cmd *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, logger workspaceLogger) (sessionSuccess, error) {
 	expectedDigest, _ := cmd.Flags().GetString("expected-digest")
 	lockOnly, _ := cmd.Flags().GetBool("lock-only")
 	if lockOnly && expectedDigest != "" {
@@ -161,7 +165,7 @@ func runCandidateVerify(ctx context.Context, deps *deps, cmd *cobra.Command, emi
 	if err := emitM5Progress(emitter, protocol.StageCandidateVerify, protocol.ProgressRunning, "正在核验独立候选环境完整性"); err != nil {
 		return sessionSuccess{}, err
 	}
-	res, err := svc.VerifyCandidate(ctx, uv.CandidateVerifyRequest{OperationID: opID, LockOnly: lockOnly, ExpectedDigest: expectedDigest, Offline: deps.global.mirrorPolicy.Offline(), Line: line})
+	res, err := svc.VerifyCandidate(ctx, uv.CandidateVerifyRequest{OperationID: opID, LockOnly: lockOnly, ExpectedDigest: expectedDigest, Offline: deps.global.mirrorPolicy.Offline(), Line: uvLogLine(logger)})
 	if err != nil {
 		return sessionSuccess{}, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -489,5 +490,81 @@ func TestService_StageReleaseKeepsActiveCheckout(t *testing.T) {
 	}
 	if _, err = s.Stage(t.Context(), req); err == nil || *calls != 1 {
 		t.Fatalf("existing candidate overwritten: %v, calls %d", err, *calls)
+	}
+}
+
+func TestService_StageReleaseRecoversInterruptedFetch(t *testing.T) {
+	for _, state := range []string{"incomplete", "modified", "verified"} {
+		t.Run(state, func(t *testing.T) {
+			s, l, req, calls := stagingFixture(t, true)
+			current, err := s.Check(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.ReleaseCommit = current.Commit
+			src, err := l.RepoUpdateDir(req.OperationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state == "incomplete" {
+				if err := os.MkdirAll(filepath.Join(src, ".git"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeRecoveryRepository(t, src, current.Version, recoverySourceURL(t), "new")
+				if state == "modified" {
+					if err := os.WriteFile(filepath.Join(src, "res", "version.json"), []byte("{}"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			got, err := s.Stage(t.Context(), req)
+			if err != nil || !got.Staged || got.Revision.Commit() != current.Commit {
+				t.Fatalf("stage=%+v err=%v", got, err)
+			}
+			if (state == "verified" && *calls != 0) || (state != "verified" && *calls != 1) {
+				t.Fatalf("fetch count=%d", *calls)
+			}
+			if _, err := os.Stat(src); !os.IsNotExist(err) {
+				t.Fatalf("staging directory left: %v", err)
+			}
+			if err := VerifyTrackedCheckout(t.Context(), l, l.RepoDir(), current.Commit); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestService_StagePlanCancellation(t *testing.T) {
+	for _, pinned := range []bool{false, true} {
+		s, _, req, calls := stagingFixture(t, true)
+		if pinned {
+			req.ReleaseCommit = strings.Repeat("a", 40)
+		}
+		s.buildPlan = func(context.Context, mirror.Policy) (mirror.Plan, error) {
+			return mirror.Plan{}, context.DeadlineExceeded
+		}
+		_, err := s.Stage(t.Context(), req)
+		var e *Error
+		if !errors.As(err, &e) || e.Code() != protocol.CodeOperationCancelled || !errors.Is(err, context.DeadlineExceeded) || *calls != 0 {
+			t.Fatalf("pinned=%t stage error=%v", pinned, err)
+		}
+	}
+}
+
+func TestService_StageReleasePreservesPendingUpdate(t *testing.T) {
+	s, _, req, calls := stagingFixture(t)
+	staged, err := s.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned := req
+	pinned.ReleaseCommit = strings.Repeat("a", 40)
+	if _, err := s.Stage(t.Context(), pinned); err == nil {
+		t.Fatal("accepted conflicting transaction")
+	}
+	again, err := s.Stage(t.Context(), req)
+	if err != nil || again.Revision != staged.Revision || *calls != 1 {
+		t.Fatalf("pending update lost: %+v, %v, fetches=%d", again, err, *calls)
 	}
 }

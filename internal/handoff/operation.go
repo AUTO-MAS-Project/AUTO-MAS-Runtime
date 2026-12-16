@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -297,22 +298,13 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	var moves []move
 	unstarted := true
 	var revoked error
+	var envCheck sync.WaitGroup
+	var reuseErr error
+	var reuseRevoked bool
 	if sourceOnly {
-		// 活跃环境不参与移动。即使是换入中断续做也必须重读实际摘要和目标提交。
-		marked, err := uv.HasManagedPluginsMarker(l.VenvDir())
-		if err != nil || !marked {
-			return nil, fail("ENVIRONMENT_MISMATCH", false, errors.New("source-only update requires managed plugins"))
-		}
-		actual, err := uv.EnvironmentDigest(ctx, l, l.VenvDir(), m.FailureEvidence.ExcludedVersions)
-		if !rollback && (errors.Is(err, uv.ErrVersionRevoked) || m.FailureEvidence.T02YanksStatus == "yanked") {
-			revoked = uv.ErrVersionRevoked
-			if err != nil {
-				actual, err = uv.EnvironmentDigest(ctx, l, l.VenvDir(), nil)
-			}
-		}
-		if err != nil || actual != m.Baseline.EnvironmentDigest {
-			return nil, fail("ENVIRONMENT_MISMATCH", false, errors.Join(errors.New("source-only environment changed"), err))
-		}
+		// 只换源码时，现役环境与源码校验互不依赖。任何提前返回也要等读操作结束再释放锁。
+		envCheck.Go(func() { reuseRevoked, reuseErr = verifyReusedEnvironment(ctx, l, m, rollback) })
+		defer envCheck.Wait()
 		if !rollback {
 			if m.FailureEvidence.T02YanksStatus == "" {
 				return nil, fail("YANKS_INCOMPLETE", true, errors.New("missing source-only revocation check"))
@@ -325,7 +317,6 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 				return nil, fail("CANDIDATE_INVALID", false, err)
 			}
 		}
-		result["environmentDigest"] = actual
 	}
 	for _, c := range components {
 		checkCandidate := func(path string) error {
@@ -403,6 +394,17 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		}
 		moves = append(moves, plan...)
 	}
+	if sourceOnly {
+		envCheck.Wait()
+		if reuseErr != nil {
+			return nil, reuseErr
+		}
+		if reuseRevoked {
+			revoked = uv.ErrVersionRevoked
+		}
+		result["environmentDigest"] = m.Baseline.EnvironmentDigest
+	}
+	// 先按目录现状判断是否中断过，再选择停稳复核或仅核验同批归档。
 	if !rollback && !(first && m.Backup.Executor == "none") {
 		var err error
 		if unstarted {

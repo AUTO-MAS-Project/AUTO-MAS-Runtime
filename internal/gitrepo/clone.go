@@ -837,10 +837,14 @@ func (f *Fetcher) cleanupTemporary(
 		return ErrInvalidFetcher
 	}
 	defer cancel()
-	result, err := f.remover.RemoveTree(cleanupCtx, filesystem.DeleteRequest{
+	return removeTemporaryCheckout(cleanupCtx, f.remover, repositoryPath, request.OperationID, expectedIdentity)
+}
+
+func removeTemporaryCheckout(ctx context.Context, remover treeRemover, repositoryPath, id string, expectedIdentity *filesystem.DirectoryIdentity) error {
+	result, err := remover.RemoveTree(ctx, filesystem.DeleteRequest{
 		Kind:             filesystem.DeleteRepositoryUpdate,
 		Target:           repositoryPath,
-		OperationID:      request.OperationID,
+		OperationID:      id,
 		Reason:           cloneCleanupReason,
 		ExpectedIdentity: expectedIdentity,
 	})

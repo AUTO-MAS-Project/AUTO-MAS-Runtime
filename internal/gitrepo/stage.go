@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
 )
@@ -106,9 +107,9 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 	} else if !errors.Is(err, state.ErrNotFound) {
 		return StageResult{}, serviceStateWriteError(protocol.StageWorkspaceCheck, err)
 	}
-	plan, err := s.buildPlan(ctx, request.Policy)
+	plan, err := s.stagePlan(ctx, request.Policy)
 	if err != nil {
-		return StageResult{}, servicePolicyArgumentError(err)
+		return StageResult{}, err
 	}
 	tx, err := runtime.NewTransaction(state.TransactionUpdate, state.TransactionInput{
 		OperationID: request.OperationID, Command: "workspace stage", PID: request.PID,
@@ -188,6 +189,20 @@ func stagedCommitMessage(message string) string {
 	return message
 }
 
+func (s *Service) stagePlan(ctx context.Context, policy mirror.Policy) (mirror.Plan, error) {
+	plan, err := s.buildPlan(ctx, policy)
+	if ctx.Err() != nil {
+		return mirror.Plan{}, serviceCancelledError(protocol.StageWorkspaceClone, ctx.Err())
+	}
+	if err != nil {
+		if isCancellation(ctx, err) {
+			return mirror.Plan{}, serviceCancelledError(protocol.StageWorkspaceClone, err)
+		}
+		return mirror.Plan{}, servicePolicyArgumentError(err)
+	}
+	return plan, nil
+}
+
 // stageRelease 使用主根的暂存锁和下载目录，只有精确命中目标提交后才原子发布到候选。
 // 交接检查点归 Electron 管理，不创建或消费后台热更的 update 事务。
 func (s *Service) stageRelease(ctx context.Context, rt syncRuntime, req StageRequest) (StageResult, error) {
@@ -209,17 +224,45 @@ func (s *Service) stageRelease(ctx context.Context, rt syncRuntime, req StageReq
 	if err != nil {
 		return StageResult{}, err
 	}
+	op, err := filesystem.New(ctx, s.layout, req.Auditor)
+	if err != nil {
+		return StageResult{}, err
+	}
 	var fetched FetchResult
+	needFetch := !info.Exists
 	if info.Exists {
+		// 仅处置本次发行下载的临时目录。不能消费后台暂存或换入事务的工作树。
+		for _, kind := range []state.TransactionKind{state.TransactionUpdate, state.TransactionMutation} {
+			tx, readErr := rt.ReadTransaction(ctx, kind)
+			if readErr != nil && !errors.Is(readErr, state.ErrNotFound) {
+				return StageResult{}, serviceStateWriteError(protocol.StageWorkspaceCheck, readErr)
+			}
+			if readErr == nil && tx.State().OperationID == req.OperationID {
+				return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "staging_in_use", errors.New("staging directory belongs to another transaction"))
+			}
+		}
 		// 下载完成后、发布前中断，只复用同一编号下可重新核验的工作树。
 		fetched, err = s.readPreparedFetch(ctx, state.TransactionState{OperationID: req.OperationID, TargetCommit: req.ReleaseCommit}, req.Target)
 		if err == nil {
 			err = VerifyTrackedCheckout(ctx, s.layout, src, req.ReleaseCommit)
 		}
-	} else {
-		plan, planErr := s.buildPlan(ctx, req.Policy)
+		if err != nil {
+			if isCancellation(ctx, err) {
+				return StageResult{}, serviceCancelledError(protocol.StageWorkspaceVerify, err)
+			}
+			if info.Identity == nil || isAmbiguousFilesystemError(err) {
+				return StageResult{}, err
+			}
+			if err := removeTemporaryCheckout(ctx, op, src, req.OperationID, info.Identity); err != nil {
+				return StageResult{}, err
+			}
+			needFetch = true
+		}
+	}
+	if needFetch {
+		plan, planErr := s.stagePlan(ctx, req.Policy)
 		if planErr != nil {
-			return StageResult{}, servicePolicyArgumentError(planErr)
+			return StageResult{}, planErr
 		}
 		fetched, err = rt.Fetch(ctx, FetchRequest{Plan: plan, Target: req.Target, OperationID: req.OperationID, ReleaseCommit: req.ReleaseCommit, StageReporter: req.StageReporter})
 	}
@@ -238,10 +281,6 @@ func (s *Service) stageRelease(ctx context.Context, rt syncRuntime, req StageReq
 		return StageResult{}, err
 	}
 	if err = dir.Close(); err != nil {
-		return StageResult{}, err
-	}
-	op, err := filesystem.New(ctx, s.layout, req.Auditor)
-	if err != nil {
 		return StageResult{}, err
 	}
 	_, err = op.AtomicRename(ctx, filesystem.RenameRequest{

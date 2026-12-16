@@ -20,6 +20,7 @@ import (
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
@@ -518,6 +519,27 @@ func TestCandidateService_VerifyDetectsDriftAndStagedVersionMismatch(t *testing.
 		}
 		return layout, service, input, stagedRepoDir
 	}
+
+	t.Run("frozen sync errors retain candidate identity", func(t *testing.T) {
+		layout, _, input, _ := setupValidCandidate(t, false)
+		// 原生锁完整，但临时安装根没有受管 uv；离线同步失败仍归属这个候选。
+		env, err := uv.NewProductionEnvironment(layout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, err := mirror.NewPolicy(mirror.PolicySpec{Offline: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = env.PrepareCandidate(t.Context(), uv.CandidatePrepareRequest{OperationID: input.OperationID, MirrorPolicy: policy})
+		var failure *uv.Error
+		if !errors.As(err, &failure) {
+			t.Fatalf("expected candidate error: %v", err)
+		}
+		if failure.Code() != protocol.CodeNetworkUnavailable || failure.Stage() != protocol.StageCandidatePrepare || failure.Details()["operationId"] != input.OperationID {
+			t.Fatalf("candidate error: %s, %s, %v", failure.Code(), failure.Stage(), failure.Details())
+		}
+	})
 
 	t.Run("legacy SDK explicitly declares dynamic version", func(t *testing.T) {
 		_, service, input, stagedDir := setupValidCandidate(t, true)

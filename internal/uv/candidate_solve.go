@@ -16,6 +16,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 )
 
 // CandidateService 承接受管 uv 按源隔离联合求解、独立候选准备与只读核验（T15.2 / #2442）。
@@ -80,6 +81,8 @@ type CandidateSolveResult struct {
 
 // CandidatePrepareRequest 描述基于原生锁准备独立候选 venv 的请求。
 type CandidatePrepareRequest struct {
+	Progress     func(relay.Progress) error
+	RelayLog     func(level, message string, fields map[string]any)
 	OperationID  string
 	MirrorPolicy mirror.Policy
 	Line         LineFunc
@@ -361,9 +364,27 @@ func (s *CandidateService) Prepare(
 			ProjectDir: prepareProjectDir, ProjectEnvDir: candidateVenvDir, OperationID: request.OperationID,
 			PythonVersion: plan.input.Target.PythonVersion, Commit: plan.input.Target.TargetSourceCommit,
 			MirrorPolicy: request.MirrorPolicy, Line: request.Line, frozen: true,
+			Progress: request.Progress, RelayLog: request.RelayLog,
 		})
 		if err != nil {
-			return CandidatePrepareResult{}, err
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return CandidatePrepareResult{}, err
+			}
+			// 冻结安装复用依赖同步的错误码和中继诊断，对外仍归属当前候选。
+			details := map[string]any{"operationId": request.OperationID, "source": plan.selectedSource.Key}
+			var failure *Error
+			if errors.As(err, &failure) {
+				candidate := *failure
+				candidate.stage = protocol.StageCandidatePrepare
+				candidate.details = mergeDetails(failure.details, details)
+				candidate.cause = err
+				return CandidatePrepareResult{}, &candidate
+			}
+			code := protocolErrorCode(err)
+			if code == "" {
+				code = protocol.CodeDependencySyncFailed
+			}
+			return CandidatePrepareResult{}, newError(code, protocol.StageCandidatePrepare, "独立候选环境安装失败，已保留当前可用环境", details, err)
 		}
 	} else {
 		args := []string{"sync", "--project", prepareProjectDir, "--python", plan.input.Target.PythonVersion, "--frozen", "--no-default-groups", "--no-install-workspace"}
