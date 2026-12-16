@@ -45,6 +45,8 @@ type ProbeTarget struct {
 
 // ProbeResult 是单个源的探测结果；Err 非空时 OK 为 false，其余数值为零。
 type ProbeResult struct {
+	// Cached 表示来自近期实测缓存，供中继复用，不计入本次测速事件。
+	Cached         bool
 	Source         Source
 	OK             bool
 	TTFB           time.Duration

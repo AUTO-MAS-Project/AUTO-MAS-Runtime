@@ -251,19 +251,31 @@ func (r *Ranker) Plan(ctx context.Context, policy Policy, kind Kind) (Plan, erro
 	}()
 
 	pinned, _ := policy.Preferred(kind)
-	ranked, results, err := r.probeAndRank(ctx, base, target, pinned)
-	if err != nil {
+	entry, cached := r.cache.loadShared(ctx, base, pinned)
+	if err := ctx.Err(); err != nil {
 		return Plan{}, err
+	}
+	ranked, results := entry.plan, entry.results
+	if !cached {
+		ranked, results, err = r.probeAndRank(ctx, base, target, pinned)
+		if err != nil {
+			return Plan{}, err
+		}
 	}
 	r.mu.Lock()
 	r.results[kind] = results
 	r.mu.Unlock()
+	if cached {
+		r.cache.storeAt(kind, seal, ranked, results, entry.storedAt)
+		return ranked, nil
+	}
 	r.cache.Store(kind, seal, ranked, results)
 	if r.ranked != nil {
 		if err := r.ranked(kind, ranked, append([]ProbeResult(nil), results...)); err != nil {
 			return Plan{}, err
 		}
 	}
+	r.cache.saveShared(ctx, base, pinned, results)
 	return ranked, nil
 }
 
