@@ -447,6 +447,10 @@ func (f *gitHTTPSFixture) serveDiscovery(
 		[]byte("# service=" + transport.UploadPackServiceName),
 		pktline.Flush,
 	}
+	if err := advertisement.Capabilities.Set(capability.AllowReachableSHA1InWant); err != nil {
+		f.failRequest(writer, http.StatusInternalServerError, err)
+		return
+	}
 	if err := advertisement.Capabilities.Set(capability.Shallow); err != nil {
 		f.failRequest(writer, http.StatusInternalServerError, fmt.Errorf("advertise shallow capability: %w", err))
 		return

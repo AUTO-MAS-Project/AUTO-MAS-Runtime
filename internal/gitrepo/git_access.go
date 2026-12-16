@@ -6,8 +6,9 @@ import (
 
 // repositoryAccess 将显示路径和调用方已取得的目录授权一起传给 Git。
 type repositoryAccess struct {
-	path  string
-	lease directoryLease
+	pinned string
+	path   string
+	lease  directoryLease
 }
 
 type gitFiles struct {

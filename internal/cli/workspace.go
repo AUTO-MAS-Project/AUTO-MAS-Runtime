@@ -161,6 +161,7 @@ func workspaceSyncCommand(deps *deps) *cobra.Command {
 		},
 	}
 	command.Flags().StringArray("version", nil, "目标版本（例如 v5.4.0-beta.1）")
+	command.Flags().String("release-commit", "", "安装包绑定的发行源码提交")
 	return command
 }
 
@@ -215,12 +216,14 @@ func runWorkspaceSync(
 		controlDone <- readErr
 	}()
 	binding := &workspaceLogBinding{}
+	pinned, _ := command.Flags().GetString("release-commit")
 	request := gitrepo.SyncRequest{
-		Target:      target,
-		Policy:      deps.global.mirrorPolicy,
-		OperationID: emitter.OperationID(),
-		PID:         uint32(os.Getpid()),
-		Emitter:     trackedEmitter,
+		ReleaseCommit: pinned,
+		Target:        target,
+		Policy:        deps.global.mirrorPolicy,
+		OperationID:   emitter.OperationID(),
+		PID:           uint32(os.Getpid()),
+		Emitter:       trackedEmitter,
 		LoggerFactory: func(
 			loggerContext context.Context,
 			command string,

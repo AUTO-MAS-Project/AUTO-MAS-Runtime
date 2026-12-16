@@ -67,6 +67,15 @@ func (c component) plan(ctx context.Context, l *config.Layout, first, rollback b
 	if err != nil {
 		return nil, err
 	}
+	if rollback && first {
+		if prev.Exists || active.Exists == cand.Exists {
+			return nil, errors.New("ambiguous first run swap")
+		}
+		if active.Exists {
+			return []move{{c.active, c.candidate, active.Identity}}, nil
+		}
+		return nil, nil
+	}
 	if rollback {
 		if !prev.Exists {
 			if !active.Exists || !cand.Exists {

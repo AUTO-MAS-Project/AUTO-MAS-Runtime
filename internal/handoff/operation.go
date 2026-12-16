@@ -50,8 +50,10 @@ type manifest struct {
 	Target                                   struct{ AppVersion, TargetSourceCommit string }
 	Backup                                   oparchive.Record
 	FailureEvidence                          struct {
-		ExcludedVersions map[string][]string
-		T02YanksStatus   string
+		ExcludedVersions   map[string][]string
+		T02YanksStatus     string
+		RestoreBeforeQuery bool
+		RecoveryResult     string
 	}
 	ProcessHandoff struct {
 		OldBackend *struct {
@@ -111,7 +113,8 @@ func confirmExit(ctx context.Context, l *config.Layout, m manifest) error {
 	}
 	old := m.ProcessHandoff.OldBackend
 	if old == nil {
-		if m.Kind == "first_run" || m.Kind == "existing_install_repair" {
+		// 直接运行安装器时没有旧进程交接，调用方已独占 mutation/backend 且事务为空。
+		if m.Kind == "first_run" || m.Kind == "existing_install_repair" || m.Kind == "full_upgrade" {
 			return nil
 		}
 		return fail("BACKEND_EXIT_UNCONFIRMED", true, errors.New("missing previous process identity"))
@@ -169,6 +172,16 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	if err != nil {
 		return nil, fail("INVALID_OPERATION", false, err)
 	}
+	if action == "discard-candidate" {
+		if m.Status != "needs_repair" || (m.Stage != "preparing" && m.Stage != "backing_up" && m.Stage != "handoff_pending" && m.Stage != "draining_and_preparing") {
+			return nil, fail("INVALID_STAGE", false, errors.New("discard requires unapplied repair candidate"))
+		}
+		dir, e := l.CandidateVenvDir(id)
+		if e != nil {
+			return nil, e
+		}
+		return cleanup(ctx, l, id, auditor, filesystem.DeleteCandidateVenv, dir)
+	}
 	if action == "settle" {
 		return settle(ctx, l, m, auditor)
 	}
@@ -213,6 +226,14 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		}
 		result["recoveryResult"] = "retained_new_sdk_restored_data"
 		return result, nil
+	}
+	// 无后端还原仅用于恢复数据后重新查询旧注册表，禁止用撤回的环境直接启动。
+	if rollback && m.FailureEvidence.RestoreBeforeQuery {
+		if m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad {
+			return nil, fail("INVALID_STAGE", false, errors.New("offline recovery requires a backup"))
+		}
+		m.FailureEvidence.ExcludedVersions = nil
+		m.FailureEvidence.T02YanksStatus = ""
 	}
 	switch m.FailureEvidence.T02YanksStatus {
 	case "", "ok", "yanked":
@@ -262,6 +283,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	}
 	var moves []move
 	unstarted := true
+	var revoked error
 	for _, c := range components {
 		checkCandidate := func(path string) error {
 			if c.repo {
@@ -308,7 +330,8 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 			for _, wheel := range verified.Wheels {
 				if err := uv.CheckExcludedVersion(wheel.Package, wheel.Version, m.FailureEvidence.ExcludedVersions); err != nil {
 					if errors.Is(err, uv.ErrVersionRevoked) {
-						return fail("VERSION_REVOKED", false, err)
+						revoked = err
+						continue
 					}
 					return fail("CANDIDATE_INVALID", false, err)
 				}
@@ -352,9 +375,27 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		}
 	}
 	if action == "verify-takeover" {
+		if revoked != nil {
+			return nil, fail("VERSION_REVOKED", false, revoked)
+		}
 		if len(moves) > 0 || !hasActivatedRevision(ctx, l, version, revision) {
 			return result, nil
 		}
+	}
+	// 换入中断后若发现撤包，只回退已发生的目录移动。此时后端从未启动，无须还原数据。
+	if revoked != nil {
+		if unstarted {
+			return nil, fail("VERSION_REVOKED", true, revoked)
+		}
+		moves = nil
+		for _, c := range components {
+			plan, e := c.plan(ctx, l, first, true, nil, nil)
+			if e != nil {
+				return nil, fail("ENVIRONMENT_MISMATCH", false, e)
+			}
+			moves = append(moves, plan...)
+		}
+		version, revision = m.Baseline.AppVersion, m.Baseline.SourceCommit
 	}
 	op, e := filesystem.New(ctx, l, auditor)
 	if e != nil {
@@ -377,10 +418,23 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 			return nil, fail("RENAME_FAILED", true, e)
 		}
 	}
-	if action != "verify-takeover" {
+	if rollback && m.FailureEvidence.RestoreBeforeQuery {
+		if e := oparchive.Restore(ctx, l, dataRoot, id, m.Backup, auditor); e != nil {
+			var pending *oparchive.CleanupPending
+			if !errors.As(e, &pending) {
+				return nil, fail("RESTORE_FAILED", true, e)
+			}
+			result["cleanupPending"] = true
+		}
+		result["dataRestored"] = true
+	}
+	if action != "verify-takeover" && !(first && revoked != nil) {
 		if e := state.PublishActivatedRevision(ctx, l, version, revision); e != nil {
 			return nil, fail("ENVIRONMENT_STATE_FAILED", true, e)
 		}
+	}
+	if revoked != nil {
+		return nil, fail("VERSION_REVOKED", true, revoked)
 	}
 	if rollback {
 		result["recoveryResult"] = "restored_previous"
@@ -419,6 +473,13 @@ var commit = regexp.MustCompile("^[0-9a-f]{40}$")
 func emptyData(root string) bool {
 	for _, name := range []string{"config", "data", "history"} {
 		entries, err := os.ReadDir(filepath.Join(root, name))
+		if name == "config" && len(entries) == 1 && entries[0].Name() == "frontend_config.json" && entries[0].Type().IsRegular() {
+			b, e := filesystem.ReadExternalFile(context.Background(), filepath.Join(root, name, entries[0].Name()), filesystem.MaxStateFileBytes)
+			var config struct{ InitializedVersion string }
+			if e == nil && json.Unmarshal(b, &config) == nil && config.InitializedVersion == "" {
+				continue
+			}
+		}
 		if !errors.Is(err, os.ErrNotExist) && (err != nil || len(entries) != 0) {
 			return false
 		}
@@ -432,19 +493,28 @@ func occupied(err error) bool {
 
 func settle(ctx context.Context, l *config.Layout, m manifest, auditor filesystem.Auditor) (map[string]any, error) {
 	id := m.OperationID
-	if m.Stage != "completed" || (m.Status != "ready" && m.Status != "cancelled" && m.Status != "rolled_back") {
+	restored := m.Kind == "full_upgrade" && m.Stage == "rolling_back" && m.Status == "needs_repair" && m.FailureEvidence.RecoveryResult == "retained_new_sdk_restored_data"
+	if !restored && (m.Stage != "completed" || (m.Status != "ready" && m.Status != "cancelled" && m.Status != "rolled_back")) {
 		return nil, fail("BUSINESS_NOT_READY", false, errors.New("settle requires a terminal operation"))
 	}
+	paths := []string{filepath.Join(l.AppRoot(), "runtime", "candidates", id)}
+	if m.Status == "ready" || restored {
+		if restored {
+			if err := checkSourceHead(l.RepoDir(), m.Target.TargetSourceCommit); err != nil {
+				return nil, fail("ENVIRONMENT_MISMATCH", false, err)
+			}
+		}
+		paths = append(paths, filepath.Join(l.AppRoot(), "runtime", "previous", id))
+	}
+	return cleanup(ctx, l, id, auditor, filesystem.DeleteHandoff, paths...)
+}
+
+func cleanup(ctx context.Context, l *config.Layout, id string, auditor filesystem.Auditor, kind filesystem.DeleteKind, paths ...string) (map[string]any, error) {
 	op, err := filesystem.New(ctx, l, auditor)
 	if err != nil {
 		return nil, err
 	}
-	areas := []string{"candidates"}
-	if m.Status == "ready" {
-		areas = append(areas, "previous")
-	}
-	for _, area := range areas {
-		path := filepath.Join(l.AppRoot(), "runtime", area, id)
+	for _, path := range paths {
 		info, e := filesystem.InspectManagedDirectory(ctx, l, path)
 		if occupied(e) {
 			return map[string]any{"cleanupPending": true}, nil
@@ -453,8 +523,7 @@ func settle(ctx context.Context, l *config.Layout, m manifest, auditor filesyste
 			return nil, e
 		}
 		if info.Exists {
-			deleted, e := op.RemoveTree(ctx, filesystem.DeleteRequest{Kind: filesystem.DeleteHandoff, OperationID: id,
-				ExpectedIdentity: info.Identity, Target: path, Reason: "operation-settled"})
+			deleted, e := op.RemoveTree(ctx, filesystem.DeleteRequest{Kind: kind, OperationID: id, ExpectedIdentity: info.Identity, Target: path, Reason: "operation-cleanup"})
 			if e != nil || deleted.Partial || !deleted.AuditCompleted {
 				return map[string]any{"cleanupPending": true}, nil
 			}

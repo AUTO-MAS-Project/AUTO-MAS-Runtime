@@ -292,6 +292,46 @@ func TestFirstRunExemptionRequiresEmptyUserData(t *testing.T) {
 	}
 }
 
+func TestStartupDirectUpgradeAndCandidateDiscard(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "full_upgrade"
+	f.m.ProcessHandoff.OldBackend = nil
+	f.m.Stage = "backing_up"
+	f.success(t, "backup-quiescent")
+	f.m.Status = "needs_repair"
+	staged := filepath.Join(filepath.Dir(f.cand), "repo", "tracked")
+	put(t, staged, "keep")
+	f.success(t, "discard-candidate")
+	checkText(t, staged, "keep")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+	if _, err := os.Stat(f.cand); !os.IsNotExist(err) {
+		t.Fatalf("candidate remained: %v", err)
+	}
+	f.m.Stage = "swapping"
+	_, err := f.run(t, "discard-candidate")
+	requireCode(t, err, "INVALID_STAGE")
+}
+
+func TestRevocationBeforeAnyMoveCanReplan(t *testing.T) {
+	f := setup(t)
+	f.m.FailureEvidence.ExcludedVersions = map[string][]string{"pkg": {"1"}}
+	_, err := f.run(t, "swap")
+	requireCode(t, err, "VERSION_REVOKED")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+}
+
+func TestRevokedDuringInterruptedSwap(t *testing.T) {
+	f := setup(t)
+	f.success(t, "swap")
+	f.m.FailureEvidence.ExcludedVersions = map[string][]string{"pkg": {"1"}}
+	for range 2 {
+		_, err := f.run(t, "swap")
+		requireCode(t, err, "VERSION_REVOKED")
+		checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+		checkText(t, filepath.Join(f.cand, "version"), "new")
+	}
+}
+
 func TestIdleLockWithoutProcessProof(t *testing.T) {
 	f := setup(t)
 	f.m.ProcessHandoff.OldBackend.PID = uint32(os.Getpid())

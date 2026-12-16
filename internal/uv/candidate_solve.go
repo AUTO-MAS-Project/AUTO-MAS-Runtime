@@ -165,6 +165,19 @@ func (s *CandidateService) Solve(
 		defer cancel()
 		_ = saveEvidence(writeCtx, "query_incomplete", "", "", "")
 	}
+	// 首装仅复用安装收据绑定、与本次需求完全一致的原生锁。按新的操作身份重新生成证据。
+	if raw, source := s.presetLock(input, sources); raw != nil {
+		if wheels, e := verifyLockForInput(raw, input, target, []SolverSource{source}); e == nil {
+			if e = filesystem.WriteManagedFile(ctx, s.layout, lockPath, raw); e != nil {
+				return CandidateSolveResult{}, e
+			}
+			sha := sha256Hex(raw)
+			if e = saveEvidence(ctx, "solved", source.Key, source.SimpleURL, sha); e != nil {
+				return CandidateSolveResult{}, e
+			}
+			return CandidateSolveResult{OperationID: request.OperationID, Outcome: "solved", SelectedSource: source.Key, SelectedIndexURL: source.SimpleURL, LockPath: relativeToAppRoot(s.layout, lockPath), LockSHA256: sha, LockSizeBytes: int64(len(raw)), EvidencePath: relativeToAppRoot(s.layout, evidencePath), UVVersion: FixedVersion, Wheels: wheels}, nil
+		}
+	}
 	for index, source := range sources {
 		if err := ctx.Err(); err != nil {
 			saveEvidenceOnCancel()
@@ -490,6 +503,56 @@ func (s *CandidateService) readEvidence(operationID string) (SolveEvidence, erro
 		return SolveEvidence{}, errors.New("evidence.json schemaVersion or operationId mismatch")
 	}
 	return evidence, nil
+}
+
+func (s *CandidateService) presetLock(input SolverInput, sources []SolverSource) ([]byte, SolverSource) {
+	var none SolverSource
+	if input.Baseline.EnvironmentDigest != "" || input.StagedSourceDir == "" || len(input.ExcludedVersions) > 0 {
+		return nil, none
+	}
+	root := s.layout.AppRoot()
+	if _, err := os.Lstat(s.layout.VenvDir()); !errors.Is(err, os.ErrNotExist) {
+		return nil, none
+	}
+	receipt, err := readManagedRegularFile(filepath.Join(root, ".auto-mas-version"), 1024)
+	if err != nil {
+		return nil, none
+	}
+	values := strings.Fields(string(receipt))
+	if len(values) != 2 || strings.TrimPrefix(values[0], "v") != strings.TrimPrefix(input.Target.AppVersion, "v") {
+		return nil, none
+	}
+	dir := filepath.Join(root, "resources", "preset")
+	manifest, err := readManagedRegularFile(filepath.Join(dir, "release.json"), maxUVLockFileBytes)
+	var release struct {
+		SHA256                  map[string]string
+		UVVersion, SourceCommit string
+	}
+	if err != nil || sha256Hex(manifest) != values[1] || json.Unmarshal(manifest, &release) != nil || release.UVVersion != FixedVersion || release.SourceCommit != input.Target.TargetSourceCommit {
+		return nil, none
+	}
+	read := func(name string) []byte {
+		b, e := readManagedRegularFile(filepath.Join(dir, name), maxUVLockFileBytes)
+		if e != nil || sha256Hex(b) != release.SHA256["resources/preset/"+name] {
+			return nil
+		}
+		return b
+	}
+	var preset SolverInput
+	if json.Unmarshal(read("solver-input.json"), &preset) != nil || len(preset.Sources) != 1 {
+		return nil, none
+	}
+	source := preset.Sources[0]
+	preset.OperationID, preset.StagedSourceDir, preset.Baseline, preset.Sources = input.OperationID, input.StagedSourceDir, input.Baseline, input.Sources
+	if preset.Digest() != input.Digest() {
+		return nil, none
+	}
+	for _, s := range sources {
+		if strings.TrimRight(s.SimpleURL, "/") == strings.TrimRight(source.SimpleURL, "/") {
+			return read("native.uv.lock"), s
+		}
+	}
+	return nil, none
 }
 
 func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput, policy mirror.Policy, stage protocol.Stage) ([]SolverSource, bool, error) {

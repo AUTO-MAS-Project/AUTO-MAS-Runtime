@@ -3,9 +3,11 @@ package cli
 import (
 	"context"
 	"errors"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/gitrepo"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
@@ -68,7 +70,8 @@ func environmentCheckCommand(deps *deps) *cobra.Command {
 }
 
 func environmentEnsureCommand(deps *deps) *cobra.Command {
-	return &cobra.Command{
+	var toolsID, commit string
+	cmd := &cobra.Command{
 		Use:   "ensure",
 		Short: "准备固定版本 uv",
 		Args:  cobra.NoArgs,
@@ -184,6 +187,42 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 					if err := emitM5Progress(emitter, protocol.StageUVVerify, protocol.ProgressSucceeded, "固定版本 uv 已就绪"); err != nil {
 						return sessionSuccess{}, err
 					}
+					if toolsID != "" {
+						layout := deps.global.layout
+						repo, e := layout.CandidateRepoDir(toolsID)
+						if e != nil || !protocol.ValidOperationID(toolsID) || len(commit) != 40 {
+							return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: protocol.StageWorkspaceVerify, message: "启动工具缺少有效的操作和目标提交"}
+						}
+						if e = gitrepo.VerifyTrackedCheckout(ctx, layout, repo, commit); e != nil {
+							return sessionSuccess{}, e
+						}
+						tools := filepath.Join(filepath.Dir(repo), "tools")
+						dir, e := filesystem.EnsureManagedDirectory(ctx, layout, tools)
+						if e != nil {
+							return sessionSuccess{}, e
+						}
+						if e = dir.Close(); e != nil {
+							return sessionSuccess{}, e
+						}
+						py, e := service.PreparePython(ctx, uv.PythonRequest{
+							ProjectDir: repo, ProjectEnvDir: tools, PythonInstallDir: layout.PythonDir(), CacheDir: layout.UVCacheDir(),
+							Commit: commit, MirrorPolicy: deps.global.mirrorPolicy, Line: uvLogLine(logger),
+						})
+						if e != nil {
+							return sessionSuccess{}, e
+						}
+						runner, e := uv.NewRunner(uv.RunnerConfig{Executable: executable, ProjectDir: repo, ProjectEnvDir: tools, PythonInstallDir: layout.PythonDir(), CacheDir: layout.UVCacheDir()})
+						if e != nil {
+							return sessionSuccess{}, e
+						}
+						args := []string{"sync", "--frozen", "--only-group", "startup", "--no-install-workspace", "--no-python-downloads", "--python", py.Spec.Version.String()}
+						if deps.global.mirrorPolicy.Offline() {
+							args = append(args, "--offline")
+						}
+						if _, e = runner.Run(ctx, args, uv.RunOptions{Stage: protocol.StageDependenciesSync, Line: uvLogLine(logger)}); e != nil {
+							return sessionSuccess{}, e
+						}
+					}
 					cleanupContext, cancelCleanup := m5TransactionCleanupContext(ctx)
 					removeErr := removeM5Transaction(cleanupContext, store, transaction)
 					cancelCleanup()
@@ -203,6 +242,9 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&toolsID, "tools-for", "", "仅同步候选源码的启动查询依赖")
+	cmd.Flags().StringVar(&commit, "release-commit", "", "核对启动查询使用的源码")
+	return cmd
 }
 
 func environmentRepairCommand(deps *deps) *cobra.Command {

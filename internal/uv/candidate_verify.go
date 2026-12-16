@@ -453,7 +453,7 @@ func verifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expect
 	if err != nil {
 		return fmt.Errorf("read staged source tree: %w", err)
 	}
-	// uv 使用工作树安装源码；版本材料必须是 HEAD 提交中登记的普通文件。
+	// 换入和后端启动使用暂存工作树，版本材料必须与 HEAD 中登记的普通文件一致。
 	read := func(name string) ([]byte, error) {
 		entry, err := tree.FindEntry(name)
 		if err != nil {

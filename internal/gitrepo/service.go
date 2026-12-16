@@ -52,6 +52,7 @@ type StageReporter func(protocol.Stage)
 
 // SyncRequest 描述一次 workspace sync 的外部依赖和稳定身份。
 type SyncRequest struct {
+	ReleaseCommit    string
 	UseCurrent       bool
 	Target           Target
 	Policy           mirror.Policy
@@ -450,7 +451,7 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 		return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, serviceStateWriteError(protocol.StageWorkspaceCheck, pendingErr))
 	}
 	prepared := pendingState.Command == "workspace stage" && pendingState.Stage == protocol.StageWorkspaceVerify
-	sameTarget := check.Healthy && check.Version == request.Target.Version() && check.Branch == request.Target.Branch()
+	sameTarget := (request.ReleaseCommit == "" || request.ReleaseCommit == check.Commit) && check.Healthy && check.Version == request.Target.Version() && check.Branch == request.Target.Branch()
 	// 本地恢复和启用已暂存版本都不消费远端源，只有查询或获取仓库才测速。
 	if !prepared && !plan.Offline() && !(sameTarget && request.UseCurrent) {
 		plan, err = s.buildPlan(ctx, request.Policy)
@@ -465,7 +466,7 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 		}
 	}
 	if !prepared && sameTarget {
-		unchanged := request.UseCurrent || plan.Offline()
+		unchanged := request.ReleaseCommit != "" || request.UseCurrent || plan.Offline()
 		if !unchanged {
 			commit, err := s.resolveRemote(ctx, plan, request.Target)
 			unchanged = err == nil && commit == check.Commit
@@ -496,10 +497,13 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 		if err := advanceTransactions(ctx, runtime, &mutation, &update, protocol.StageWorkspaceClone); err != nil {
 			return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, err)
 		}
-		fetched, err = runtime.Fetch(ctx, FetchRequest{Plan: plan, Target: request.Target, OperationID: request.OperationID, StageReporter: request.StageReporter})
+		fetched, err = runtime.Fetch(ctx, FetchRequest{ReleaseCommit: request.ReleaseCommit, Plan: plan, Target: request.Target, OperationID: request.OperationID, StageReporter: request.StageReporter})
 		if err != nil {
 			return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, err)
 		}
+	}
+	if request.ReleaseCommit != "" && request.ReleaseCommit != fetched.Revision.Commit() {
+		return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, serviceInvalidArgumentError(errors.New("release source does not match installer commit")))
 	}
 	update.TargetCommit = fetched.Revision.Commit()
 	if check.Healthy {
@@ -796,7 +800,7 @@ func preserveUpdateTransaction(
 }
 
 func validateSyncRequest(request SyncRequest) error {
-	if request.Target.validate() != nil {
+	if request.Target.validate() != nil || (request.ReleaseCommit != "" && !validCommit(request.ReleaseCommit)) {
 		return serviceInvalidVersionError()
 	}
 	if request.OperationID == "" || request.PID == 0 ||
