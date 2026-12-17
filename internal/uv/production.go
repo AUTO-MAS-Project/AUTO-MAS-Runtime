@@ -365,6 +365,7 @@ func (s *ProductionEnvironment) candidateService() (*CandidateService, error) {
 	if err != nil {
 		return nil, err
 	}
+	candidate.preparePython = s.PreparePython
 	candidate.syncFrozen = s.SyncDependencies
 	return candidate, nil
 }

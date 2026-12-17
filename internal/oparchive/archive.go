@@ -283,6 +283,11 @@ func consume(f *zip.File, name string, extract bool) error {
 }
 
 func inspect(filename, want, dest string) (sum, comment string, err error) {
+	return checkArchive(filename, want, func(z *zip.Reader) error { return visit(z, dest) })
+}
+
+// 归档哈希和目录校验使用同一个打开的文件。历史备份筛选和实际还原还会逐项读出内容。
+func checkArchive(filename, want string, check func(*zip.Reader) error) (sum, comment string, err error) {
 	info, err := os.Lstat(filename)
 	if err != nil {
 		return "", "", err
@@ -310,7 +315,7 @@ func inspect(filename, want, dest string) (sum, comment string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	return sum, z.Comment, visit(z, dest)
+	return sum, z.Comment, check(z)
 }
 
 func checkRecord(id string, r Record) error {
@@ -359,7 +364,9 @@ func VerifyAtStop(ctx context.Context, root, id string, r Record) error {
 	if r.VerifiedAtStop == "pending" {
 		return errors.New("backup has not been verified at stop")
 	}
-	_, watermark, err := inspect(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, "")
+	// 停稳备份由本进程写出并记录 SHA-256，复用的在线备份已经逐项读过。
+	// 复核相同字节、目录结构与三目录水位即可，无需再次解压到空设备。
+	_, watermark, err := checkArchive(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, validateEntries)
 	if err != nil {
 		return err
 	}
@@ -429,7 +436,7 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	if current != captured {
 		return Record{}, errors.New("source changed during quiescent backup")
 	}
-	// 发布前仍检查目录、重名和数据库伴随文件。换入前 VerifyAtStop 再完整校验归档内容。
+	// 发布前仍检查目录、重名和数据库伴随文件。换入前 VerifyAtStop 复核原字节的 SHA-256。
 	archive, err := zip.OpenReader(tmp.Name())
 	if err != nil {
 		return Record{}, err

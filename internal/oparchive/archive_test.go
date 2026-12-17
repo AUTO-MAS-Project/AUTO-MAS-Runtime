@@ -173,6 +173,9 @@ func TestRestore_RejectsInvalidArchiveBeforeSwitch(t *testing.T) {
 				}
 			}
 			f.Close()
+			if err := VerifyAtStop(t.Context(), root, operationID, r); err == nil || errors.Is(err, ErrSourceChanged) {
+				t.Fatalf("accepted corrupt archive or treated it as dirty data: %v", err)
+			}
 			var audit restoreAudit
 			if err := Restore(t.Context(), restoreLayout(t, t.TempDir()), root, operationID, r, &audit); err == nil {
 				t.Fatal("accepted invalid archive")

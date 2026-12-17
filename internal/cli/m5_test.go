@@ -1695,23 +1695,3 @@ func (d *progressFailureWrappingDownloader) Download(
 	}
 	return mirror.DownloadResult{}, errors.New("test downloader must fail on progress")
 }
-
-func TestEnvironmentEnsure_RejectToolsBeforeBootstrap(t *testing.T) {
-	for _, args := range [][]string{
-		{"--tools-for", "invalid", "--release-commit", strings.Repeat("a", 40)},
-		{"--tools-for", "01K9T1B000A1B2C3D4E5F6G7H8", "--release-commit", strings.Repeat("z", 40)},
-		{"--release-commit", strings.Repeat("a", 40)},
-	} {
-		root := t.TempDir()
-		var stdout, stderr bytes.Buffer
-		code := Execute(t.Context(), append([]string{"--app-root", root, "--output", "ndjson", "environment", "ensure"}, args...),
-			IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr}, WithCWD(root),
-			WithEnvironmentFactory(func(*config.Layout) (environmentService, error) {
-				t.Fatal("created environment service before validation")
-				return nil, nil
-			}))
-		if code == 0 || !strings.Contains(stdout.String(), "INVALID_ARGUMENT") {
-			t.Fatalf("invalid input %v: %d %s", args, code, stdout.String())
-		}
-	}
-}

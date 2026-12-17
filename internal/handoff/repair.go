@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -15,19 +16,12 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 )
 
-// 握手失败不意味着迁移写盘。标记由本次后端在迁移临界区写入，水位与备份来自同一操作。
+// 插件发现和配置加载也可能早于迁移写盘。停稳后以同批三目录的实际水位为准。
 func retainCurrent(ctx context.Context, l *config.Layout, root string, m manifest, a filesystem.Auditor, result map[string]any) (map[string]any, error) {
 	id := m.OperationID
 	result["recoveryResult"] = "retained_current"
 	result["dataRestored"] = false
-	mark, err := filesystem.ReadExternalFile(ctx, filepath.Join(root, "backup", id+".migration"), 64)
-	if errors.Is(err, os.ErrNotExist) {
-		return result, nil
-	}
-	if err != nil || string(mark) != "started" {
-		return nil, fail("RESTORE_FAILED", true, errors.New("invalid migration evidence"))
-	}
-	err = oparchive.VerifyAtStop(ctx, root, id, m.Backup)
+	err := oparchive.VerifyAtStop(ctx, root, id, m.Backup)
 	if err == nil {
 		return result, nil
 	}
@@ -73,8 +67,11 @@ func historicalBackup(ctx context.Context, l *config.Layout, root string, m mani
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	var best oparchive.Record
-	var latest time.Time
+	type historyItem struct {
+		when   time.Time
+		backup oparchive.Record
+	}
+	var items []historyItem
 	for _, entry := range entries {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -89,18 +86,28 @@ func historicalBackup(ctx context.Context, l *config.Layout, root string, m mani
 		}
 		r := prior.Backup
 		when, e := time.Parse(time.RFC3339Nano, r.CompletedAt)
-		if e == nil && when.After(latest) && r.VerifiedAtStop != "pending" && oparchive.Verify(root, id, r) == nil {
-			best, latest = r, when
+		if e == nil && r.BackupID == id && r.VerifiedAtStop != "pending" {
+			items = append(items, historyItem{when, r})
 		}
 	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].when.After(items[j].when) })
 	result := map[string]any{"oldBackendExited": true}
-	if !latest.IsZero() {
+	var best oparchive.Record
+	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if oparchive.Verify(root, item.backup.BackupID, item.backup) != nil {
+			continue
+		}
+		best = item.backup
 		result["backup"] = best
+		break
 	}
 	if action == "latest-backup" {
 		return result, nil
 	}
-	if latest.IsZero() || m.RestoreBackupID != best.BackupID || m.RestoreBackupSHA256 != best.ArchiveSHA256 {
+	if best.BackupID == "" || m.RestoreBackupID != best.BackupID || m.RestoreBackupSHA256 != best.ArchiveSHA256 {
 		return nil, fail("BACKUP_INVALID", false, errors.New("backup unavailable or changed"))
 	}
 	if err := oparchive.Restore(ctx, l, root, best.BackupID, best, a); err != nil {
