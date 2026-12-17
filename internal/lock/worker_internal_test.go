@@ -5,6 +5,7 @@ package lock
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -767,5 +768,19 @@ func testWorkerOperationErrors(t *testing.T) {
 				injectedErr,
 			)
 		})
+	}
+}
+
+func TestWorkerAvoidsNonTerminatingInitialThread(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	current := windows.GetCurrentThreadId()
+	ids := make(chan uint32, 1)
+	onWorkerThread(current, func() {
+		ids <- windows.GetCurrentThreadId()
+		runtime.UnlockOSThread()
+	})
+	if id := waitValue(t, ids, "replacement worker"); id == current {
+		t.Fatal("worker reused the process initial thread")
 	}
 }

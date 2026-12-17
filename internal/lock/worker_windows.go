@@ -167,16 +167,9 @@ func newSet(
 		closeDone: make(chan struct{}),
 		api:       api,
 	}
-	go runWorker(
-		ctx,
-		api,
-		root,
-		backendName,
-		mutationName,
-		handshake,
-		ready,
-		set.requests,
-	)
+	go onWorkerThread(initialThreadID, func() {
+		runWorker(ctx, api, root, backendName, mutationName, handshake, ready, set.requests)
+	})
 	thread := <-handshake
 	if thread.err != nil {
 		return nil, thread.err
@@ -322,6 +315,28 @@ func (s *Set) finishThread(exit workerExit) error {
 	return errors.Join(exit.err, waitErr, threadCloseErr)
 }
 
+// Go 在进程初始线程上执行包初始化。当绑定它的 goroutine 退出时，
+// runtime.mexit 会永久停放该线程。它无法触发互斥量的 WAIT_ABANDONED。
+var initialThreadID = windows.GetCurrentThreadId()
+
+// worker 在所有权不确定时依赖线程真正退出。若恰好落在初始线程，
+// 暂时占住它，直到替代 goroutine 已绑定另一条线程。解绑定由 worker 负责。
+func onWorkerThread(initial uint32, worker func()) {
+	runtime.LockOSThread()
+	if windows.GetCurrentThreadId() != initial {
+		worker()
+		return
+	}
+	pinned := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		close(pinned)
+		worker()
+	}()
+	<-pinned
+	runtime.UnlockOSThread()
+}
+
 func runWorker(
 	ctx context.Context,
 	api windowsAPI,
@@ -332,7 +347,6 @@ func runWorker(
 	ready chan<- workerReady,
 	requests <-chan workerRequest,
 ) {
-	runtime.LockOSThread()
 	currentProcess := api.currentProcess()
 	currentThread := api.currentThread()
 	var thread windows.Handle
