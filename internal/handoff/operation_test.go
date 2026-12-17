@@ -204,6 +204,9 @@ func TestHotUpdatePartialPair(t *testing.T) {
 	if e := os.Rename(f.cand, f.l.VenvDir()); e != nil {
 		t.Fatal(e)
 	}
+	if r := f.success(t, "verify-takeover"); r["venvState"] != "installed" || r["sourceState"] != "pending" || r["nextStep"] != "resume_swap" {
+		t.Fatal(r)
+	}
 	f.success(t, "swap")
 	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "target")
 	f.m.Stage = "rolling_back"
@@ -219,6 +222,7 @@ func TestFullUpgradeRestoresDataKeepsEnvironment(t *testing.T) {
 	f.m.Kind = "full_upgrade"
 	f.success(t, "swap")
 	f.m.Stage = "rolling_back"
+	put(t, filepath.Join(f.data, "backup", opID+".migration"), "started")
 	put(t, filepath.Join(f.data, "config", "file"), "bad")
 	r := f.success(t, "recover")
 	if r["recoveryResult"] != "retained_new_sdk_restored_data" {
@@ -265,8 +269,15 @@ func TestRevocationBothDirections(t *testing.T) {
 		if previous {
 			act = "recover"
 		}
-		_, e := f.run(t, act)
-		requireCode(t, e, "VERSION_REVOKED")
+		r, e := f.run(t, act)
+		if previous {
+			if e != nil || r["recoveryResult"] != "retained_current" {
+				t.Fatal(r, e)
+			}
+			checkText(t, filepath.Join(f.prev, "version"), "old")
+		} else {
+			requireCode(t, e, "VERSION_REVOKED")
+		}
 	}
 }
 func TestFirstRunExemptionRequiresEmptyUserData(t *testing.T) {
@@ -300,9 +311,12 @@ func TestStartupDirectUpgradeAndCandidateDiscard(t *testing.T) {
 	f.success(t, "backup-quiescent")
 	f.m.Status = "needs_repair"
 	staged := filepath.Join(filepath.Dir(f.cand), "repo", "tracked")
-	put(t, staged, "keep")
+	put(t, staged, "temporary")
+	put(t, filepath.Join(filepath.Dir(f.cand), "tools", "tool"), "temporary")
 	f.success(t, "discard-candidate")
-	checkText(t, staged, "keep")
+	if _, err := os.Stat(filepath.Dir(f.cand)); !os.IsNotExist(err) {
+		t.Fatalf("operation materials remain: %v", err)
+	}
 	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
 	if _, err := os.Stat(f.cand); !os.IsNotExist(err) {
 		t.Fatalf("candidate remained: %v", err)
@@ -327,8 +341,9 @@ func TestRevokedDuringInterruptedSwap(t *testing.T) {
 	for range 2 {
 		_, err := f.run(t, "swap")
 		requireCode(t, err, "VERSION_REVOKED")
-		checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
-		checkText(t, filepath.Join(f.cand, "version"), "new")
+		// 候选与旧版本同时在排除集，保持阻断，禁止把旧目录换回。
+		checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+		checkText(t, filepath.Join(f.prev, "version"), "old")
 	}
 }
 
@@ -508,13 +523,26 @@ func TestHotUpdateSourceOnlyCancelled(t *testing.T) {
 	}
 }
 
-func TestHotUpdateSourceOnly(t *testing.T) {
+func interruptLegacySourceSwap(t *testing.T, f *fixture) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(f.prev), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.l.RepoDir(), filepath.Join(filepath.Dir(f.prev), "repo")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacySourceOnlyRequiresReplanUnlessAlreadyMoved(t *testing.T) {
 	f := setupSourceOnly(t)
 	f.verifyErr = errors.New("unexpected candidate venv verification")
 	before, err := os.Stat(f.l.VenvDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, err = f.run(t, "swap")
+	requireCode(t, err, "CANDIDATE_INVALID")
+	interruptLegacySourceSwap(t, f)
 	for range 2 {
 		r := f.success(t, "swap")
 		if r["environmentDigest"] != f.m.Baseline.EnvironmentDigest || r["preservedPrevious"].(map[string]any)["venvDir"] != nil {
@@ -555,5 +583,131 @@ func TestHotUpdateSourceOnlyRejectsDrift(t *testing.T) {
 			}
 			checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
 		})
+	}
+}
+
+func TestRetainBeforeMigrationAndBlockEarlySettle(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "full_upgrade"
+	f.success(t, "swap")
+	f.m.Stage = "rolling_back"
+	put(t, filepath.Join(f.data, "config", "file"), "untouched")
+	r := f.success(t, "recover")
+	checkText(t, filepath.Join(f.data, "config", "file"), "untouched")
+	if r["recoveryResult"] != "retained_current" || r["dataRestored"] != false {
+		t.Fatal(r)
+	}
+	f.m.Status = "needs_repair"
+	f.m.FailureEvidence.RecoveryResult = "retained_new_sdk_restored_data"
+	_, err := f.run(t, "settle")
+	requireCode(t, err, "BUSINESS_NOT_READY")
+	checkText(t, filepath.Join(f.prev, "version"), "old")
+}
+
+func TestYankedPreviousCannotBeRestoredOffline(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "same_sdk_hot_update"
+	f.m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
+	f.m.Target.TargetSourceCommit = initRepo(t, filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir), "target")
+	f.success(t, "swap")
+	f.m.Stage = "rolling_back"
+	f.m.FailureEvidence.ExcludedVersions = map[string][]string{"pkg": {"1.0.0"}}
+	f.m.FailureEvidence.RestoreBeforeQuery = true
+	f.m.Backup.RestoreRequiredBeforeConfigLoad = true
+	f.m.FailureEvidence.T02YanksStatus = "incomplete"
+	put(t, filepath.Join(f.data, "backup", opID+".migration"), "started")
+	put(t, filepath.Join(f.data, "config", "file"), "dirty")
+	r := f.success(t, "recover")
+	if r["recoveryResult"] != "retained_current" || r["dataRestored"] != true {
+		t.Fatal(r)
+	}
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "target")
+	checkText(t, filepath.Join(f.prev, "version"), "old")
+	checkText(t, filepath.Join(f.data, "config", "file"), "config")
+}
+
+func TestRestoreVerifiedHistoryOnly(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "existing_install_repair"
+	f.m.Stage = "verifying_boot"
+	f.m.Status = "needs_repair"
+	if r := f.success(t, "latest-backup"); r["backup"] != nil {
+		t.Fatal(r)
+	}
+	prior := f.m
+	prior.OperationID = "01K9T1B000A1B2C3D4E5F6G7H9"
+	prior.Stage = "completed"
+	prior.Status = "ready"
+	var err error
+	prior.Backup, err = oparchive.Backup(t.Context(), f.data, prior.OperationID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(f.l.OperationsDir(), "history", prior.OperationID+".json"), string(b))
+	r := f.success(t, "latest-backup")
+	if r["backup"].(oparchive.Record).BackupID != prior.OperationID {
+		t.Fatal(r)
+	}
+	f.m.RestoreBackupID = prior.OperationID
+	f.m.RestoreBackupSHA256 = prior.Backup.ArchiveSHA256
+	put(t, filepath.Join(f.data, "config", "file"), "failed")
+	f.success(t, "restore-backup")
+	checkText(t, filepath.Join(f.data, "config", "file"), "config")
+	put(t, filepath.Join(f.data, prior.Backup.ArchivePath), "corrupt")
+	if r := f.success(t, "latest-backup"); r["backup"] != nil {
+		t.Fatal(r)
+	}
+	_, err = f.run(t, "restore-backup")
+	requireCode(t, err, "BACKUP_INVALID")
+}
+
+func TestRetainedPreviousOnlyRemovedOnSuccessfulRepair(t *testing.T) {
+	f := setup(t)
+	prior := f.m
+	prior.OperationID = "01K9T1B000A1B2C3D4E5F6G7H9"
+	prior.Kind = "full_upgrade"
+	prior.Stage = "rolling_back"
+	prior.Status = "needs_repair"
+	prior.FailureEvidence.RecoveryResult = "retained_current"
+	b, err := json.Marshal(prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(f.l.OperationsDir(), "history", prior.OperationID+".json"), string(b))
+	copy := filepath.Join(f.l.AppRoot(), "runtime", "previous", prior.OperationID, "venv", "version")
+	put(t, copy, "pre-upgrade")
+	f.m.RetainedOperations = []string{prior.OperationID}
+	f.m.Stage = "preparing"
+	_, err = f.run(t, "settle")
+	requireCode(t, err, "BUSINESS_NOT_READY")
+	checkText(t, copy, "pre-upgrade")
+	f.m.Stage = "completed"
+	f.m.Status = "ready"
+	f.success(t, "settle")
+	if _, err = os.Stat(copy); !os.IsNotExist(err) {
+		t.Fatalf("old environment was not cleaned: %v", err)
+	}
+	f.success(t, "settle")
+}
+
+func TestRetainCleanMigrationDoesNotReplaceData(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "full_upgrade"
+	f.success(t, "swap")
+	f.m.Stage = "rolling_back"
+	put(t, filepath.Join(f.data, "backup", opID+".migration"), "started")
+	before, err := os.Stat(filepath.Join(f.data, "data", "file"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := f.success(t, "recover")
+	after, err := os.Stat(filepath.Join(f.data, "data", "file"))
+	if err != nil || !os.SameFile(before, after) || result["dataRestored"] != false {
+		t.Fatal(result, err)
 	}
 }

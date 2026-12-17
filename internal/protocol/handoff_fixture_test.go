@@ -23,7 +23,7 @@ var (
 	validBackupExecutors = []string{"python_online", "runtime_startup", "none"}
 	validVerifiedAtStop  = []string{"pending", "reused", "rebacked_up", "created_quiescent", "not_needed"}
 	validOutcomes        = []string{"none", "unsolvable", "query_incomplete", "prepare_failed", "swap_failed", "startup_failed", "cancelled"}
-	validRecoveryResults = []string{"not_needed", "restored_previous", "retained_new_sdk_restored_data", "repair_required"}
+	validRecoveryResults = []string{"not_needed", "restored_previous", "retained_new_sdk_restored_data", "retained_current", "repair_required"}
 	commitHexRE          = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
@@ -106,6 +106,7 @@ type interruptedSuite struct {
 			TargetInstallComplete *bool `json:"targetInstallComplete"`
 		} `json:"observedAtRestart"`
 		ExpectedDecision struct {
+			Action                           string  `json:"action"`
 			CheckedBeforeActiveProtocolGuard *bool   `json:"checkedBeforeActiveProtocolGuard"`
 			MutateOrDeleteRecord             *bool   `json:"mutateOrDeleteRecord"`
 			ForbidUnsolvableClassification   *bool   `json:"forbidUnsolvableClassification"`
@@ -311,8 +312,9 @@ func TestHandoffFixtures_WalkthroughsAndInterruptedCases(t *testing.T) {
 	if c := suite.Cases["fullUpgradeInstalledTakeover"]; c.ObservedAtRestart == nil ||
 		c.ObservedAtRestart.InstallerActive == nil || *c.ObservedAtRestart.InstallerActive ||
 		c.ObservedAtRestart.TargetInstallComplete == nil || !*c.ObservedAtRestart.TargetInstallComplete ||
-		c.ExpectedDecision.RetryStage == nil || *c.ExpectedDecision.RetryStage != "backing_up" {
-		t.Error("fullUpgradeInstalledTakeover requires installerActive=false, targetInstallComplete=true -> backing_up")
+		c.ExpectedDecision.RetryStage == nil || *c.ExpectedDecision.RetryStage != "preparing" ||
+		c.ExpectedDecision.Action != "resolve_and_verify_confirmation" {
+		t.Error("fullUpgradeInstalledTakeover requires installerActive=false, targetInstallComplete=true -> preparing")
 	}
 	if c := suite.Cases["installerIncompleteBlocksTakeover"]; c.ObservedAtRestart == nil ||
 		c.ObservedAtRestart.InstallerActive == nil || !*c.ObservedAtRestart.InstallerActive ||
@@ -328,6 +330,7 @@ func TestHandoffFixtures_WalkthroughsAndInterruptedCases(t *testing.T) {
 		c.Record.Backup.Executor != "runtime_startup" || c.Record.Backup.VerifiedAtStop != "created_quiescent" ||
 		c.ExpectedDecision.RetryStage == nil || *c.ExpectedDecision.RetryStage != "rolling_back" ||
 		c.ExpectedDecision.ExpectedPostRecoveryStatus != "rolled_back" ||
+		c.ExpectedDecision.Action != "restore_at_stop_then_recheck_yanks" ||
 		c.ExpectedDecision.ExpectedPostRecoveryResult != "restored_previous" ||
 		c.ExpectedDecision.RecordSkippedCommit == "" {
 		t.Errorf("failedSwapRollback invariants failed: status=%q backup=%+v decision=%+v", c.Record.Status, c.Record.Backup, c.ExpectedDecision)

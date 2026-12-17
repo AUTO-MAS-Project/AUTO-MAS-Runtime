@@ -50,7 +50,7 @@ func operationGroup(deps *deps) *cobra.Command {
 			return sessionSuccess{message: "已释放交接锁"}, err
 		})
 	}})
-	for _, action := range []string{"baseline-digest", "verify-takeover", "backup-quiescent", "swap", "recover", "settle", "discard-candidate"} {
+	for _, action := range []string{"baseline-digest", "verify-takeover", "backup-quiescent", "swap", "recover", "latest-backup", "restore-backup", "settle", "discard-candidate"} {
 		cmd := &cobra.Command{Use: action, Args: cobra.NoArgs, Short: "执行 " + action, RunE: func(cmd *cobra.Command, _ []string) error {
 			if protocol.ValidOperationID(id) {
 				deps.handoffID = id
