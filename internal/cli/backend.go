@@ -42,7 +42,6 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 	var reuseManagedEnvironment bool
 	var startReason string
 	var timedResumeFrom string
-	var restoreManifest string
 	var operationID string
 	command := &cobra.Command{
 		Use:   "supervise",
@@ -51,7 +50,6 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			startReason = supervisionOption(startReason, "AUTO_MAS_START_REASON")
 			timedResumeFrom = supervisionOption(timedResumeFrom, "AUTO_MAS_TIMED_RESUME_FROM")
-			restoreManifest = supervisionOption(restoreManifest, "AUTO_MAS_RESTORE_MANIFEST")
 			operationID = supervisionOption(operationID, "AUTO_MAS_OPERATION_ID")
 			deps.exitCode = runBackendSuperviseSession(
 				deps.ctx,
@@ -63,7 +61,6 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 					operationID:     operationID,
 					startReason:     startReason,
 					timedResumeFrom: timedResumeFrom,
-					restoreManifest: restoreManifest,
 				},
 				func(ctx context.Context, emitter *protocol.Emitter, mailbox *backend.ControlMailbox, control *backendControl) (sessionSuccess, error) {
 					if mode == "" {
@@ -84,7 +81,7 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 							cause:   errors.New("backend mode is unsupported"),
 						}
 					}
-					if err := (supervisionHandoff{operationID: operationID, startReason: startReason, timedResumeFrom: timedResumeFrom, restoreManifest: restoreManifest}).validate(protocol.StageBackendSpawn); err != nil {
+					if err := (supervisionHandoff{operationID: operationID, startReason: startReason, timedResumeFrom: timedResumeFrom}).validate(protocol.StageBackendSpawn); err != nil {
 						return sessionSuccess{}, err
 					}
 					if mode == backendModeDevelopment {
@@ -159,7 +156,6 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 						HandoffOperationID:       operationID,
 						StartReason:              startReason,
 						TimedResumeFrom:          timedResumeFrom,
-						RestoreManifest:          restoreManifest,
 						RuntimePID:               uint32(pid),
 						Mode:                     backend.Mode(mode),
 						DevelopmentRepo:          repo,
@@ -190,7 +186,6 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 	command.Flags().BoolVar(&reuseManagedEnvironment, "reuse-managed-environment", false, "development 模式复用 app-root 已初始化的受管虚拟环境")
 	command.Flags().StringVar(&startReason, "start-reason", "", "后端启动原因：normal、restart 或 update_restart")
 	command.Flags().StringVar(&timedResumeFrom, "timed-resume-from", "", "定时任务恢复基准时间（RFC3339）")
-	command.Flags().StringVar(&restoreManifest, "restore-manifest", "", "配置恢复操作记录的绝对路径")
 	command.Flags().StringVar(&operationID, "operation-id", "", "复用已有的 26 位规范 ULID 操作编号")
 	command.Flags().BoolVar(&deferBusinessStart, "defer-business-start", false, "等待桌面确认后放行自动业务")
 	command.Flags().StringVar(
@@ -213,7 +208,6 @@ type supervisionHandoff struct {
 	operationID     string
 	startReason     string
 	timedResumeFrom string
-	restoreManifest string
 }
 
 // validate 在启动后端前校验交接字段，非法时按 INVALID_ARGUMENT 报出具体字段，
@@ -233,12 +227,6 @@ func (h supervisionHandoff) validate(stage protocol.Stage) error {
 	if h.timedResumeFrom != "" {
 		if _, err := time.Parse(time.RFC3339, h.timedResumeFrom); err != nil {
 			return invalid("timed-resume-from", "定时恢复基准时间无效", fmt.Errorf("timed-resume-from is invalid: %w", err))
-		}
-	}
-	if h.restoreManifest != "" {
-		cleaned := filepath.Clean(h.restoreManifest)
-		if !filepath.IsAbs(cleaned) || strings.ContainsRune(cleaned, '\x00') {
-			return invalid("restore-manifest", "恢复清单路径无效", errors.New("restore-manifest must be an absolute path"))
 		}
 	}
 	return nil

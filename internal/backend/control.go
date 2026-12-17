@@ -897,7 +897,6 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 			restartRequest.HandoffOperationID = ""
 			restartRequest.StartReason = "restart"
 			restartRequest.TimedResumeFrom = ""
-			restartRequest.RestoreManifest = ""
 			stateSnapshot.set(protocol.StageBackendRestart, protocol.StateRestarting, map[string]any{})
 			if err := s.emitState(request.Emitter, protocol.StageBackendRestart, protocol.StateRestarting, "后端正在重启", map[string]any{}); err != nil {
 				return err
@@ -1443,7 +1442,6 @@ func (s *ManagedSupervisor) startControlAttempt(ctx context.Context, request Req
 			OperationID:     request.HandoffOperationID,
 			StartReason:     defaultStartReason(request.StartReason),
 			TimedResumeFrom: request.TimedResumeFrom,
-			RestoreManifest: request.RestoreManifest,
 		},
 		Infrastructure: s.infrastructure,
 		Port:           request.Port,

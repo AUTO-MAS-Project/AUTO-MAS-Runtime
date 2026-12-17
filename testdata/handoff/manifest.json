@@ -15,8 +15,8 @@
     },
     {
       "file": "online-batch-success.json",
-      "sizeBytes": 5756,
-      "sha256": "3260946470617d670b078d246c82c5de8adfe66bf0e167c385d1c91a217a2b79"
+      "sizeBytes": 5820,
+      "sha256": "9a11244f65948f026e5ddfc4593a627cf0c55fabb2c58a737f68e00b5bc66cd4"
     },
     {
       "file": "query-incomplete.json",

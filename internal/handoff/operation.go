@@ -56,10 +56,9 @@ type manifest struct {
 	RestoreBackupID     string
 	RestoreBackupSHA256 string
 	FailureEvidence     struct {
-		ExcludedVersions   map[string][]string
-		T02YanksStatus     string
-		RestoreBeforeQuery bool
-		RecoveryResult     string
+		ExcludedVersions map[string][]string
+		T02YanksStatus   string
+		RecoveryResult   string
 	}
 	ProcessHandoff struct {
 		OldBackend *struct {
@@ -242,7 +241,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		if err := oparchive.Verify(dataRoot, id, m.Backup); err != nil {
 			return nil, fail("BACKUP_INVALID", false, err)
 		}
-		if m.FailureEvidence.RestoreBeforeQuery && (m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad) {
+		if m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad {
 			return nil, fail("INVALID_STAGE", false, errors.New("offline recovery requires a backup"))
 		}
 	}
@@ -475,7 +474,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		// 未发布任何被撤回的版本。即使回执丢失，重放 swap 也会观察到相同的隔离状态。
 		return map[string]any{"oldBackendExited": true, "nextStage": "preparing", "previousParked": true}, nil
 	}
-	if rollback && m.Kind != "online_plugin_batch" && m.FailureEvidence.RestoreBeforeQuery {
+	if rollback {
 		if e := oparchive.Restore(ctx, l, dataRoot, id, m.Backup, auditor); e != nil {
 			var pending *oparchive.CleanupPending
 			if !errors.As(e, &pending) {
@@ -495,7 +494,6 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	}
 	if rollback {
 		result["recoveryResult"] = "restored_previous"
-		result["restoreManifest"] = manifestPath(l)
 		if m.Kind == "same_sdk_hot_update" {
 			result["skippedCommit"] = m.Target.TargetSourceCommit
 		}

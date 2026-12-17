@@ -25,7 +25,6 @@ type SupervisionLaunchContext struct {
 	OperationID     string
 	StartReason     string
 	TimedResumeFrom string
-	RestoreManifest string
 }
 
 // SupervisionInfrastructure 描述按增补 1 C11 下发给后端的受管基础设施事实。
@@ -101,9 +100,6 @@ func (r *UVRunner) StartManaged(
 		supervision[autoMASStartReason] = options.LaunchContext.StartReason
 		if options.LaunchContext.TimedResumeFrom != "" {
 			supervision[autoMASTimedResumeFrom] = options.LaunchContext.TimedResumeFrom
-		}
-		if options.LaunchContext.RestoreManifest != "" {
-			supervision[autoMASRestoreManifest] = options.LaunchContext.RestoreManifest
 		}
 	}
 	if options.DeferBusinessStart {
@@ -307,12 +303,6 @@ func validateSupervisionLaunchContext(context SupervisionLaunchContext) error {
 	if context.TimedResumeFrom != "" {
 		if _, err := time.Parse(time.RFC3339, context.TimedResumeFrom); err != nil {
 			return fmt.Errorf("supervised timed resume timestamp is invalid: %w", err)
-		}
-	}
-	if context.RestoreManifest != "" {
-		cleaned := filepath.Clean(context.RestoreManifest)
-		if !filepath.IsAbs(cleaned) || strings.ContainsRune(cleaned, '\x00') {
-			return errors.New("supervised restore manifest must be an absolute path")
 		}
 	}
 	return nil
