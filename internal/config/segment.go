@@ -231,15 +231,6 @@ func (l *Layout) RuntimeLogSegmentFile(command string, localDate time.Time, sequ
 	return strings.TrimSuffix(path, ".log") + fmt.Sprintf(".%03d.log", sequence), nil
 }
 
-// CandidateToolsDir 返回仅供目标版本启动预检的虚拟环境。
-func (l *Layout) CandidateToolsDir(operationID string) (string, error) {
-	dir, err := l.CandidateDir(operationID)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "tools"), nil
-}
-
 // SolveCacheDir 用索引地址摘要隔离不同源，同一源可以复用 uv 的元数据缓存。
 func (l *Layout) SolveCacheDir(source string) string {
 	return filepath.Join(l.RuntimeCacheDir(), "uv-solve", fmt.Sprintf("%x", sha256.Sum256([]byte(source))))

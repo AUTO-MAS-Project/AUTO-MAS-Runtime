@@ -427,11 +427,7 @@ func (r DependenciesRequest) syncArguments(project, index string) []string {
 		return lockedSyncArguments(project, r.PythonVersion)
 	}
 	args := []string{"sync", "--project", project, "--python", r.PythonVersion, "--frozen", "--no-install-workspace", "--no-python-downloads"}
-	if r.startupOnly {
-		args = append(args, "--only-group", "startup")
-	} else {
-		args = append(args, "--no-default-groups")
-	}
+	args = append(args, "--no-default-groups")
 	if index != "" {
 		args = append(args, "--default-index", index)
 	}

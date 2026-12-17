@@ -71,7 +71,6 @@ func environmentCheckCommand(deps *deps) *cobra.Command {
 var releaseCommitPattern = regexp.MustCompile("^[0-9a-f]{40}$")
 
 func environmentEnsureCommand(deps *deps) *cobra.Command {
-	var toolsID, commit string
 	cmd := &cobra.Command{
 		Use:   "ensure",
 		Short: "准备固定版本 uv",
@@ -84,9 +83,6 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 				protocol.StageUVCheck,
 				[]string{string(protocol.CapabilityStdinCancel), string(protocol.CapabilityStateV1)},
 				func(ctx context.Context, emitter *protocol.Emitter) (success sessionSuccess, returnErr error) {
-					if (cmd.Flags().Changed("tools-for") || cmd.Flags().Changed("release-commit")) && (!protocol.ValidOperationID(toolsID) || !releaseCommitPattern.MatchString(commit)) {
-						return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: protocol.StageWorkspaceVerify, message: "启动工具缺少有效的操作和目标提交"}
-					}
 					store, err := deps.options.environmentStateStoreFactory(ctx, deps.global.layout, deps.options.clock)
 					if err != nil {
 						return sessionSuccess{}, stateStoreError(protocol.StageUVCheck, err)
@@ -191,12 +187,6 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 					if err := emitM5Progress(emitter, protocol.StageUVVerify, protocol.ProgressSucceeded, "固定版本 uv 已就绪"); err != nil {
 						return sessionSuccess{}, err
 					}
-					if toolsID != "" {
-						if err := uv.PrepareStartupTools(ctx, deps.global.layout, service, toolsID, commit, deps.global.mirrorPolicy, uvLogLine(logger)); err != nil {
-							revision, _ := activeEnvironmentRevision(initial)
-							return sessionSuccess{}, persistM5FailureWithLifecycle(ctx, emitter, store, deps.global.layout, initial, revision, "", uv.PythonSpec{}, logger, machine, protocol.StageDependenciesSync, err)
-						}
-					}
 					cleanupContext, cancelCleanup := m5TransactionCleanupContext(ctx)
 					removeErr := removeM5Transaction(cleanupContext, store, transaction)
 					cancelCleanup()
@@ -216,8 +206,6 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&toolsID, "tools-for", "", "仅同步候选源码的启动查询依赖")
-	cmd.Flags().StringVar(&commit, "release-commit", "", "核对启动查询使用的源码")
 	return cmd
 }
 

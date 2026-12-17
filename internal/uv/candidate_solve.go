@@ -22,12 +22,13 @@ import (
 // CandidateService 承接受管 uv 按源隔离联合求解、独立候选准备与只读核验（T15.2 / #2442）。
 // 仅读写 T01 冻结产物路径，绝不写 active.json 或修改现役 venv/repo。
 type CandidateService struct {
-	syncFrozen func(context.Context, DependenciesRequest) (DependenciesResult, error)
-	layout     *config.Layout
-	runner     Runner
-	remover    TreeRemover
-	plan       mirror.PlanFunc
-	clock      func() time.Time
+	preparePython func(context.Context, PythonRequest) (PythonResult, error)
+	syncFrozen    func(context.Context, DependenciesRequest) (DependenciesResult, error)
+	layout        *config.Layout
+	runner        Runner
+	remover       TreeRemover
+	plan          mirror.PlanFunc
+	clock         func() time.Time
 }
 
 // NewCandidateService 创建候选求解与校验服务；plan 为 nil 时回退默认包索引目录顺序。
@@ -196,6 +197,12 @@ func (s *CandidateService) Solve(
 		if err := writeSolveProject(attemptProjectDir, input, target); err != nil {
 			return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "无法构造候选求解项目", map[string]any{"operationId": request.OperationID}, err)
 		}
+		// 只在首个尝试前准备精确解释器。候选项目不依赖尚未下载的源码。
+		if index == 0 && s.preparePython != nil {
+			if _, err := s.preparePython(ctx, PythonRequest{ProjectDir: attemptProjectDir, ProjectEnvDir: filepath.Join(attemptDir, "venv"), Commit: input.Target.TargetSourceCommit, MirrorPolicy: request.MirrorPolicy, Line: request.Line}); err != nil {
+				return CandidateSolveResult{}, candidatePythonError(err, request.OperationID, protocol.StageCandidateSolve)
+			}
+		}
 		cache, err := filesystem.EnsureManagedDirectory(ctx, s.layout, attemptCacheDir)
 		if err == nil {
 			err = cache.Close()
@@ -204,7 +211,7 @@ func (s *CandidateService) Solve(
 			return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "无法创建候选求解缓存目录", map[string]any{"operationId": request.OperationID}, err)
 		}
 
-		args := []string{"lock", "--project", attemptProjectDir, "--python", input.Target.PythonVersion}
+		args := []string{"lock", "--project", attemptProjectDir, "--python", input.Target.PythonVersion, "--no-python-downloads"}
 		runOpts := RunOptions{
 			Stage:            protocol.StageCandidateSolve,
 			ProjectDir:       attemptProjectDir,
@@ -218,7 +225,6 @@ func (s *CandidateService) Solve(
 		if offline {
 			runOpts = withOfflineUV(runOpts)
 		} else {
-			args = append(args, "--refresh")
 			if strings.TrimSpace(source.SimpleURL) != "" {
 				args = append(args, "--default-index", strings.TrimSpace(source.SimpleURL))
 			}
@@ -347,15 +353,25 @@ func (s *CandidateService) Prepare(
 	if err := writeSolveProject(prepareProjectDir, plan.input, plan.target); err != nil {
 		return CandidatePrepareResult{}, newError(protocol.CodeDependencySyncFailed, protocol.StageCandidatePrepare, "无法构造候选同步项目", map[string]any{"operationId": request.OperationID}, err)
 	}
-	if err := os.WriteFile(filepath.Join(prepareProjectDir, "uv.lock"), plan.lockBytes, 0o600); err != nil {
+	// prepare 可跨进程接管，在清理缓存或 Python 升版后也必须走受管安装链。
+	if s.preparePython != nil {
+		if _, err := s.preparePython(ctx, PythonRequest{ProjectDir: prepareProjectDir, ProjectEnvDir: candidateVenvDir, Commit: plan.input.Target.TargetSourceCommit, MirrorPolicy: request.MirrorPolicy, Line: request.Line, Progress: request.Progress, RelayLog: request.RelayLog}); err != nil {
+			return CandidatePrepareResult{}, candidatePythonError(err, request.OperationID, protocol.StageCandidatePrepare)
+		}
+	}
+	lockBytes, managed := managedLockCopy(plan.lockBytes, plan.selectedSource.SimpleURL)
+	if s.syncFrozen == nil || request.MirrorPolicy.Offline() {
+		lockBytes = plan.lockBytes
+	}
+	if err := os.WriteFile(filepath.Join(prepareProjectDir, "uv.lock"), lockBytes, 0o600); err != nil {
 		return CandidatePrepareResult{}, newError(protocol.CodeDependencySyncFailed, protocol.StageCandidatePrepare, "无法复制原生锁至暂存目录", map[string]any{"operationId": request.OperationID}, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(candidateVenvDir), 0o700); err != nil {
 		return CandidatePrepareResult{}, err
 	}
 
-	// C17 只改写官方源的临时副本，原生锁、来源证据和哈希校验保持原样。
-	if s.syncFrozen != nil && strings.TrimRight(plan.selectedSource.SimpleURL, "/") == officialIndexPrefix {
+	// 仅受管索引接入镜像中继。用户指定的第三方源不得被替换。
+	if s.syncFrozen != nil && managed && !request.MirrorPolicy.Offline() {
 		_, err := s.syncFrozen(ctx, DependenciesRequest{
 			ProjectDir: prepareProjectDir, ProjectEnvDir: candidateVenvDir, OperationID: request.OperationID,
 			PythonVersion: plan.input.Target.PythonVersion, Commit: plan.input.Target.TargetSourceCommit,
@@ -383,7 +399,7 @@ func (s *CandidateService) Prepare(
 			return CandidatePrepareResult{}, newError(code, protocol.StageCandidatePrepare, "独立候选环境安装失败，已保留当前可用环境", details, err)
 		}
 	} else {
-		args := []string{"sync", "--project", prepareProjectDir, "--python", plan.input.Target.PythonVersion, "--frozen", "--no-default-groups", "--no-install-workspace"}
+		args := []string{"sync", "--project", prepareProjectDir, "--python", plan.input.Target.PythonVersion, "--frozen", "--no-default-groups", "--no-install-workspace", "--no-python-downloads"}
 		runOpts := RunOptions{
 			Stage:            protocol.StageCandidatePrepare,
 			ProjectDir:       prepareProjectDir,
@@ -589,6 +605,9 @@ func writeSolveProject(projectDir string, input SolverInput, target resolvedTarg
 	if err := os.MkdirAll(coreDir, 0o700); err != nil {
 		return err
 	}
+	if err := os.WriteFile(filepath.Join(projectDir, ".python-version"), []byte(target.pyVer.String()+"\n"), 0600); err != nil {
+		return err
+	}
 	requiresPython := fmt.Sprintf("==%d.%d.*", target.pyVer.Major, target.pyVer.Minor)
 
 	deps := append([]string{coreDistributionName}, input.Requirements...)
@@ -668,4 +687,16 @@ func allowedSourcesForLock(selectedSource SolverSource, offline bool) []SolverSo
 		return nil
 	}
 	return []SolverSource{selectedSource}
+}
+
+// 解释器准备通过 M14 的原有镜像和中继。外层仍然上报候选编号及失败的命令阶段。
+func candidatePythonError(err error, id string, stage protocol.Stage) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var failure *Error
+	if errors.As(err, &failure) {
+		return newError(failure.Code(), stage, "受管 Python 准备失败", mergeDetails(failure.Details(), map[string]any{"operationId": id, "pythonStage": string(failure.Stage())}), err)
+	}
+	return newError(protocol.CodeUVExecFailed, stage, "受管 Python 准备失败", map[string]any{"operationId": id}, err)
 }

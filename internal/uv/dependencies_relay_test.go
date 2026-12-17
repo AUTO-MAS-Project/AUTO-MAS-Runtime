@@ -395,16 +395,23 @@ func TestDependencies_OfflineNeverStartsRelay(t *testing.T) {
 	}
 }
 
-func TestDependencies_FrozenStartupAndCandidateUseRelay(t *testing.T) {
-	for _, tools := range []bool{true, false} {
+func TestDependencies_FrozenManagedMirrorCandidateUsesRelay(t *testing.T) {
+	for _, base := range []string{"https://mirrors.aliyun.com/pypi", "https://pypi.tuna.tsinghua.edu.cn", "https://pypi.mirrors.ustc.edu.cn"} {
 		session := &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}
 		fixture := newRelayFixture(t, &fakeRelayFactory{session: session})
 		request := fixture.request(t, mirror.PolicySpec{MirrorOnly: true})
 		request.frozen = true
-		request.startupOnly = tools
 		orig, err := os.ReadFile(fixture.layout.UVLockFile())
 		if err != nil {
 			t.Fatal(err)
+		}
+		mirrored := strings.NewReplacer(officialIndexPrefix, base+"/simple", officialArtifactPrefix, base+"/packages/").Replace(string(orig))
+		normalized, ok := managedLockCopy([]byte(mirrored), base+"/simple/")
+		if !ok || string(normalized) != string(orig) {
+			t.Fatalf("mirror lock copy mismatch: %s", base)
+		}
+		if _, ok = managedLockCopy([]byte(mirrored), "https://example.org/simple"); ok {
+			t.Fatal("custom index rewritten")
 		}
 		var staged string
 		fixture.runner.onRun = func(args []string, _ RunOptions) {
@@ -418,9 +425,9 @@ func TestDependencies_FrozenStartupAndCandidateUseRelay(t *testing.T) {
 			t.Fatal(err)
 		}
 		args := strings.Join(fixture.runner.calls[0].args, " ")
-		if !strings.Contains(args, "--frozen") || strings.Contains(args, "--only-group startup") != tools ||
+		if !strings.Contains(args, "--frozen") || !strings.Contains(args, "--no-default-groups") ||
 			!strings.Contains(staged, session.baseURL+"/packages/") || strings.Contains(staged, "files.pythonhosted.org") {
-			t.Fatalf("tools=%t invalid staged download: %s", tools, args)
+			t.Fatalf("mirror=%s invalid staged download: %s", base, args)
 		}
 		after, err := os.ReadFile(fixture.layout.UVLockFile())
 		if err != nil || string(orig) != string(after) {

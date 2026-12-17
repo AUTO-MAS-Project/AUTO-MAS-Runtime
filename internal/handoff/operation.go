@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sync"
 	"syscall"
 	"time"
 
@@ -50,7 +49,6 @@ type manifest struct {
 	Baseline                                 struct{ AppVersion, EnvironmentDigest, SourceCommit, SDKVersion string }
 	Candidate                                struct {
 		VenvDir, StagedSourceDir, CandidateDigest string
-		ReuseActiveVenv                           bool
 	}
 	Target              struct{ AppVersion, TargetSourceCommit, SDKVersion string }
 	Backup              oparchive.Record
@@ -218,11 +216,6 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		default:
 			return nil, fail("BACKUP_REQUIRED", false, errors.New("backup not verified at stop"))
 		}
-		if rollback {
-			if err := oparchive.Verify(dataRoot, id, m.Backup); err != nil {
-				return nil, fail("BACKUP_INVALID", false, err)
-			}
-		}
 	}
 	if rollback {
 		// 回退策略取决于旧目录的实际包。历史排除集中与旧目录无关的条目不妨碍正常回退。
@@ -245,6 +238,10 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		if retain {
 			return retainCurrent(ctx, l, dataRoot, m, auditor, result)
 		}
+		// 保留现役时 retainCurrent 已核对同批备份。仅在换回旧环境之前做独立的完整核验。
+		if err := oparchive.Verify(dataRoot, id, m.Backup); err != nil {
+			return nil, fail("BACKUP_INVALID", false, err)
+		}
 		if m.FailureEvidence.RestoreBeforeQuery && (m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad) {
 			return nil, fail("INVALID_STAGE", false, errors.New("offline recovery requires a backup"))
 		}
@@ -262,21 +259,11 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	first := m.Kind == "first_run"
 	rollback := action == "recover"
 	rel := "runtime/candidates/" + id + "/"
-	sourceOnly := m.Candidate.ReuseActiveVenv
-	if sourceOnly {
-		if m.Kind != "same_sdk_hot_update" || m.Candidate.VenvDir != "" || m.Target.SDKVersion == "" ||
-			m.Target.SDKVersion != m.Baseline.SDKVersion || m.Target.AppVersion != m.Baseline.AppVersion ||
-			!digest.MatchString(m.Baseline.EnvironmentDigest) || m.Candidate.CandidateDigest != m.Baseline.EnvironmentDigest {
-			return nil, fail("CANDIDATE_INVALID", false, errors.New("invalid source-only operation"))
-		}
-	} else if m.Candidate.VenvDir != rel+"venv" {
+	if m.Candidate.VenvDir != rel+"venv" {
 		return nil, fail("CANDIDATE_INVALID", false, errors.New("unexpected candidate venv path"))
 	}
 	previous := "runtime/previous/" + id + "/"
 	components := []component{{l.VenvDir(), filepath.Join(l.AppRoot(), rel, "venv"), filepath.Join(l.AppRoot(), previous, "venv"), m.Baseline.EnvironmentDigest, m.Candidate.CandidateDigest, false}}
-	if sourceOnly {
-		components = nil
-	}
 	var sourceDir any
 	if m.Kind == "same_sdk_hot_update" || m.Candidate.StagedSourceDir != "" {
 		if m.Candidate.StagedSourceDir != rel+"repo" || !commit.MatchString(m.Target.TargetSourceCommit) || (!first && !commit.MatchString(m.Baseline.SourceCommit)) {
@@ -308,26 +295,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	var moves []move
 	unstarted := true
 	var revoked error
-	var envCheck sync.WaitGroup
-	var reuseErr error
-	var reuseRevoked bool
-	if sourceOnly {
-		// 只换源码时，现役环境与源码校验互不依赖。任何提前返回也要等读操作结束再释放锁。
-		envCheck.Go(func() { reuseRevoked, reuseErr = verifyReusedEnvironment(ctx, l, m, rollback) })
-		defer envCheck.Wait()
-		if !rollback {
-			if m.FailureEvidence.T02YanksStatus == "" {
-				return nil, fail("YANKS_INCOMPLETE", true, errors.New("missing source-only revocation check"))
-			}
-			target := components[0].candidate
-			if sourceActivated {
-				target = l.RepoDir()
-			}
-			if err := uv.VerifyStagedSource(l, target, m.Target.TargetSourceCommit, m.Target.SDKVersion); err != nil {
-				return nil, fail("CANDIDATE_INVALID", false, err)
-			}
-		}
-	}
+	parked := false
 	for _, c := range components {
 		checkCandidate := func(path string) error {
 			if c.repo {
@@ -420,16 +388,6 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		}
 		moves = append(moves, plan...)
 	}
-	if sourceOnly {
-		envCheck.Wait()
-		if reuseErr != nil {
-			return nil, reuseErr
-		}
-		if reuseRevoked {
-			revoked = uv.ErrVersionRevoked
-		}
-		result["environmentDigest"] = m.Baseline.EnvironmentDigest
-	}
 	// 先按目录现状判断是否中断过，再选择停稳复核或仅核验同批归档。
 	if !rollback && !(first && m.Backup.Executor == "none") {
 		var err error
@@ -448,9 +406,6 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 			return nil, fail("BACKUP_INVALID", false, err)
 		}
 	}
-	if sourceOnly && unstarted && action == "swap" {
-		return nil, fail("CANDIDATE_INVALID", false, errors.New("source changes require a solved candidate"))
-	}
 	if action == "verify-takeover" {
 		result["nextStep"] = "resume_swap"
 		if unstarted {
@@ -468,14 +423,24 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		if unstarted {
 			return nil, fail("VERSION_REVOKED", true, revoked)
 		}
-		if m.ReplacedRevoked {
-			return nil, fail("VERSION_REVOKED", false, errors.New("cannot restore the withdrawn baseline"))
-		}
 		moves = nil
 		for _, c := range components {
 			plan, e := c.plan(ctx, l, first, true, m.FailureEvidence.ExcludedVersions, nil)
+			var f *Failure
+			if !first && !c.repo && (m.ReplacedRevoked || (errors.As(e, &f) && f.Code == "VERSION_REVOKED")) {
+				// 双向撤包：正向核对已验证 previous 与候选。只撤下已换入的候选，
+				// 旧 venv 继续隔离，源码按原提交复位，下一轮从同编号 previous 重建基线。
+				parked = true
+				if result["venvState"] == "installed" {
+					info, err := filesystem.InspectManagedDirectory(ctx, l, c.active)
+					if err != nil || !info.Exists {
+						return nil, fail("ENVIRONMENT_MISMATCH", false, errors.New("missing revoked candidate"))
+					}
+					moves = append(moves, move{c.active, c.candidate, info.Identity})
+				}
+				continue
+			}
 			if e != nil {
-				var f *Failure
 				if errors.As(e, &f) {
 					return nil, f
 				}
@@ -506,7 +471,11 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 			return nil, fail("RENAME_FAILED", true, e)
 		}
 	}
-	if rollback && m.FailureEvidence.RestoreBeforeQuery {
+	if parked {
+		// 未发布任何被撤回的版本。即使回执丢失，重放 swap 也会观察到相同的隔离状态。
+		return map[string]any{"oldBackendExited": true, "nextStage": "preparing", "previousParked": true}, nil
+	}
+	if rollback && m.Kind != "online_plugin_batch" && m.FailureEvidence.RestoreBeforeQuery {
 		if e := oparchive.Restore(ctx, l, dataRoot, id, m.Backup, auditor); e != nil {
 			var pending *oparchive.CleanupPending
 			if !errors.As(e, &pending) {
@@ -533,10 +502,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	} else {
 		result["nextStage"] = "verifying_boot"
 		if !first {
-			var previousVenv any
-			if !sourceOnly {
-				previousVenv = previous + "venv"
-			}
+			previousVenv := previous + "venv"
 			result["preservedPrevious"] = map[string]any{"venvDir": previousVenv, "sourceDir": sourceDir, "capturedAt": time.Now().UTC()}
 		}
 	}

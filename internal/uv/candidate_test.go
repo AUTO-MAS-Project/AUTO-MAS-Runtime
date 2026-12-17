@@ -520,9 +520,9 @@ func TestCandidateService_VerifyDetectsDriftAndStagedVersionMismatch(t *testing.
 		return layout, service, input, stagedRepoDir
 	}
 
-	t.Run("frozen sync errors retain candidate identity", func(t *testing.T) {
+	t.Run("missing managed Python bootstrap retains candidate identity", func(t *testing.T) {
 		layout, _, input, _ := setupValidCandidate(t, false)
-		// 原生锁完整，但临时安装根没有受管 uv；离线同步失败仍归属这个候选。
+		// 原生锁完整，临时根没有受管 uv。确认先检查解释器，未进入依赖下载。
 		env, err := uv.NewProductionEnvironment(layout)
 		if err != nil {
 			t.Fatal(err)
@@ -536,7 +536,7 @@ func TestCandidateService_VerifyDetectsDriftAndStagedVersionMismatch(t *testing.
 		if !errors.As(err, &failure) {
 			t.Fatalf("expected candidate error: %v", err)
 		}
-		if failure.Code() != protocol.CodeNetworkUnavailable || failure.Stage() != protocol.StageCandidatePrepare || failure.Details()["operationId"] != input.OperationID {
+		if failure.Code() != protocol.CodeUVExecFailed || failure.Stage() != protocol.StageCandidatePrepare || failure.Details()["operationId"] != input.OperationID || failure.Details()["pythonStage"] != string(protocol.StagePythonCheck) {
 			t.Fatalf("candidate error: %s, %s, %v", failure.Code(), failure.Stage(), failure.Details())
 		}
 	})

@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
@@ -56,9 +59,28 @@ func TestSolveBeforeStagingRequiresSourceForPrepare(t *testing.T) {
 	}
 	hash := save("resources/preset/release.json", encode(map[string]any{"sourceCommit": input.Target.TargetSourceCommit, "sha256": sums, "uvVersion": uv.FixedVersion}))
 	save(".auto-mas-version", []byte(input.Target.AppVersion+"\n"+hash))
+	t.Run("clean install checks managed Python before invoking lock", func(t *testing.T) {
+		env, err := uv.NewProductionEnvironment(layout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, err := mirror.NewPolicy(mirror.PolicySpec{Offline: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = env.SolveCandidate(t.Context(), uv.CandidateSolveRequest{OperationID: id, MirrorPolicy: policy})
+		var failure *uv.Error
+		if !errors.As(err, &failure) || failure.Stage() != protocol.StageCandidateSolve || failure.Details()["operationId"] != id || failure.Details()["pythonStage"] != string(protocol.StagePythonCheck) {
+			t.Fatalf("missing interpreter evidence: %#v", err)
+		}
+	})
 	called := false
-	runner := stubCandidateRunner{run: func(_ context.Context, _ []string, opts uv.RunOptions) (uv.UVResult, error) {
+	runner := stubCandidateRunner{run: func(_ context.Context, argv []string, opts uv.RunOptions) (uv.UVResult, error) {
 		called = true
+		version, err := os.ReadFile(filepath.Join(opts.ProjectDir, ".python-version"))
+		if err != nil || strings.TrimSpace(string(version)) != input.Target.PythonVersion || !slices.Contains(argv, "--no-python-downloads") || slices.Contains(argv, "--refresh") {
+			t.Fatalf("unmanaged lock: %s %v %v", version, argv, err)
+		}
 		raw := testCandidateLock(index, strings.Repeat("d", 64), "5.10.0b1", "0.1.4")
 		return uv.UVResult{ExitCode: 0}, os.WriteFile(filepath.Join(opts.ProjectDir, "uv.lock"), []byte(raw), 0600)
 	}}

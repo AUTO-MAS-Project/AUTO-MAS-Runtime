@@ -23,7 +23,6 @@ const maxUVLockFileBytes = 16 << 20
 type DependenciesRequest struct {
 	// 由受管源码或原生锁校验过的启动项目不重算锁，回退官方源和离线时也必须冻结。
 	frozen        bool
-	startupOnly   bool
 	ProjectDir    string
 	ProjectEnvDir string
 	PythonVersion string
