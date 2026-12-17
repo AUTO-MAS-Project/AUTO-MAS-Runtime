@@ -97,11 +97,16 @@ func WithDependenciesStagingRemover(remover TreeRemover) DependenciesOption {
 // 每个镜像源在受管临时项目目录里用改写后的锁副本执行 --frozen 安装；plan 末位的
 // 官方源改用 repo 原锁与 --locked，这就是 C10 的「全部镜像失败后回退原锁」。
 // --mirror-only 时 BuildPlan 本就不放官方源进 plan，因此不需要额外的分支来禁止回退。
-// readSyncInputs 读取原锁与项目声明；两者都只读，任何改写只发生在临时项目目录的副本上。
-func (s *DependenciesService) readSyncInputs(request DependenciesRequest) (string, string, error) {
+type syncProject struct {
+	root string
+	core string
+}
+
+// readSyncInputs 只读取一次原锁和声明，中继启动失败后的镜像轮换使用相同的输入。
+func (s *DependenciesService) readSyncInputs(request DependenciesRequest) (string, syncProject, error) {
 	lock, err := readManagedRegularFile(s.lockfilePath(request.ProjectDir), maxUVLockFileBytes)
 	if err != nil {
-		return "", "", newError(
+		return "", syncProject{}, newError(
 			protocol.CodeLockfileMissing,
 			protocol.StageDependenciesSync,
 			"项目锁文件不可读取",
@@ -114,7 +119,7 @@ func (s *DependenciesService) readSyncInputs(request DependenciesRequest) (strin
 		maxPyProjectFileBytes,
 	)
 	if err != nil {
-		return "", "", newError(
+		return "", syncProject{}, newError(
 			protocol.CodeDependencySyncFailed,
 			protocol.StageDependenciesSync,
 			"项目声明文件不可读取",
@@ -122,19 +127,36 @@ func (s *DependenciesService) readSyncInputs(request DependenciesRequest) (strin
 			err,
 		)
 	}
-	return string(lock), string(projectFile), nil
+	project := syncProject{root: string(projectFile)}
+	// 候选项目总是显式引用 core。只读取 Runtime 生成的固定成员，禁止按任意成员路径复制文件。
+	if request.frozen {
+		dir := filepath.Join(request.ProjectDir, "core")
+		info, err := os.Lstat(dir)
+		if err == nil && (!info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0) {
+			err = errors.New("invalid core workspace directory")
+		}
+		if err == nil {
+			var core []byte
+			core, err = readManagedRegularFile(filepath.Join(dir, "pyproject.toml"), maxPyProjectFileBytes)
+			if err == nil && len(core) == 0 {
+				err = errors.New("empty core workspace project")
+			}
+			project.core = string(core)
+		}
+		if err != nil {
+			return "", syncProject{}, newError(protocol.CodeDependencySyncFailed, protocol.StageDependenciesSync, "候选工作区 core 声明不可读取", map[string]any{}, err)
+		}
+	}
+	return string(lock), project, nil
 }
 
 func (s *DependenciesService) syncWithMirrors(
 	ctx context.Context,
 	request DependenciesRequest,
+	lock string,
+	projectFile syncProject,
 ) (DependenciesResult, error) {
-	lockText, projectText, err := s.readSyncInputs(request)
-	if err != nil {
-		return DependenciesResult{}, err
-	}
-	lock, projectFile := []byte(lockText), []byte(projectText)
-	digest := sha256.Sum256(lock)
+	digest := sha256.Sum256([]byte(lock))
 	target, err := mirror.NewTarget(mirror.TargetSpec{LockDigest: hex.EncodeToString(digest[:])})
 	if err != nil {
 		return DependenciesResult{}, fmt.Errorf("build package index mirror target: %w", err)
@@ -150,7 +172,7 @@ func (s *DependenciesService) syncWithMirrors(
 		plan,
 		target,
 		func(attemptCtx context.Context, attempt mirror.Attempt) mirror.AttemptOutcome {
-			return s.runMirrorAttempt(attemptCtx, request, attempt, string(lock), string(projectFile), &state)
+			return s.runMirrorAttempt(attemptCtx, request, attempt, lock, projectFile, &state)
 		},
 	)
 	if rotationErr == nil {
@@ -212,7 +234,7 @@ func (s *DependenciesService) runMirrorAttempt(
 	request DependenciesRequest,
 	attempt mirror.Attempt,
 	lock string,
-	projectFile string,
+	projectFile syncProject,
 	state *mirrorSyncState,
 ) mirror.AttemptOutcome {
 	fallback := attempt.Source.Official()
@@ -284,7 +306,7 @@ func (s *DependenciesService) runStagedSync(
 	request DependenciesRequest,
 	rewrite mirror.PackageIndexRewrite,
 	lock string,
-	projectFile string,
+	projectFile syncProject,
 ) (UVResult, error) {
 	return s.runStagedSyncWithEnvironment(ctx, request, rewrite, lock, projectFile, nil)
 }
@@ -295,7 +317,7 @@ func (s *DependenciesService) runStagedSyncWithEnvironment(
 	request DependenciesRequest,
 	rewrite mirror.PackageIndexRewrite,
 	lock string,
-	projectFile string,
+	projectFile syncProject,
 	extraEnvironment map[string]string,
 ) (result UVResult, returnErr error) {
 	stagingDir, err := s.layout.DependencySyncDir(request.OperationID)
@@ -468,13 +490,12 @@ func stagingCleanupContext(ctx context.Context) (context.Context, context.Cancel
 
 // writeStagingProject 在受管临时目录里写入 pyproject.toml 与改写后的锁副本。
 //
-// --no-install-workspace 排除了根项目本身，因此临时项目只需要这两个文件，
-// 不需要 README、LICENSE 或任何源码。
+// --no-install-workspace 仍需解析工作区声明，无须复制成员源码。
 func writeStagingProject(
 	ctx context.Context,
 	layout *config.Layout,
 	stagingDir string,
-	projectFile string,
+	projectFile syncProject,
 	lock string,
 ) (returnErr error) {
 	if err := ensureManagedDirectory(ctx, layout, filepath.Dir(stagingDir)); err != nil {
@@ -489,7 +510,16 @@ func writeStagingProject(
 			returnErr = errors.Join(returnErr, closeErr)
 		}
 	}()
-	if err := writeStagingFile(stagingDir, "pyproject.toml", projectFile); err != nil {
+	if projectFile.core != "" {
+		coreDir := filepath.Join(stagingDir, "core")
+		if err := os.Mkdir(coreDir, 0700); err != nil {
+			return err
+		}
+		if err := writeStagingFile(coreDir, "pyproject.toml", projectFile.core); err != nil {
+			return err
+		}
+	}
+	if err := writeStagingFile(stagingDir, "pyproject.toml", projectFile.root); err != nil {
 		return err
 	}
 	return writeStagingFile(stagingDir, "uv.lock", lock)

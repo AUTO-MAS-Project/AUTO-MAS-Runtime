@@ -33,6 +33,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/handoff"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/oparchive"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
@@ -242,8 +243,13 @@ func copyTestTree(srcRoot, dstRoot string) error {
 		if info.IsDir() {
 			return os.MkdirAll(target, info.Mode().Perm())
 		}
-		if err := os.Link(path, target); err == nil {
-			return nil
+		// Windows 锁定正在执行的映像，包括其他测试或本机解释器使用的硬链接。
+		// 只复制可加载的二进制文件，避免临时目录清理与并行 Python 进程相互影响。
+		ext := strings.ToLower(filepath.Ext(path))
+		if runtime.GOOS != "windows" || (ext != ".exe" && ext != ".dll" && ext != ".pyd") {
+			if err := os.Link(path, target); err == nil {
+				return nil
+			}
 		}
 		srcFile, err := os.Open(path)
 		if err != nil {
@@ -461,6 +467,83 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected evidence: %+v", evidence)
 	}
 
+	managedUV, err := layout.UVExecutable(uv.FixedVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(managedUV), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(uvExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(managedUV, binary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("managed workspace via production relay", func(t *testing.T) {
+		// 使用相同制品构建独立的 PyPI 锁夹具。原求解的输入、证据和原生锁保持不变。
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(solveRes.LockPath)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		locked := []byte(strings.NewReplacer(server.URL+"/good/simple", "https://pypi.org/simple", server.URL+"/good/packages/", "https://files.pythonhosted.org/packages/").Replace(string(data)))
+		request := input
+		request.OperationID = "01K9T7V000A1B2C3D4E5F6G7H8"
+		request.StagedSourceDir = ""
+		request.Sources = []uv.SolverSource{{Key: "pypi", SimpleURL: "https://pypi.org/simple"}}
+		dir := filepath.Dir(writeTestSolverInput(t, layout, request))
+		ev := evidence
+		ev.OperationID = request.OperationID
+		ev.SelectedSource, ev.SelectedIndexURL = request.Sources[0].Key, request.Sources[0].SimpleURL
+		ev.SourceAttempts = []uv.SourceAttempt{{Tool: "uv", Source: ev.SelectedSource, IndexURL: ev.SelectedIndexURL, Status: "succeeded"}}
+		ev.SolverInputDigest = request.Digest()
+		ev.LockSHA256 = fmt.Sprintf("%x", sha256.Sum256(locked))
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, content := range map[string][]byte{"native.uv.lock": locked, "evidence.json": raw} {
+			if err := os.WriteFile(filepath.Join(dir, name), content, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 直接访问非回环地址时立即失败，避免中继回退让用例依赖公网。
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("unexpected non-loopback request")
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer proxy.Close()
+		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} {
+			t.Setenv(key, proxy.URL)
+		}
+		t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+		upstream := httptest.NewTLSServer(server.Config.Handler)
+		defer upstream.Close()
+		env, err := uv.NewProductionEnvironment(layout, uv.WithLocalCandidateRelay(t, upstream))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var logs []string
+		var transferred atomic.Bool
+		prepared, err := env.PrepareCandidate(t.Context(), uv.CandidatePrepareRequest{OperationID: request.OperationID,
+			Progress: func(p relay.Progress) error {
+				if p.Received > 0 {
+					transferred.Store(true)
+				}
+				return nil
+			},
+			Line: func(_ context.Context, stream, line string) error { logs = append(logs, stream+": "+line); return nil },
+		})
+		if err != nil || !transferred.Load() || prepared.LockSHA256 != ev.LockSHA256 || len(prepared.Wheels) != 2 {
+			t.Fatalf("managed prepare=%+v, transfer=%v, error=%v, logs=%v", prepared, transferred.Load(), err, logs)
+		}
+		if after, err := os.ReadFile(filepath.Join(dir, "native.uv.lock")); err != nil || !bytes.Equal(locked, after) {
+			t.Fatalf("native lock changed: %v", err)
+		}
+	})
+
 	// 2. 真实 uv sync --frozen：构建 sdist 宿主依赖 + 安装 console_scripts 插件 wheel 并全量核验。
 	var prepLogs []string
 	prepRes, err := service.Prepare(context.Background(), uv.CandidatePrepareRequest{
@@ -481,22 +564,6 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	t.Run("T08 partial swap and takeover", func(t *testing.T) {
 		dataRoot := t.TempDir()
 		runtimeExe := os.Getenv("AUTO_MAS_HANDOFF_TEST_RUNTIME")
-		if runtimeExe != "" {
-			managedUV, err := layout.UVExecutable(uv.FixedVersion)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Dir(managedUV), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			binary, err := os.ReadFile(uvExe)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(managedUV, binary, 0o700); err != nil {
-				t.Fatal(err)
-			}
-		}
 		backup, err := oparchive.Backup(t.Context(), dataRoot, opID, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -538,11 +605,18 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 					Success bool
 					Details map[string]any
 				}
+				var sawWorkspace bool
 				dec := json.NewDecoder(bytes.NewReader(out))
 				for dec.More() {
 					if err := dec.Decode(&event); err != nil {
 						t.Fatal(err)
 					}
+					if event.Type == "state" && event.Details["workspace"] != nil {
+						sawWorkspace = true
+					}
+				}
+				if action == "baseline-digest" && !sawWorkspace {
+					t.Fatalf("missing workspace check before digest: %s", out)
 				}
 				if event.Type != "result" || !event.Success {
 					t.Fatalf("%s no successful CLI result: %s", action, out)

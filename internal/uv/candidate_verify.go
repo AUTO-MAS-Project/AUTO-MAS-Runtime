@@ -641,8 +641,8 @@ func verifyInstalledEnvironment(ctx context.Context, venvDir string, input Solve
 		}
 	}
 	lockedSet := make(map[string]struct{}, len(locked))
-	recordedTopFiles := make(map[string]struct{})
-	var digestLines, metadataLines []string
+	var batches []recordBatch
+	var metadataLines []string
 	for _, wheel := range locked {
 		if ctx.Err() != nil {
 			return "", 0, nil, ctx.Err()
@@ -675,15 +675,17 @@ func verifyInstalledEnvironment(ctx context.Context, venvDir string, input Solve
 		if _, pinned := pinnedSDK[wheel.Package]; pinned && !requiresExactSDK(dist.requiresDist, input.Target.SDKVersion, markerEnv) {
 			mismatches = append(mismatches, fmt.Sprintf("package %s METADATA does not pin %s==%s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
 		}
-		lines, topFiles, recErrs := verifyDistRecord(ctx, venvDir, sitePackages, dist.dirName, filepath.Join(dist.dirPath, "RECORD"))
-		mismatches = append(mismatches, recErrs...)
-		for _, top := range topFiles {
-			recordedTopFiles[top] = struct{}{}
+		rows, err := readDistRecord(dist.dirName, filepath.Join(dist.dirPath, "RECORD"))
+		if err != nil {
+			mismatches = append(mismatches, err.Error())
+			continue
 		}
-		for _, line := range lines {
-			digestLines = append(digestLines, wheel.Package+"|"+line)
+		for start := 0; start < len(rows); start += 32 {
+			batches = append(batches, recordBatch{wheel.Package, dist.dirName, start, rows[start:min(start+32, len(rows))]})
 		}
 	}
+	digestLines, recordedTopFiles, recErrs := verifyRecords(ctx, venvDir, sitePackages, batches)
+	mismatches = append(mismatches, recErrs...)
 	// 拒绝 site-packages 中残留或注入的未锁定发行包。
 	extraNames := make([]string, 0)
 	for canon := range installed {
@@ -1010,113 +1012,139 @@ func markerAppliesUnconditionallyToTarget(marker string, env markerEnvironment) 
 	return err == nil && reachable
 }
 
-func verifyDistRecord(ctx context.Context, venvDir, sitePackages, distInfoDirName, recordPath string) ([]string, []string, []string) {
+type recordBatch struct {
+	pkg, dir string
+	start    int
+	rows     [][]string
+}
+
+func readDistRecord(distInfoDirName, recordPath string) ([][]string, error) {
 	info, err := os.Lstat(recordPath)
 	if err != nil || !info.Mode().IsRegular() {
-		return nil, nil, []string{fmt.Sprintf("%s/RECORD is not a regular file", distInfoDirName)}
+		return nil, fmt.Errorf("%s/RECORD is not a regular file", distInfoDirName)
 	}
 	file, err := os.Open(recordPath)
 	if err != nil {
-		return nil, nil, []string{fmt.Sprintf("open %s/RECORD: %v", distInfoDirName, err)}
+		return nil, fmt.Errorf("open %s/RECORD: %w", distInfoDirName, err)
 	}
 	defer func() { _ = file.Close() }()
 	reader := csv.NewReader(file)
 	reader.FieldsPerRecord = 3
 	rows, err := reader.ReadAll()
 	if err != nil || len(rows) == 0 {
-		return nil, nil, []string{fmt.Sprintf("invalid or empty %s/RECORD", distInfoDirName)}
+		return nil, fmt.Errorf("invalid or empty %s/RECORD", distInfoDirName)
 	}
+	return rows, nil
+}
+
+// 小包与大包共用一组有上限的工作协程，每轮只解析一次环境根目录。
+// 工作协程只写自己的分片，等待全部退出后按输入顺序归并，保持原有摘要和诊断顺序。
+func verifyRecords(ctx context.Context, venvDir, sitePackages string, batches []recordBatch) ([]string, map[string]struct{}, []string) {
 	venvClean := filepath.Clean(venvDir)
 	resolvedRoot, err := filepath.EvalSymlinks(venvClean)
 	if err != nil {
 		return nil, nil, []string{err.Error()}
 	}
-	recordSelf := filepath.ToSlash(filepath.Join(distInfoDirName, "RECORD"))
-	// 连续分片保留 RECORD 诊断顺序。每个工作协程最多持有一个已解析的父目录句柄。
 	type part struct{ lines, top, errors []string }
-	workers := min(runtime.GOMAXPROCS(0), 8, 1+len(rows)/32)
-	parts := make([]part, workers)
+	parts := make([]part, len(batches))
+	work := make(chan int, len(batches))
+	for i := range batches {
+		work <- i
+	}
+	close(work)
 	var wg sync.WaitGroup
-	for k := range workers {
+	for range min(runtime.GOMAXPROCS(0), 8, len(batches)) {
 		wg.Go(func() {
-			var digestLines, topFiles, mismatches []string
-			var parent *os.Root
-			var parentPath string
-			defer func() {
-				if parent != nil {
-					_ = parent.Close()
-				}
-			}()
-			for i := k * len(rows) / workers; i < (k+1)*len(rows)/workers; i++ {
+			for k := range work {
 				if ctx.Err() != nil {
 					return
 				}
-				row := rows[i]
-				rawRel := strings.TrimSpace(row[0])
-				relSlash := filepath.ToSlash(rawRel)
-				if relSlash == "" || strings.HasPrefix(relSlash, "/") || strings.Contains(relSlash, "\x00") || filepath.IsAbs(rawRel) || filepath.VolumeName(rawRel) != "" {
-					mismatches = append(mismatches, fmt.Sprintf("%s/RECORD row %d invalid path %q", distInfoDirName, i+1, row[0]))
-					continue
-				}
-				// PEP 376 允许 console_scripts 等条目以相对上级路径落在 venv/Scripts 或 venv/bin，
-				// 解析后的真实落点必须严格位于候选 venv 内，严禁逃逸。
-				target := filepath.Clean(filepath.Join(sitePackages, filepath.FromSlash(relSlash)))
-				venvRel, relErr := filepath.Rel(venvClean, target)
-				if relErr != nil || venvRel == "." || venvRel == ".." || strings.HasPrefix(venvRel, ".."+string(os.PathSeparator)) || filepath.IsAbs(venvRel) {
-					mismatches = append(mismatches, fmt.Sprintf("%s/RECORD row %d path escapes candidate venv %q", distInfoDirName, i+1, row[0]))
-					continue
-				}
-				if strings.EqualFold(relSlash, recordSelf) || strings.HasSuffix(strings.ToLower(relSlash), ".pyc") {
-					continue
-				}
-				wantHash, ok := strings.CutPrefix(strings.TrimSpace(row[1]), "sha256=")
-				wantSize, sizeErr := strconv.ParseInt(strings.TrimSpace(row[2]), 10, 64)
-				if !ok || wantHash == "" || sizeErr != nil || wantSize < 0 {
-					mismatches = append(mismatches, fmt.Sprintf("%s/RECORD entry %q missing valid sha256/size", distInfoDirName, relSlash))
-					continue
-				}
-				dir, name := filepath.Dir(target), filepath.Base(target)
-				if parent == nil || parentPath != dir {
-					if parent != nil {
-						_ = parent.Close()
-						parent = nil
-					}
-					resolved, e := filepath.EvalSymlinks(dir)
-					if e == nil && sameManagedPath(resolved, filepath.Dir(filepath.Join(resolvedRoot, venvRel))) {
-						parent, _ = os.OpenRoot(resolved)
-						parentPath = dir
-					}
-				}
-				if parent == nil {
-					mismatches = append(mismatches, fmt.Sprintf("installed file %q has invalid parent", relSlash))
-					continue
-				}
-				info, err := parent.Lstat(name)
-				if err != nil || !info.Mode().IsRegular() {
-					mismatches = append(mismatches, fmt.Sprintf("installed file %q missing or not regular", relSlash))
-					continue
-				}
-				gotHash, gotSize, err := hashOpenedFile(parent.Open(name))
-				if err != nil || gotSize != wantSize || gotHash != wantHash {
-					mismatches = append(mismatches, fmt.Sprintf("installed file %q integrity mismatch", relSlash))
-					continue
-				}
-				if siteRel, err := filepath.Rel(filepath.Clean(sitePackages), target); err == nil && !strings.ContainsRune(filepath.ToSlash(siteRel), '/') && siteRel != "." && siteRel != ".." {
-					topFiles = append(topFiles, strings.ToLower(siteRel))
-				}
-				digestLines = append(digestLines, fmt.Sprintf("%s|%s|%d", filepath.ToSlash(venvRel), gotHash, gotSize))
+				parts[k].lines, parts[k].top, parts[k].errors = verifyRecordBatch(ctx, venvClean, resolvedRoot, sitePackages, batches[k])
 			}
-			parts[k] = part{digestLines, topFiles, mismatches}
 		})
 	}
 	wg.Wait()
-	var result part
+	var lines, mismatches []string
+	top := make(map[string]struct{})
 	for _, p := range parts {
-		result.lines = append(result.lines, p.lines...)
-		result.top = append(result.top, p.top...)
-		result.errors = append(result.errors, p.errors...)
+		lines = append(lines, p.lines...)
+		mismatches = append(mismatches, p.errors...)
+		for _, name := range p.top {
+			top[name] = struct{}{}
+		}
 	}
-	return result.lines, result.top, result.errors
+	return lines, top, mismatches
+}
+
+func verifyRecordBatch(ctx context.Context, venvClean, resolvedRoot, sitePackages string, batch recordBatch) (digestLines, topFiles, mismatches []string) {
+	distInfoDirName := batch.dir
+	recordSelf := filepath.ToSlash(filepath.Join(distInfoDirName, "RECORD"))
+	var parent *os.Root
+	var parentPath string
+	defer func() {
+		if parent != nil {
+			_ = parent.Close()
+		}
+	}()
+	for i, row := range batch.rows {
+		if ctx.Err() != nil {
+			return
+		}
+		rawRel := strings.TrimSpace(row[0])
+		relSlash := filepath.ToSlash(rawRel)
+		if relSlash == "" || strings.HasPrefix(relSlash, "/") || strings.Contains(relSlash, "\x00") || filepath.IsAbs(rawRel) || filepath.VolumeName(rawRel) != "" {
+			mismatches = append(mismatches, fmt.Sprintf("%s/RECORD row %d invalid path %q", distInfoDirName, batch.start+i+1, row[0]))
+			continue
+		}
+		// PEP 376 允许 console_scripts 等条目以相对上级路径落在 venv/Scripts 或 venv/bin，
+		// 解析后的真实落点必须严格位于候选 venv 内，严禁逃逸。
+		target := filepath.Clean(filepath.Join(sitePackages, filepath.FromSlash(relSlash)))
+		venvRel, relErr := filepath.Rel(venvClean, target)
+		if relErr != nil || venvRel == "." || venvRel == ".." || strings.HasPrefix(venvRel, ".."+string(os.PathSeparator)) || filepath.IsAbs(venvRel) {
+			mismatches = append(mismatches, fmt.Sprintf("%s/RECORD row %d path escapes candidate venv %q", distInfoDirName, batch.start+i+1, row[0]))
+			continue
+		}
+		if strings.EqualFold(relSlash, recordSelf) || strings.HasSuffix(strings.ToLower(relSlash), ".pyc") {
+			continue
+		}
+		wantHash, ok := strings.CutPrefix(strings.TrimSpace(row[1]), "sha256=")
+		wantSize, sizeErr := strconv.ParseInt(strings.TrimSpace(row[2]), 10, 64)
+		if !ok || wantHash == "" || sizeErr != nil || wantSize < 0 {
+			mismatches = append(mismatches, fmt.Sprintf("%s/RECORD entry %q missing valid sha256/size", distInfoDirName, relSlash))
+			continue
+		}
+		dir, name := filepath.Dir(target), filepath.Base(target)
+		if parent == nil || parentPath != dir {
+			if parent != nil {
+				_ = parent.Close()
+				parent = nil
+			}
+			resolved, e := filepath.EvalSymlinks(dir)
+			if e == nil && sameManagedPath(resolved, filepath.Dir(filepath.Join(resolvedRoot, venvRel))) {
+				parent, _ = os.OpenRoot(resolved)
+				parentPath = dir
+			}
+		}
+		if parent == nil {
+			mismatches = append(mismatches, fmt.Sprintf("installed file %q has invalid parent", relSlash))
+			continue
+		}
+		info, err := parent.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() {
+			mismatches = append(mismatches, fmt.Sprintf("installed file %q missing or not regular", relSlash))
+			continue
+		}
+		gotHash, gotSize, err := hashOpenedFile(parent.Open(name))
+		if err != nil || gotSize != wantSize || gotHash != wantHash {
+			mismatches = append(mismatches, fmt.Sprintf("installed file %q integrity mismatch", relSlash))
+			continue
+		}
+		if siteRel, err := filepath.Rel(filepath.Clean(sitePackages), target); err == nil && !strings.ContainsRune(filepath.ToSlash(siteRel), '/') && siteRel != "." && siteRel != ".." {
+			topFiles = append(topFiles, strings.ToLower(siteRel))
+		}
+		digestLines = append(digestLines, fmt.Sprintf("%s|%s|%s|%d", batch.pkg, filepath.ToSlash(venvRel), gotHash, gotSize))
+	}
+	return digestLines, topFiles, mismatches
 }
 
 func protocolErrorCode(err error) protocol.Code {

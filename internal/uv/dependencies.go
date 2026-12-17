@@ -211,7 +211,7 @@ func (s *DependenciesService) syncLocked(ctx context.Context, request Dependenci
 	if result, handled, err := s.syncWithRelay(ctx, request, lock, projectFile); handled {
 		return result, err
 	}
-	return s.syncWithMirrors(ctx, request)
+	return s.syncWithMirrors(ctx, request, lock, projectFile)
 }
 
 func (s *DependenciesService) syncOffline(

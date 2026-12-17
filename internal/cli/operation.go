@@ -62,9 +62,22 @@ func operationGroup(deps *deps) *cobra.Command {
 			case "settle", "discard-candidate":
 				stage = protocol.StageWorkspaceCleanup
 			}
-			deps.exitCode = runOperationWithStdinCancel(deps.ctx, deps, commandPath(cmd), stage, append(operationCapabilities(), string(protocol.CapabilityStdinCancel)), func(ctx context.Context, _ *protocol.Emitter) (sessionSuccess, error) {
+			deps.exitCode = runOperationWithStdinCancel(deps.ctx, deps, commandPath(cmd), stage, append(operationCapabilities(), string(protocol.CapabilityStdinCancel)), func(ctx context.Context, emitter *protocol.Emitter) (sessionSuccess, error) {
 				if action == "baseline-digest" {
 					layout := deps.global.layout
+					// 提前交付本地源码检查，允许宿主在摘要计算期间查撤包。检查不可用时，
+					// 保持仅摘要契约，宿主将独立执行 workspace check 获取完整错误。
+					if service, err := deps.options.workspaceFactory(layout); err == nil {
+						if current, err := service.Check(ctx); err == nil {
+							if err := emitter.EmitState(protocol.StateEvent{
+								Stage: protocol.StageWorkspaceCheck, Status: protocol.StateRunning,
+								Message: "已核对本地源码，正在核验现役环境",
+								Details: map[string]any{"workspace": workspaceCheckDetails(current)},
+							}); err != nil {
+								return sessionSuccess{}, err
+							}
+						}
+					}
 					digest, err := uv.EnvironmentDigest(ctx, layout, layout.VenvDir(), nil)
 					return sessionSuccess{message: "现役环境摘要", details: map[string]any{"environmentDigest": digest}}, err
 				}

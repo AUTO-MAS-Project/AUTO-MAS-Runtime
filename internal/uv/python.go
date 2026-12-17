@@ -44,6 +44,8 @@ type PythonSpec struct {
 
 // PythonRequest 描述一次受管 Python 准备操作。
 type PythonRequest struct {
+	// 已经联合求解过的精确版本可先离线验证现有解释器，缺失时仍需核对下载支持。
+	fromSolvedLock   bool
 	ProjectDir       string
 	PythonInstallDir string
 	ProjectEnvDir    string
@@ -224,8 +226,10 @@ func (s *PythonService) Prepare(ctx context.Context, request PythonRequest) (Pyt
 		Commit:           request.Commit,
 		Line:             request.Line,
 	}
-	if err := s.checkSupported(ctx, runOptions, spec.Version); err != nil {
-		return PythonResult{}, err
+	if !request.fromSolvedLock {
+		if err := s.checkSupported(ctx, runOptions, spec.Version); err != nil {
+			return PythonResult{}, err
+		}
 	}
 	if !request.Reinstall {
 		installed, err := s.probeInstalledPython(ctx, runOptions, spec.Version)
@@ -234,6 +238,11 @@ func (s *PythonService) Prepare(ctx context.Context, request PythonRequest) (Pyt
 		}
 		if installed {
 			return PythonResult{Spec: spec}, nil
+		}
+	}
+	if request.fromSolvedLock {
+		if err := s.checkSupported(ctx, runOptions, spec.Version); err != nil {
+			return PythonResult{}, err
 		}
 	}
 	target, err := mirror.NewTarget(mirror.TargetSpec{PythonVersion: spec.Version.String()})
