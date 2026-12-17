@@ -341,6 +341,27 @@ func TestPython_PrepareReusesInstalledInterpreter(t *testing.T) {
 	}
 }
 
+func TestPython_SolvedLockProbesOnceAndChecksSupportWhenMissing(t *testing.T) {
+	layout := newUVTestLayout(t)
+	project := t.TempDir()
+	writePythonProject(t, project, "3.12.13", "[project]\nrequires-python = \">=3.12,<3.13\"\n")
+	runner := &fakePythonRunner{reuseProbe: &fakeRunnerResponse{}, listOutput: "[]"}
+	service, err := NewPythonService(layout, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := PythonRequest{ProjectDir: project, fromSolvedLock: true}
+	if _, err := service.Prepare(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.calls) != 1 || runner.calls[0].args[1] != "find" {
+		t.Fatalf("expected just one probe, got %v", runner.calls)
+	}
+	runner.reuseProbe = nil
+	_, err = service.Prepare(t.Context(), req)
+	assertPythonCode(t, err, protocol.CodePythonVersionUnsupported)
+}
+
 func TestPython_PreparePreservesProbeFailure(t *testing.T) {
 	for _, test := range []struct {
 		name string

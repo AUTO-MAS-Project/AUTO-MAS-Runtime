@@ -94,6 +94,12 @@ func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
 	fake := &fakeCandidateEnvironment{
 		uvReady: true,
 		solveFn: func(ctx context.Context, req uv.CandidateSolveRequest) (uv.CandidateSolveResult, error) {
+			if req.Progress == nil || req.RelayLog == nil {
+				return uv.CandidateSolveResult{}, errors.New("missing solve relay callbacks")
+			}
+			if err := req.Progress(relay.Progress{Item: "python.tar.gz", Source: "aliyun", Received: 20, Total: 100}); err != nil {
+				return uv.CandidateSolveResult{}, err
+			}
 			if req.Attempt != nil {
 				_ = req.Attempt(ctx, uv.SolverSource{Key: "pypi", SimpleURL: "https://pypi.org/simple"}, 1, 1)
 			}
@@ -195,10 +201,14 @@ func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
 		if !foundCap {
 			t.Fatalf("%s hello.capabilities = %v, want %s", tc.name, caps, protocol.CapabilityCandidateSolveV1)
 		}
-		if tc.wantStage == "candidate.prepare" {
+		if tc.wantStage != "candidate.verify" {
+			item := "test.whl"
+			if tc.wantStage == "candidate.solve" {
+				item = "python.tar.gz"
+			}
 			found := false
 			for _, event := range events {
-				if eventString(event, "stage") == tc.wantStage && eventString(event, "item") == "test.whl" && eventString(event, "source") == "aliyun" {
+				if eventString(event, "stage") == tc.wantStage && eventString(event, "item") == item && event.object["current"] == float64(20) && eventString(event, "source") == "aliyun" {
 					found = true
 				}
 			}
@@ -213,6 +223,35 @@ func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
 		if ok, _ := last.object["success"].(bool); !ok {
 			t.Errorf("%s result.success = false, want true", tc.name)
 		}
+	}
+}
+
+func TestCandidateSolve_StagingBusy(t *testing.T) {
+	requireCandidateTestPlatform(t)
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks, err := lock.NewSet(t.Context(), layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locks.Close()
+	pending, err := locks.AcquireStaging(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pending.Lease().Close()
+	var stdout, stderr strings.Builder
+	code := Execute(t.Context(), []string{"--app-root", root, "--output", "ndjson", "candidate", "solve", "--operation-id", "01K9T7C000A1B2C3D4E5F6G7H8"},
+		IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr}, WithCWD(root), WithEnvironmentFactory(func(*config.Layout) (environmentService, error) {
+			return nil, errors.New("solve entered while staging is busy")
+		}))
+	events := parseNDJSON(t, stdout.String())
+	last := events[len(events)-1]
+	if code == 0 || eventString(last, "stage") != "candidate.solve" || !strings.Contains(stdout.String(), string(protocol.CodeMutationInProgress)) {
+		t.Fatalf("expected solve staging conflict, got %d: %s", code, stdout.String())
 	}
 }
 

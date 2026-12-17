@@ -74,7 +74,7 @@ func (s *DependenciesService) syncWithRelay(
 	ctx context.Context,
 	request DependenciesRequest,
 	lock string,
-	projectFile string,
+	projectFile syncProject,
 ) (result DependenciesResult, handled bool, returnErr error) {
 	if s.relay == nil {
 		return DependenciesResult{}, false, nil

@@ -3,6 +3,7 @@ package uv
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +16,24 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 )
+
+// WithLocalCandidateRelay 为真实 uv 集成测试只替换上游，保留生产中继与锁改写。
+func WithLocalCandidateRelay(t *testing.T, server *httptest.Server) ProductionOption {
+	t.Helper()
+	base := server.URL + "/good"
+	return WithProductionRelay(func(ctx context.Context, cfg relay.Config, deps relay.Deps) (relaySession, error) {
+		cfg.Upstreams = map[relay.Route][]relay.Upstream{
+			relay.RoutePackages: {{Key: "local", Base: base + "/packages/"}},
+			relay.RouteSimple:   {{Key: "local", Base: base + "/simple/", RewriteFrom: base + "/packages/"}},
+		}
+		deps.Client = server.Client()
+		session, err := relay.Start(ctx, cfg, deps)
+		if err != nil {
+			t.Fatalf("local relay unavailable: %v", err)
+		}
+		return session, nil
+	})
+}
 
 // fakeRelaySession 记录中继会话看到的配置，并按预设返回摘要；不监听任何端口。
 type fakeRelaySession struct {
@@ -396,16 +415,28 @@ func TestDependencies_OfflineNeverStartsRelay(t *testing.T) {
 }
 
 func TestDependencies_FrozenManagedMirrorCandidateUsesRelay(t *testing.T) {
-	for _, base := range []string{"https://mirrors.aliyun.com/pypi", "https://pypi.tuna.tsinghua.edu.cn", "https://pypi.mirrors.ustc.edu.cn"} {
+	for _, base := range []string{"https://pypi.org", "https://mirrors.aliyun.com/pypi", "https://pypi.tuna.tsinghua.edu.cn", "https://pypi.mirrors.ustc.edu.cn"} {
 		session := &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}
 		fixture := newRelayFixture(t, &fakeRelayFactory{session: session})
 		request := fixture.request(t, mirror.PolicySpec{MirrorOnly: true})
 		request.frozen = true
+		input := SolverInput{Target: SolverTarget{SDKVersion: "5.10.0b1"}, HostDependencies: []string{"certifi==2025.1.31"}}
+		if err := writeSolveProject(request.ProjectDir, input, resolvedTarget{pyVer: parsePythonVersionLoose(request.PythonVersion)}); err != nil {
+			t.Fatal(err)
+		}
+		core := filepath.Join("core", "pyproject.toml")
+		want, err := os.ReadFile(filepath.Join(request.ProjectDir, core))
+		if err != nil {
+			t.Fatal(err)
+		}
 		orig, err := os.ReadFile(fixture.layout.UVLockFile())
 		if err != nil {
 			t.Fatal(err)
 		}
-		mirrored := strings.NewReplacer(officialIndexPrefix, base+"/simple", officialArtifactPrefix, base+"/packages/").Replace(string(orig))
+		mirrored := string(orig)
+		if base != "https://pypi.org" {
+			mirrored = strings.NewReplacer(officialIndexPrefix, base+"/simple", officialArtifactPrefix, base+"/packages/").Replace(mirrored)
+		}
 		normalized, ok := managedLockCopy([]byte(mirrored), base+"/simple/")
 		if !ok || string(normalized) != string(orig) {
 			t.Fatalf("mirror lock copy mismatch: %s", base)
@@ -415,6 +446,9 @@ func TestDependencies_FrozenManagedMirrorCandidateUsesRelay(t *testing.T) {
 		}
 		var staged string
 		fixture.runner.onRun = func(args []string, _ RunOptions) {
+			if got, err := os.ReadFile(filepath.Join(args[2], core)); err != nil || string(got) != string(want) {
+				t.Errorf("staged core manifest = %q, %v, want %q", got, err, want)
+			}
 			b, e := os.ReadFile(filepath.Join(args[2], "uv.lock"))
 			if e != nil {
 				t.Fatal(e)
@@ -433,5 +467,11 @@ func TestDependencies_FrozenManagedMirrorCandidateUsesRelay(t *testing.T) {
 		if err != nil || string(orig) != string(after) {
 			t.Fatal("source lock changed")
 		}
+		// 中继启动失败后轮换到镜像，仍须保留同一份工作区声明。
+		fixture.service.relay = (&fakeRelayFactory{err: errors.New("bind failed")}).start
+		if _, err := fixture.service.Sync(t.Context(), request); err != nil {
+			t.Fatal(err)
+		}
+		fixture.assertNoStagingLeftovers(t)
 	}
 }

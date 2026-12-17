@@ -30,7 +30,7 @@ func candidateCapabilities() []string {
 func candidateGroup(deps *deps) *cobra.Command {
 	group := &cobra.Command{Use: "candidate", Short: "联合求解与独立候选环境操作"}
 	group.AddCommand(
-		newCandidateCommand(deps, "solve", "按源隔离执行受管 uv 联合求解并产出原样原生锁与尝试证据", protocol.StageCandidateSolve, false, runCandidateSolve),
+		newCandidateCommand(deps, "solve", "按源隔离执行受管 uv 联合求解并产出原样原生锁与尝试证据", protocol.StageCandidateSolve, true, runCandidateSolve),
 		newCandidateCommand(deps, "prepare", "在 AcquireStaging 锁下按原样原生锁准备并核验独立候选 venv", protocol.StageCandidatePrepare, true, runCandidatePrepare),
 		newCandidateCommand(deps, "verify", "只读重验独立候选环境的锁哈希、wheel 完整性、源码提交、平台、SDK 与基线", protocol.StageCandidateVerify, false, runCandidateVerify),
 	)
@@ -54,7 +54,7 @@ func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, st
 						return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: stage, message: "缺少或无效的 --operation-id（必须为 26 位规范 ULID）", details: map[string]any{"field": "operation-id"}, cause: errors.New("invalid operation-id")}
 					}
 					if stagingLock {
-						release, err := acquireCandidateStagingLock(ctx, deps)
+						release, err := acquireCandidateStagingLock(ctx, deps, stage)
 						if err != nil {
 							return sessionSuccess{}, err
 						}
@@ -107,6 +107,8 @@ func runCandidateSolve(ctx context.Context, deps *deps, _ *cobra.Command, emitte
 		OperationID:  opID,
 		MirrorPolicy: deps.global.mirrorPolicy,
 		Line:         uvLogLine(logger),
+		Progress:     relayProgress(emitter, protocol.StageCandidateSolve, "正在下载受管 Python"),
+		RelayLog:     relayLog(logger),
 		Attempt: func(_ context.Context, source uv.SolverSource, index, total int) error {
 			cur, tot := int64(index), int64(total)
 			return emitter.EmitProgress(protocol.ProgressEvent{Stage: protocol.StageCandidateSolve, Status: protocol.ProgressRunning, Current: &cur, Total: &tot, Source: source.Key, Message: fmt.Sprintf("正在使用包索引源 %s 执行联合求解", source.Key)})
@@ -190,14 +192,14 @@ func runCandidateVerify(ctx context.Context, deps *deps, cmd *cobra.Command, emi
 	}, nil
 }
 
-func acquireCandidateStagingLock(ctx context.Context, deps *deps) (func() error, error) {
+func acquireCandidateStagingLock(ctx context.Context, deps *deps, stage protocol.Stage) (func() error, error) {
 	locks, err := lock.NewSet(ctx, deps.global.layout)
 	if err != nil {
-		return nil, mapCandidateLockError(err)
+		return nil, mapCandidateLockError(err, stage)
 	}
 	acq, err := locks.AcquireStaging(ctx)
 	if err != nil {
-		return nil, errors.Join(mapCandidateLockError(err), locks.Close())
+		return nil, errors.Join(mapCandidateLockError(err, stage), locks.Close())
 	}
 	lease := acq.Lease()
 	return func() error {
@@ -210,7 +212,7 @@ func acquireCandidateStagingLock(ctx context.Context, deps *deps) (func() error,
 	}, nil
 }
 
-func mapCandidateLockError(err error) error {
+func mapCandidateLockError(err error, stage protocol.Stage) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
@@ -219,5 +221,5 @@ func mapCandidateLockError(err error) error {
 	if errors.As(err, &coded) && coded.Code() != "" {
 		code = coded.Code()
 	}
-	return &commandError{code: code, stage: protocol.StageCandidatePrepare, message: "无法获取候选准备暂存锁", details: map[string]any{}, cause: err}
+	return &commandError{code: code, stage: stage, message: "无法获取候选暂存锁", details: map[string]any{}, cause: err}
 }

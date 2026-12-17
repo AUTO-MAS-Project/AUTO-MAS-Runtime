@@ -59,6 +59,8 @@ func NewCandidateService(
 
 // CandidateSolveRequest 描述一次按源隔离的联合求解请求。
 type CandidateSolveRequest struct {
+	Progress     func(relay.Progress) error
+	RelayLog     func(level, message string, fields map[string]any)
 	OperationID  string
 	MirrorPolicy mirror.Policy
 	Line         LineFunc
@@ -199,7 +201,11 @@ func (s *CandidateService) Solve(
 		}
 		// 只在首个尝试前准备精确解释器。候选项目不依赖尚未下载的源码。
 		if index == 0 && s.preparePython != nil {
-			if _, err := s.preparePython(ctx, PythonRequest{ProjectDir: attemptProjectDir, ProjectEnvDir: filepath.Join(attemptDir, "venv"), Commit: input.Target.TargetSourceCommit, MirrorPolicy: request.MirrorPolicy, Line: request.Line}); err != nil {
+			if _, err := s.preparePython(ctx, PythonRequest{
+				ProjectDir: attemptProjectDir, ProjectEnvDir: filepath.Join(attemptDir, "venv"),
+				Commit: input.Target.TargetSourceCommit, MirrorPolicy: request.MirrorPolicy,
+				Line: request.Line, Progress: request.Progress, RelayLog: request.RelayLog,
+			}); err != nil {
 				return CandidateSolveResult{}, candidatePythonError(err, request.OperationID, protocol.StageCandidateSolve)
 			}
 		}
@@ -355,7 +361,11 @@ func (s *CandidateService) Prepare(
 	}
 	// prepare 可跨进程接管，在清理缓存或 Python 升版后也必须走受管安装链。
 	if s.preparePython != nil {
-		if _, err := s.preparePython(ctx, PythonRequest{ProjectDir: prepareProjectDir, ProjectEnvDir: candidateVenvDir, Commit: plan.input.Target.TargetSourceCommit, MirrorPolicy: request.MirrorPolicy, Line: request.Line, Progress: request.Progress, RelayLog: request.RelayLog}); err != nil {
+		if _, err := s.preparePython(ctx, PythonRequest{
+			fromSolvedLock: true, ProjectDir: prepareProjectDir, ProjectEnvDir: candidateVenvDir,
+			Commit: plan.input.Target.TargetSourceCommit, MirrorPolicy: request.MirrorPolicy,
+			Line: request.Line, Progress: request.Progress, RelayLog: request.RelayLog,
+		}); err != nil {
 			return CandidatePrepareResult{}, candidatePythonError(err, request.OperationID, protocol.StageCandidatePrepare)
 		}
 	}
