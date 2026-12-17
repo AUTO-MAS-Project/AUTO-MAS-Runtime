@@ -710,7 +710,6 @@ func TestManaged_InjectsLaunchContext(t *testing.T) {
 			OperationID:     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
 			StartReason:     "update_restart",
 			TimedResumeFrom: "2026-12-09T10:00:00Z",
-			RestoreManifest: filepath.Join(t.TempDir(), "active.json"),
 		},
 	}, nil)
 	if err != nil {
@@ -727,9 +726,6 @@ func TestManaged_InjectsLaunchContext(t *testing.T) {
 		if record[key] != value {
 			t.Errorf("environment[%q] = %q, want %q", key, record[key], value)
 		}
-	}
-	if record[autoMASRestoreManifest] == "" {
-		t.Errorf("environment[%q] is empty", autoMASRestoreManifest)
 	}
 }
 
@@ -763,7 +759,6 @@ func TestManaged_RejectsInvalidLaunchContext(t *testing.T) {
 		{OperationID: "bad", StartReason: "normal"},
 		{OperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", StartReason: "unknown"},
 		{OperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", StartReason: "normal", TimedResumeFrom: "yesterday"},
-		{OperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", StartReason: "normal", RestoreManifest: "relative/active.json"},
 	}
 	for _, launch := range cases {
 		t.Run(launch.StartReason, func(t *testing.T) {

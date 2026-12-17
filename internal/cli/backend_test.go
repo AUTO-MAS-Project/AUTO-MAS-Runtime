@@ -171,7 +171,6 @@ func TestBackendSupervise_HandoffFieldsValidatedInSession(t *testing.T) {
 		{name: "invalid operation id", flag: "--operation-id", env: "AUTO_MAS_OPERATION_ID", value: "invalid"},
 		{name: "start reason", flag: "--start-reason", env: "AUTO_MAS_START_REASON", value: "boot"},
 		{name: "timed resume without zone", flag: "--timed-resume-from", env: "AUTO_MAS_TIMED_RESUME_FROM", value: "2026-12-09T10:00:00"},
-		{name: "relative restore manifest", flag: "--restore-manifest", env: "AUTO_MAS_RESTORE_MANIFEST", value: "active.json"},
 	}
 	for _, test := range rejected {
 		for _, source := range []string{"flag", "env"} {
@@ -214,10 +213,8 @@ func TestBackendSupervise_HandoffFieldsValidatedInSession(t *testing.T) {
 	}
 
 	t.Run("env fallback reaches request", func(t *testing.T) {
-		manifest := filepath.Join(t.TempDir(), "active.json")
 		t.Setenv("AUTO_MAS_START_REASON", "update_restart")
 		t.Setenv("AUTO_MAS_TIMED_RESUME_FROM", "2026-12-09T10:00:00Z")
-		t.Setenv("AUTO_MAS_RESTORE_MANIFEST", manifest)
 		var captured backend.Request
 		var stdout, stderr bytes.Buffer
 		code := Execute(
@@ -234,8 +231,8 @@ func TestBackendSupervise_HandoffFieldsValidatedInSession(t *testing.T) {
 		if code != protocol.ExitCodeSuccess {
 			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
 		}
-		if captured.StartReason != "update_restart" || captured.TimedResumeFrom != "2026-12-09T10:00:00Z" || captured.RestoreManifest != manifest {
-			t.Fatalf("request handoff = %q/%q/%q, want env values", captured.StartReason, captured.TimedResumeFrom, captured.RestoreManifest)
+		if captured.StartReason != "update_restart" || captured.TimedResumeFrom != "2026-12-09T10:00:00Z" {
+			t.Fatalf("request handoff = %q/%q, want env values", captured.StartReason, captured.TimedResumeFrom)
 		}
 		// 没传交接操作号：会话仍有关联编号，但不能当交接操作号下发给后端。
 		if captured.OperationID == "" || captured.HandoffOperationID != "" {

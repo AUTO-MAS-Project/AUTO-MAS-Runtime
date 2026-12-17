@@ -44,7 +44,6 @@ const (
 	autoMASOperationID        = "AUTO_MAS_OPERATION_ID"
 	autoMASStartReason        = "AUTO_MAS_START_REASON"
 	autoMASTimedResumeFrom    = "AUTO_MAS_TIMED_RESUME_FROM"
-	autoMASRestoreManifest    = "AUTO_MAS_RESTORE_MANIFEST"
 	autoMASSupervised         = "AUTO_MAS_SUPERVISED"
 	autoMASDeferBusinessStart = "AUTO_MAS_DEFER_BUSINESS_START"
 	// 以下四个键按增补 1 C11 下发受管基础设施与有序镜像源，与上面五个身份键
@@ -707,7 +706,7 @@ func canonicalSupervisionEnvironmentKey(key string) (string, bool) {
 		autoMASOperationID,
 		autoMASStartReason,
 		autoMASTimedResumeFrom,
-		autoMASRestoreManifest,
+		"AUTO_MAS_RESTORE_MANIFEST", // 过滤旧版遗留环境变量，禁止再次触发 Python 还原。
 		autoMASSupervised,
 		autoMASDeferBusinessStart,
 		autoMASUVCacheDir,

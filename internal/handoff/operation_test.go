@@ -148,9 +148,11 @@ func TestLostResultAndResume(t *testing.T) {
 		checkText(t, filepath.Join(f.prev, "version"), "old")
 		checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
 		f.m.Stage = "rolling_back"
+		put(t, filepath.Join(f.data, "config", "file"), "partial plugin load")
 		for range 2 {
 			r := f.success(t, "recover")
-			if r["restoreManifest"] != manifestPath(f.l) {
+			checkText(t, filepath.Join(f.data, "config", "file"), "config")
+			if r["dataRestored"] != true || r["recoveryResult"] != "restored_previous" {
 				t.Fatal(r)
 			}
 		}
@@ -522,7 +524,6 @@ func TestYankedPreviousCannotBeRestoredOffline(t *testing.T) {
 	f.success(t, "swap")
 	f.m.Stage = "rolling_back"
 	f.m.FailureEvidence.ExcludedVersions = map[string][]string{"pkg": {"1.0.0"}}
-	f.m.FailureEvidence.RestoreBeforeQuery = true
 	f.m.Backup.RestoreRequiredBeforeConfigLoad = true
 	f.m.FailureEvidence.T02YanksStatus = "incomplete"
 	put(t, filepath.Join(f.data, "config", "file"), "dirty")

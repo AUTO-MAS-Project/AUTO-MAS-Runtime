@@ -354,7 +354,6 @@ func (s *ManagedSupervisor) Supervise(ctx context.Context, request Request) (ret
 			OperationID:     request.HandoffOperationID,
 			StartReason:     defaultStartReason(request.StartReason),
 			TimedResumeFrom: request.TimedResumeFrom,
-			RestoreManifest: request.RestoreManifest,
 		},
 		Infrastructure: s.infrastructure,
 		Port:           request.Port,

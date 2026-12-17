@@ -168,13 +168,12 @@ func TestBackend_ExitCleanupHonorsPendingCancelBeforeRestart(t *testing.T) {
 	req.Control = mailbox
 	req.StartReason = "update_restart"
 	req.TimedResumeFrom = "2026-12-09T10:00:00Z"
-	req.RestoreManifest = filepath.Join(t.TempDir(), "active.json")
 	done := make(chan error, 1)
 	go func() {
 		done <- f.supervisor().Supervise(t.Context(), req)
 	}()
 	waitFor(t, f.emitter.running)
-	if got := f.uv.options.LaunchContext; got == nil || got.StartReason != "update_restart" || got.TimedResumeFrom != req.TimedResumeFrom || got.RestoreManifest != req.RestoreManifest {
+	if got := f.uv.options.LaunchContext; got == nil || got.StartReason != "update_restart" || got.TimedResumeFrom != req.TimedResumeFrom {
 		t.Fatalf("initial launch context = %#v, want the requested handoff", got)
 	}
 	// 没有显式交接操作号时，会话关联编号不能冒充 AUTO_MAS_OPERATION_ID 传给后端。
@@ -1082,13 +1081,12 @@ func TestBackend_ControlledManagedUsesAppRootAndAbsoluteEntry(t *testing.T) {
 	req.HandoffOperationID = "01BX5ZZKBKACTAV9WEVGEMMVRZ"
 	req.StartReason = "update_restart"
 	req.TimedResumeFrom = "2026-12-09T10:00:00Z"
-	req.RestoreManifest = filepath.Join(t.TempDir(), "active.json")
 	done := make(chan error, 1)
 	go func() {
 		done <- f.supervisor().Supervise(t.Context(), req)
 	}()
 	waitFor(t, f.emitter.running)
-	if got := f.uv.options.LaunchContext; got == nil || got.OperationID != req.HandoffOperationID || got.StartReason != "update_restart" || got.TimedResumeFrom != req.TimedResumeFrom || got.RestoreManifest != req.RestoreManifest {
+	if got := f.uv.options.LaunchContext; got == nil || got.OperationID != req.HandoffOperationID || got.StartReason != "update_restart" || got.TimedResumeFrom != req.TimedResumeFrom {
 		t.Fatalf("initial launch context = %#v, want the requested handoff", got)
 	}
 	wantArgs := []string{"run", "--project", f.layout.RepoDir(), "--no-sync", f.layout.BackendEntryFile()}
@@ -1112,7 +1110,7 @@ func TestBackend_ControlledManagedUsesAppRootAndAbsoluteEntry(t *testing.T) {
 	if got, want := f.uv.options.WorkingDir, f.layout.AppRoot(); got != want {
 		t.Fatalf("managed working dir after restart = %q, want app root %q", got, want)
 	}
-	if got := f.uv.options.LaunchContext; got == nil || got.OperationID != "" || got.StartReason != "restart" || got.TimedResumeFrom != "" || got.RestoreManifest != "" {
+	if got := f.uv.options.LaunchContext; got == nil || got.OperationID != "" || got.StartReason != "restart" || got.TimedResumeFrom != "" {
 		t.Fatalf("restart launch context = %#v, want a one-time handoff reset", got)
 	}
 	if err := mailbox.Submit(context.Background(), protocol.ControlCommand{Command: protocol.ControlCancel, CommandID: "cancel-after-workdir-check"}); err != nil {

@@ -33,8 +33,6 @@ type Request struct {
 	StartReason string
 	// TimedResumeFrom 是定时任务恢复基准，空值表示本次启动不做停接单补算。
 	TimedResumeFrom string
-	// RestoreManifest 指向操作记录，后端在读取业务配置前按需还原数据。
-	RestoreManifest string
 	RuntimePID      uint32
 	Mode            Mode
 	DevelopmentRepo string
