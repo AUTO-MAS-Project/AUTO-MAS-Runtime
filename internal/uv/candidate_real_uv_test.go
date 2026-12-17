@@ -376,7 +376,9 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	stagedRel := "runtime/candidates/" + opID + "/repo"
 	staged := filepath.Join(root, filepath.FromSlash(stagedRel))
 	baselineCommit := writeHandoffRepo(t, layout.RepoDir(), "5.10.0b1", "baseline")
-	targetCommit := writeHandoffRepo(t, staged, sdkVer, "candidate")
+	// 先在发行方目录产生目标提交。模拟用户确认前只持有提交号和宿主声明。
+	published := filepath.Join(root, "published")
+	targetCommit := writeHandoffRepo(t, published, sdkVer, "candidate")
 
 	input := uv.SolverInput{
 		SchemaVersion: 1,
@@ -433,6 +435,15 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	}
 	if solveRes.SelectedSource != "mirror-good" || solveRes.AttemptCount != 2 || len(solveRes.Wheels) != 2 {
 		t.Fatalf("Solve() = %+v, want mirror-good with 2 attempts and 2 locked artifacts", solveRes)
+	}
+	if _, err := os.Stat(filepath.Dir(staged)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("solve created candidate material: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(staged), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(published, staged); err != nil {
+		t.Fatal(err)
 	}
 	preflight, err := service.Verify(t.Context(), uv.CandidateVerifyRequest{OperationID: opID, LockOnly: true})
 	if err != nil || preflight.Verified || preflight.LockSHA256 != solveRes.LockSHA256 || len(preflight.Wheels) != len(solveRes.Wheels) {

@@ -56,5 +56,38 @@ func TestHotUpdateSourceOnlyOccupied(t *testing.T) {
 		t.Fatalf("got %v, want retryable DIRECTORY_OCCUPIED", err)
 	}
 	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "baseline")
+	interruptLegacySourceSwap(t, f)
 	f.success(t, "swap")
+}
+
+func TestPartialSwapWhileCheckoutOccupied(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "same_sdk_hot_update"
+	f.m.Candidate.StagedSourceDir = "runtime/candidates/" + opID + "/repo"
+	staged := filepath.Join(f.l.AppRoot(), f.m.Candidate.StagedSourceDir)
+	f.m.Target.TargetSourceCommit = initRepo(t, staged, "target")
+	// 允许读取并核验暂存仓库，阻止重命名。这样可在 venv 已换入、源码尚未换入时复核真实现场。
+	name, err := windows.UTF16PtrFromString(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer windows.CloseHandle(h)
+		_, err = f.run(t, "swap")
+		requireCode(t, err, "DIRECTORY_OCCUPIED")
+		r := f.success(t, "verify-takeover")
+		if r["venvState"] != "installed" || r["sourceState"] != "previous_saved" || r["nextStep"] != "resume_swap" {
+			t.Fatal(r)
+		}
+		checkText(t, filepath.Join(f.prev, "version"), "old")
+		checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+	}()
+	f.success(t, "swap")
+	f.success(t, "swap")
+	checkText(t, filepath.Join(f.l.RepoDir(), "file"), "target")
+	checkText(t, filepath.Join(filepath.Dir(f.prev), "repo", "file"), "baseline")
 }

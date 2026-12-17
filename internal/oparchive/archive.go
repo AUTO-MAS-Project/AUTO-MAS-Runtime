@@ -346,6 +346,8 @@ func Verify(root, id string, r Record) error {
 	return err
 }
 
+var ErrSourceChanged = errors.New("source changed after backup verification")
+
 // VerifyAtStop closes the interval between backup-quiescent and swap.
 func VerifyAtStop(ctx context.Context, root, id string, r Record) error {
 	if _, err := archiveDir(root, id, false); err != nil {
@@ -366,7 +368,7 @@ func VerifyAtStop(ctx context.Context, root, id string, r Record) error {
 		return err
 	}
 	if current != watermark {
-		return errors.New("source changed after backup verification")
+		return ErrSourceChanged
 	}
 	return nil
 }
