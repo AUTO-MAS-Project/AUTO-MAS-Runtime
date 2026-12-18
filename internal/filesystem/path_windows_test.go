@@ -645,6 +645,10 @@ func TestDangerousRootValidation_RejectsIndeterminateCaseSensitivity(t *testing.
 		!errors.Is(err, ErrUnsupportedCaseSensitivity) {
 		t.Fatalf("error = %v, want injected and unsupported-case errors", err)
 	}
+	var fileErr *FileError
+	if !errors.As(err, &fileErr) || fileErr.Operation != "case-sensitivity-query" {
+		t.Fatalf("error = %v, want case-sensitivity-query operation", err)
+	}
 }
 
 func TestDangerousRootValidation_RejectsNilContextAndLayout(t *testing.T) {
@@ -759,25 +763,29 @@ func TestWindows_CaseSensitiveDirectoryFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Skipf("case-sensitivity probe open unavailable: %v", err)
 	}
-	t.Cleanup(func() {
-		information := fileCaseSensitiveInfo{}
-		_ = setFileInformationWindows(
+	setFlags := func(flags uint32) error {
+		var status windows.IO_STATUS_BLOCK
+		return windows.NtSetInformationFile(
 			handle,
-			fileCaseSensitiveClass,
-			unsafe.Pointer(&information),
-			unsafe.Sizeof(information),
+			&status,
+			(*byte)(unsafe.Pointer(&flags)),
+			uint32(unsafe.Sizeof(flags)),
+			windows.FileCaseSensitiveInformation,
 		)
-		_ = api.closeHandle(handle)
+	}
+	t.Cleanup(func() {
+		if err := api.closeHandle(handle); err != nil {
+			t.Error(err)
+		}
 	})
-	information := fileCaseSensitiveInfo{flags: fileCaseSensitiveDir}
-	if err := setFileInformationWindows(
-		handle,
-		fileCaseSensitiveClass,
-		unsafe.Pointer(&information),
-		unsafe.Sizeof(information),
-	); err != nil {
+	if err := setFlags(windows.FILE_CS_FLAG_CASE_SENSITIVE_DIR); err != nil {
 		t.Skipf("per-directory case sensitivity unavailable: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := setFlags(0); err != nil {
+			t.Error(err)
+		}
+	})
 	chain, err := openPinnedChainWith(
 		t.Context(),
 		mustCanonicalize(t, filepath.Dir(target)),
@@ -791,6 +799,10 @@ func TestWindows_CaseSensitiveDirectoryFailsClosed(t *testing.T) {
 	}
 	if !errors.Is(err, ErrUnsupportedCaseSensitivity) {
 		t.Fatalf("error = %v, want ErrUnsupportedCaseSensitivity", err)
+	}
+	var fileErr *FileError
+	if !errors.As(err, &fileErr) || fileErr.Operation != "case-sensitive-directory" {
+		t.Fatalf("error = %v, want case-sensitive-directory operation", err)
 	}
 }
 
