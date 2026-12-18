@@ -21,7 +21,7 @@ var (
 	ErrStateFileTooLarge          = errors.New("state file exceeds size limit")
 	ErrStateRecoveryRequired      = errors.New("state file recovery is required")
 	ErrPOSIXUnlinkUnsupported     = errors.New("filesystem POSIX unlink is unsupported")
-	ErrUnsupportedCaseSensitivity = errors.New("filesystem case-sensitive directory is unsupported")
+	ErrUnsupportedCaseSensitivity = errors.New("filesystem requires a case-insensitive directory")
 )
 
 // Error 携带可映射到协议层的文件系统错误码。

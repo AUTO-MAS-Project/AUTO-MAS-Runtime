@@ -760,11 +760,9 @@ const (
 	fileIDInfoClass           = uint32(18)
 	fileDispositionInfoClass  = uint32(4)
 	fileDispositionExClass    = uint32(21)
-	fileCaseSensitiveClass    = uint32(23)
 	fileDispositionDelete     = uint32(0x00000001)
 	fileDispositionPOSIX      = uint32(0x00000002)
 	fileDispositionIgnoreRead = uint32(0x00000010)
-	fileCaseSensitiveDir      = uint32(0x00000001)
 )
 
 func openRelativeWindows(
@@ -939,10 +937,6 @@ type fileIDInfo struct {
 	fileID       [16]byte
 }
 
-type fileCaseSensitiveInfo struct {
-	flags uint32
-}
-
 func identityWindows(handle windows.Handle) (objectIdentity, error) {
 	return identityWindowsWith(handle, newIdentityAPI())
 }
@@ -1014,23 +1008,34 @@ func caseSensitiveWindows(handle windows.Handle) (bool, error) {
 }
 
 func caseSensitiveWindowsWith(handle windows.Handle, api identityAPI) (bool, error) {
-	var information fileCaseSensitiveInfo
-	if err := api.information(
-		handle,
-		fileCaseSensitiveClass,
-		unsafe.Pointer(&information),
-		unsafe.Sizeof(information),
-	); err != nil {
-		flags, fallbackErr := exFATVolumeWith(handle, err, api)
-		if fallbackErr == nil && flags&windows.FILE_CASE_SENSITIVE_SEARCH == 0 {
-			return false, nil
-		}
-		if fallbackErr != nil {
-			err = fallbackErr
-		}
-		return false, fmt.Errorf("read case-sensitive info: %w", err)
+	flags, err := api.caseFlags(handle)
+	if err == nil {
+		return flags&windows.FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0, nil
 	}
-	return information.flags&fileCaseSensitiveDir != 0, nil
+	volumeFlags, fallbackErr := exFATVolumeWith(handle, err, api)
+	if fallbackErr == nil && volumeFlags&windows.FILE_CASE_SENSITIVE_SEARCH == 0 {
+		return false, nil
+	}
+	if fallbackErr != nil {
+		err = fallbackErr
+	}
+	return false, err
+}
+
+func directoryCaseFlagsWindows(handle windows.Handle) (uint32, error) {
+	var flags uint32
+	var status windows.IO_STATUS_BLOCK
+	// NT 查询类从 Windows 10 1803 起可用，Win32 的等效查询类从 1903 起可用。
+	if err := windows.NtQueryInformationFile(
+		handle,
+		&status,
+		(*byte)(unsafe.Pointer(&flags)),
+		uint32(unsafe.Sizeof(flags)),
+		windows.FileCaseSensitiveInformation,
+	); err != nil {
+		return 0, err
+	}
+	return flags, nil
 }
 
 func driveTypeWindows(root string) (uint32, error) {
@@ -1544,14 +1549,14 @@ func validatePinnedDirectory(
 	caseSensitive, err := api.caseSensitive(object.handle)
 	if err != nil {
 		return &FileError{
-			Operation: "case-sensitivity",
+			Operation: "case-sensitivity-query",
 			Path:      object.path.String(),
 			Err:       errors.Join(ErrUnsupportedCaseSensitivity, err),
 		}
 	}
 	if caseSensitive {
 		return &FileError{
-			Operation: "case-sensitivity",
+			Operation: "case-sensitive-directory",
 			Path:      object.path.String(),
 			Err:       ErrUnsupportedCaseSensitivity,
 		}
