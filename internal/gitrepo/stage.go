@@ -10,6 +10,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
 // StageRequest 使用同一套操作身份与日志依赖；暂存自己获取锁，不接受外部 mutation 租约。
@@ -17,9 +18,11 @@ type StageRequest = SyncRequest
 
 // StageResult 只有已完整校验且不同于当前仓库时才报告 Staged。
 type StageResult struct {
-	Revision      Revision
-	Staged        bool
-	CommitMessage string
+	Revision         Revision
+	Staged           bool
+	CommitMessage    string
+	SDKVersion       string
+	HostDependencies []string
 }
 
 const maxStagedCommitMessageRunes = 1000
@@ -272,6 +275,10 @@ func (s *Service) stageRelease(ctx context.Context, rt syncRuntime, req StageReq
 	if fetched.Revision.Commit() != req.ReleaseCommit || fetched.DirectoryIdentity == nil {
 		return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "release_commit_mismatch", errors.New("unverified release checkout"))
 	}
+	metadata, err := uv.ReadStagedMetadata(s.layout, src, fetched.Revision.Commit())
+	if err != nil {
+		return StageResult{}, newError(protocol.CodeGitRepositoryInvalid, protocol.StageWorkspaceVerify, "暂存源码的 SDK 或宿主依赖声明无效", nil, err)
+	}
 	parent, err := s.layout.CandidateDir(req.OperationID)
 	if err != nil {
 		return StageResult{}, err
@@ -290,5 +297,8 @@ func (s *Service) stageRelease(ctx context.Context, rt syncRuntime, req StageReq
 	if err != nil {
 		return StageResult{}, err
 	}
-	return StageResult{Revision: fetched.Revision, Staged: true}, nil
+	return StageResult{
+		Revision: fetched.Revision, Staged: true, CommitMessage: stagedCommitMessage(fetched.CommitMessage),
+		SDKVersion: metadata.SDKVersion, HostDependencies: metadata.HostDependencies,
+	}, nil
 }

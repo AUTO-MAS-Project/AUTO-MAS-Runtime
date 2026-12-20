@@ -135,6 +135,10 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 					details := map[string]any{
 						"version": result.Revision.Version(), "branch": result.Revision.Branch(), "commit": result.Revision.Commit(), "staged": result.Staged,
 					}
+					if result.Staged && commit != "" {
+						details["sdkVersion"] = result.SDKVersion
+						details["hostDependencies"] = result.HostDependencies
+					}
 					if result.Staged && result.CommitMessage != "" {
 						details["commitMessage"] = result.CommitMessage
 					}

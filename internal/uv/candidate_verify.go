@@ -448,35 +448,89 @@ func parseCoreVersionPy(raw []byte) (string, error) {
 
 // VerifyStagedSource 核对暂存源码的指定提交和 Core 版本材料。
 func VerifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expectedSDK string) error {
-	resolved, err := resolveManagedPath(layout, stagedDir)
+	read, err := stagedSourceReader(layout, stagedDir, expectedCommit)
 	if err != nil {
 		return err
 	}
+	actualSDK, err := readStagedSDK(read)
+	if err != nil {
+		return err
+	}
+	if !samePEP440Version(actualSDK, expectedSDK) {
+		return fmt.Errorf("staged source sdk %q mismatches target %q", actualSDK, expectedSDK)
+	}
+	return nil
+}
+
+// StagedMetadata 只包含固定提交的静态声明，不涉及已安装插件或求解结果。
+type StagedMetadata struct {
+	SDKVersion       string
+	HostDependencies []string
+}
+
+// ReadStagedMetadata 从同一棵 Git 树核对 Core 版本与宿主直接依赖。
+func ReadStagedMetadata(layout *config.Layout, stagedDir, expectedCommit string) (StagedMetadata, error) {
+	read, err := stagedSourceReader(layout, stagedDir, expectedCommit)
+	if err != nil {
+		return StagedMetadata{}, err
+	}
+	sdk, err := readStagedSDK(read)
+	if err != nil {
+		return StagedMetadata{}, err
+	}
+	raw, err := read("pyproject.toml")
+	if err != nil {
+		return StagedMetadata{}, err
+	}
+	var host struct {
+		Project *struct {
+			Dependencies []string
+			Dynamic      []string
+		}
+	}
+	if _, err := toml.Decode(string(raw), &host); err != nil {
+		return StagedMetadata{}, fmt.Errorf("parse staged host pyproject.toml: %w", err)
+	}
+	if host.Project == nil || slices.Contains(host.Project.Dynamic, "dependencies") {
+		return StagedMetadata{}, errors.New("missing project or unsupported dynamic host dependencies")
+	}
+	deps := host.Project.Dependencies
+	if deps == nil {
+		deps = []string{}
+	}
+	return StagedMetadata{SDKVersion: sdk, HostDependencies: deps}, nil
+}
+
+func stagedSourceReader(layout *config.Layout, stagedDir, expectedCommit string) (func(string) ([]byte, error), error) {
+	resolved, err := resolveManagedPath(layout, stagedDir)
+	if err != nil {
+		return nil, err
+	}
 	info, err := os.Lstat(resolved)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("staged source path is not a regular managed directory")
+		return nil, errors.New("staged source path is not a regular managed directory")
 	}
 	repo, err := git.PlainOpen(resolved)
 	if err != nil {
-		return fmt.Errorf("open staged source git repo: %w", err)
+		return nil, fmt.Errorf("open staged source git repo: %w", err)
 	}
 	head, err := repo.Head()
 	if err != nil {
-		return fmt.Errorf("read staged source HEAD: %w", err)
+		return nil, fmt.Errorf("read staged source HEAD: %w", err)
 	}
 	if !strings.EqualFold(head.Hash().String(), strings.TrimSpace(expectedCommit)) {
-		return fmt.Errorf("staged source commit %q mismatches target %q", head.Hash().String(), expectedCommit)
+		return nil, fmt.Errorf("staged source commit %q mismatches target %q", head.Hash().String(), expectedCommit)
 	}
 	commit, err := repo.CommitObject(head.Hash())
 	if err != nil {
-		return fmt.Errorf("read staged source commit: %w", err)
+		return nil, fmt.Errorf("read staged source commit: %w", err)
 	}
 	tree, err := commit.Tree()
 	if err != nil {
-		return fmt.Errorf("read staged source tree: %w", err)
+		return nil, fmt.Errorf("read staged source tree: %w", err)
 	}
 	// 换入和后端启动使用暂存工作树，版本材料必须与 HEAD 中登记的普通文件一致。
-	read := func(name string) ([]byte, error) {
+	return func(name string) ([]byte, error) {
 		entry, err := tree.FindEntry(name)
 		if err != nil {
 			return nil, fmt.Errorf("find staged source %s: %w", name, err)
@@ -492,10 +546,13 @@ func VerifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expect
 			return nil, fmt.Errorf("staged source %s differs from target commit", name)
 		}
 		return raw, nil
-	}
+	}, nil
+}
+
+func readStagedSDK(read func(string) ([]byte, error)) (string, error) {
 	raw, err := read("plugins/auto_mas_core/pyproject.toml")
 	if err != nil {
-		return err
+		return "", err
 	}
 	var sdkProject struct {
 		Project struct {
@@ -511,7 +568,7 @@ func VerifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expect
 		}
 	}
 	if _, err := toml.Decode(string(raw), &sdkProject); err != nil {
-		return fmt.Errorf("parse staged SDK pyproject.toml: %w", err)
+		return "", fmt.Errorf("parse staged SDK pyproject.toml: %w", err)
 	}
 	var actualSDK string
 	dynamicVersion := slices.Contains(sdkProject.Project.Dynamic, "version")
@@ -522,19 +579,19 @@ func VerifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expect
 		sdkProject.Tool.Setuptools.Dynamic.Version.Attr == "auto_mas_core._version.__version__":
 		raw, err := read("plugins/auto_mas_core/src/auto_mas_core/_version.py")
 		if err != nil {
-			return err
+			return "", err
 		}
 		actualSDK, err = parseCoreVersionPy(raw)
 		if err != nil {
-			return err
+			return "", err
 		}
 	default:
-		return errors.New("missing or unsupported staged SDK version declaration")
+		return "", errors.New("missing or unsupported staged SDK version declaration")
 	}
-	if !samePEP440Version(actualSDK, expectedSDK) {
-		return fmt.Errorf("staged source sdk %q mismatches target %q", actualSDK, expectedSDK)
+	if _, err := parsePEP440(actualSDK); err != nil {
+		return "", fmt.Errorf("invalid staged sdk version: %w", err)
 	}
-	return nil
+	return strings.TrimSpace(actualSDK), nil
 }
 
 func resolveManagedPath(layout *config.Layout, rawPath string) (string, error) {
