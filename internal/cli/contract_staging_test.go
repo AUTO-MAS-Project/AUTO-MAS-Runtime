@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/gitrepo"
@@ -37,6 +40,21 @@ func (s stagingContractService) Stage(ctx context.Context, req gitrepo.StageRequ
 		result.HostDependencies = []string{"httpx[socks]"}
 	}
 	return result, s.err
+}
+
+func TestOperationIdentity(t *testing.T) {
+	var out, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{"--output", "ndjson", "operation", "identity", "--pid", strconv.Itoa(os.Getpid())}, IO{In: strings.NewReader(""), Out: &out, Err: &stderr}, WithCWD(t.TempDir()))
+	lines := bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n"))
+	var result struct {
+		Details struct {
+			PID       int
+			StartedAt time.Time
+		}
+	}
+	if err := json.Unmarshal(lines[len(lines)-1], &result); err != nil || code != protocol.ExitCodeSuccess || result.Details.PID != os.Getpid() || result.Details.StartedAt.IsZero() || result.Details.StartedAt.After(time.Now()) {
+		t.Fatalf("identity: %d %s %s", code, out.String(), stderr.String())
+	}
 }
 
 func TestWorkspaceStage_ReleaseMetadataInResult(t *testing.T) {
