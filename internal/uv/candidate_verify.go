@@ -175,7 +175,7 @@ func (s *CandidateService) loadCandidateArtifacts(
 	}
 
 	allowedSources := allowedSourcesForLock(selectedSource, offline)
-	lockedWheels, lockErr := verifyLockForInput(lockBytes, input, target, allowedSources)
+	lockedWheels, lockErr := verifyLockForInput(lockBytes, input, target, allowedSources, stage)
 	if lockErr != nil {
 		if failFast {
 			return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "原生锁前置校验未通过，拒绝准备候选", map[string]any{"operationId": operationID}, lockErr)
@@ -237,7 +237,7 @@ func (s *CandidateService) verifyPreparedVenv(
 }
 
 // verifyLockForInput 核验原生 uv.lock 是否严格满足目标 Python、平台、SDK、源与撤包排除约束。
-func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarget, allowedSources []SolverSource) ([]LockedWheelRecord, error) {
+func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarget, allowedSources []SolverSource, stage protocol.Stage) ([]LockedWheelRecord, error) {
 	if len(lockBytes) == 0 || len(lockBytes) > maxUVLockFileBytes {
 		return nil, errors.New("lockfile is empty or exceeds size limit")
 	}
@@ -246,6 +246,24 @@ func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarg
 		return nil, fmt.Errorf("parse lockfile: %w", err)
 	}
 	pyVer, goos, goarch := target.pyVer, target.goos, target.goarch
+	env := targetMarkerEnvironment(pyVer, goos, goarch)
+	if len(doc.SupportedMarkers) > 0 {
+		// 可以为其他平台求解，但必须在同步前拒绝不适用于本机的目标锁。
+		if stage == protocol.StageCandidatePrepare && (goos != runtime.GOOS || goarch != runtime.GOARCH) {
+			return nil, fmt.Errorf("target %s/%s does not match local %s/%s", goos, goarch, runtime.GOOS, runtime.GOARCH)
+		}
+		supported := false
+		for _, marker := range doc.SupportedMarkers {
+			matches, err := evaluateMarker(marker, env)
+			if err != nil {
+				return nil, fmt.Errorf("lockfile supported marker %q: %w", marker, err)
+			}
+			supported = supported || matches
+		}
+		if !supported {
+			return nil, fmt.Errorf("lockfile does not support target %s/%s", goos, goarch)
+		}
+	}
 	if strings.TrimSpace(doc.RequiresPython) != "" {
 		if err := requirementMatches(pyVer, doc.RequiresPython); err != nil {
 			return nil, fmt.Errorf("target python %s incompatible with lock requires-python %q: %w", pyVer, doc.RequiresPython, err)
@@ -257,7 +275,7 @@ func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarg
 		return nil, fmt.Errorf("lockfile %w", err)
 	}
 
-	walker := newLockWalker(index, targetMarkerEnvironment(pyVer, goos, goarch))
+	walker := newLockWalker(index, env)
 	walker.visit(root, "", root.Dependencies)
 	if len(walker.missing) > 0 {
 		return nil, fmt.Errorf("lockfile missing exact dependency %s", strings.Join(walker.missing, ", "))
@@ -448,35 +466,89 @@ func parseCoreVersionPy(raw []byte) (string, error) {
 
 // VerifyStagedSource 核对暂存源码的指定提交和 Core 版本材料。
 func VerifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expectedSDK string) error {
-	resolved, err := resolveManagedPath(layout, stagedDir)
+	read, err := stagedSourceReader(layout, stagedDir, expectedCommit)
 	if err != nil {
 		return err
 	}
+	actualSDK, err := readStagedSDK(read)
+	if err != nil {
+		return err
+	}
+	if !samePEP440Version(actualSDK, expectedSDK) {
+		return fmt.Errorf("staged source sdk %q mismatches target %q", actualSDK, expectedSDK)
+	}
+	return nil
+}
+
+// StagedMetadata 只包含固定提交的静态声明，不涉及已安装插件或求解结果。
+type StagedMetadata struct {
+	SDKVersion       string
+	HostDependencies []string
+}
+
+// ReadStagedMetadata 从同一棵 Git 树核对 Core 版本与宿主直接依赖。
+func ReadStagedMetadata(layout *config.Layout, stagedDir, expectedCommit string) (StagedMetadata, error) {
+	read, err := stagedSourceReader(layout, stagedDir, expectedCommit)
+	if err != nil {
+		return StagedMetadata{}, err
+	}
+	sdk, err := readStagedSDK(read)
+	if err != nil {
+		return StagedMetadata{}, err
+	}
+	raw, err := read("pyproject.toml")
+	if err != nil {
+		return StagedMetadata{}, err
+	}
+	var host struct {
+		Project *struct {
+			Dependencies []string
+			Dynamic      []string
+		}
+	}
+	if _, err := toml.Decode(string(raw), &host); err != nil {
+		return StagedMetadata{}, fmt.Errorf("parse staged host pyproject.toml: %w", err)
+	}
+	if host.Project == nil || slices.Contains(host.Project.Dynamic, "dependencies") {
+		return StagedMetadata{}, errors.New("missing project or unsupported dynamic host dependencies")
+	}
+	deps := host.Project.Dependencies
+	if deps == nil {
+		deps = []string{}
+	}
+	return StagedMetadata{SDKVersion: sdk, HostDependencies: deps}, nil
+}
+
+func stagedSourceReader(layout *config.Layout, stagedDir, expectedCommit string) (func(string) ([]byte, error), error) {
+	resolved, err := resolveManagedPath(layout, stagedDir)
+	if err != nil {
+		return nil, err
+	}
 	info, err := os.Lstat(resolved)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("staged source path is not a regular managed directory")
+		return nil, errors.New("staged source path is not a regular managed directory")
 	}
 	repo, err := git.PlainOpen(resolved)
 	if err != nil {
-		return fmt.Errorf("open staged source git repo: %w", err)
+		return nil, fmt.Errorf("open staged source git repo: %w", err)
 	}
 	head, err := repo.Head()
 	if err != nil {
-		return fmt.Errorf("read staged source HEAD: %w", err)
+		return nil, fmt.Errorf("read staged source HEAD: %w", err)
 	}
 	if !strings.EqualFold(head.Hash().String(), strings.TrimSpace(expectedCommit)) {
-		return fmt.Errorf("staged source commit %q mismatches target %q", head.Hash().String(), expectedCommit)
+		return nil, fmt.Errorf("staged source commit %q mismatches target %q", head.Hash().String(), expectedCommit)
 	}
 	commit, err := repo.CommitObject(head.Hash())
 	if err != nil {
-		return fmt.Errorf("read staged source commit: %w", err)
+		return nil, fmt.Errorf("read staged source commit: %w", err)
 	}
 	tree, err := commit.Tree()
 	if err != nil {
-		return fmt.Errorf("read staged source tree: %w", err)
+		return nil, fmt.Errorf("read staged source tree: %w", err)
 	}
 	// 换入和后端启动使用暂存工作树，版本材料必须与 HEAD 中登记的普通文件一致。
-	read := func(name string) ([]byte, error) {
+	return func(name string) ([]byte, error) {
 		entry, err := tree.FindEntry(name)
 		if err != nil {
 			return nil, fmt.Errorf("find staged source %s: %w", name, err)
@@ -492,10 +564,13 @@ func VerifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expect
 			return nil, fmt.Errorf("staged source %s differs from target commit", name)
 		}
 		return raw, nil
-	}
+	}, nil
+}
+
+func readStagedSDK(read func(string) ([]byte, error)) (string, error) {
 	raw, err := read("plugins/auto_mas_core/pyproject.toml")
 	if err != nil {
-		return err
+		return "", err
 	}
 	var sdkProject struct {
 		Project struct {
@@ -511,7 +586,7 @@ func VerifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expect
 		}
 	}
 	if _, err := toml.Decode(string(raw), &sdkProject); err != nil {
-		return fmt.Errorf("parse staged SDK pyproject.toml: %w", err)
+		return "", fmt.Errorf("parse staged SDK pyproject.toml: %w", err)
 	}
 	var actualSDK string
 	dynamicVersion := slices.Contains(sdkProject.Project.Dynamic, "version")
@@ -522,19 +597,19 @@ func VerifyStagedSource(layout *config.Layout, stagedDir, expectedCommit, expect
 		sdkProject.Tool.Setuptools.Dynamic.Version.Attr == "auto_mas_core._version.__version__":
 		raw, err := read("plugins/auto_mas_core/src/auto_mas_core/_version.py")
 		if err != nil {
-			return err
+			return "", err
 		}
 		actualSDK, err = parseCoreVersionPy(raw)
 		if err != nil {
-			return err
+			return "", err
 		}
 	default:
-		return errors.New("missing or unsupported staged SDK version declaration")
+		return "", errors.New("missing or unsupported staged SDK version declaration")
 	}
-	if !samePEP440Version(actualSDK, expectedSDK) {
-		return fmt.Errorf("staged source sdk %q mismatches target %q", actualSDK, expectedSDK)
+	if _, err := parsePEP440(actualSDK); err != nil {
+		return "", fmt.Errorf("invalid staged sdk version: %w", err)
 	}
-	return nil
+	return strings.TrimSpace(actualSDK), nil
 }
 
 func resolveManagedPath(layout *config.Layout, rawPath string) (string, error) {
@@ -672,8 +747,12 @@ func verifyInstalledEnvironment(ctx context.Context, venvDir string, input Solve
 		} else if err := verifyWheelTags(filepath.Join(dist.dirPath, "WHEEL"), pyVer, goos, goarch); err != nil {
 			mismatches = append(mismatches, fmt.Sprintf("package %s wheel tags incompatible: %v", wheel.Package, err))
 		}
-		if _, pinned := pinnedSDK[wheel.Package]; pinned && !requiresExactSDK(dist.requiresDist, input.Target.SDKVersion, markerEnv) {
-			mismatches = append(mismatches, fmt.Sprintf("package %s METADATA does not pin %s==%s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
+		if _, pinned := pinnedSDK[wheel.Package]; pinned && !requiresTargetSDK(dist.requiresDist, input.Target.SDKVersion, markerEnv, input.AllowSDKRanges) {
+			if input.AllowSDKRanges {
+				mismatches = append(mismatches, fmt.Sprintf("package %s METADATA lacks a compatible %s requirement for %s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
+			} else {
+				mismatches = append(mismatches, fmt.Sprintf("package %s METADATA does not pin %s==%s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
+			}
 		}
 		rows, err := readDistRecord(dist.dirName, filepath.Join(dist.dirPath, "RECORD"))
 		if err != nil {
@@ -833,51 +912,49 @@ func strictTargetMarkerEnvironment(target resolvedTarget, probedEnv map[string]s
 	return env
 }
 
-func requiresExactSDK(requiresDist []string, sdkVersion string, env markerEnvironment) bool {
+func requiresTargetSDK(requiresDist []string, sdkVersion string, env markerEnvironment, allowRanges bool) bool {
 	targetVer, err := parsePEP440(sdkVersion)
 	if err != nil {
 		return false
 	}
+	matched := false
 	for _, raw := range requiresDist {
 		reqPart, markerPart, hasMarker := strings.Cut(raw, ";")
 		reqPart = strings.TrimSpace(reqPart)
 		splitAt := strings.IndexAny(reqPart, " \t<>!=~([@")
-		if splitAt <= 0 || normalizePackageName(reqPart[:splitAt]) != coreDistributionName {
+		if splitAt < 0 {
+			splitAt = len(reqPart)
+		}
+		if normalizePackageName(reqPart[:splitAt]) != coreDistributionName {
 			continue
 		}
+		if marker := strings.TrimSpace(markerPart); hasMarker && marker != "" && !markerAppliesUnconditionallyToTarget(marker, env) {
+			continue
+		}
+		// 每条生效的声明都要核验。裸包名和直接 URL 不能被另一条有效范围掩盖。
 		rest := strings.TrimSpace(reqPart[splitAt:])
 		if strings.HasPrefix(rest, "[") {
-			closeIdx := strings.IndexByte(rest, ']')
-			if closeIdx < 0 {
-				continue
+			if closeIdx := strings.IndexByte(rest, ']'); closeIdx >= 0 {
+				rest = strings.TrimSpace(rest[closeIdx+1:])
 			}
-			rest = strings.TrimSpace(rest[closeIdx+1:])
 		}
-		if strings.HasPrefix(rest, "@") {
-			continue
-		}
-		if strings.HasPrefix(rest, "(") {
-			if !strings.HasSuffix(rest, ")") {
-				continue
-			}
+		if strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
 			rest = strings.TrimSpace(rest[1 : len(rest)-1])
 		}
-		if hasMarker {
-			marker := strings.TrimSpace(markerPart)
-			if marker != "" && !markerAppliesUnconditionallyToTarget(marker, env) {
-				continue
+		if specifierMatchesSDK(rest, targetVer, strings.TrimSpace(sdkVersion), allowRanges) {
+			if !allowRanges {
+				return true // 旧候选只需找到一条生效的精确依赖。
 			}
-		}
-		if specifierPinsExactSDK(rest, targetVer, strings.TrimSpace(sdkVersion)) {
-			return true
+			matched = true
+		} else if allowRanges {
+			return false
 		}
 	}
-	return false
+	return matched
 }
 
-// specifierPinsExactSDK 按 PEP 440 版本说明符规范核验所有逗号分隔子句：
-// 必须至少有一条精确锁定子句（==V 或 ===V，非通配），且其余全部子句（含 !=V.*、有序比较、~=）均不得排除目标 SDK。
-func specifierPinsExactSDK(specifier string, target pep440Version, rawSDK string) bool {
+// specifierMatchesSDK 核验同一条声明的所有 PEP 440 子句。旧输入还要求非通配的精确锁定。
+func specifierMatchesSDK(specifier string, target pep440Version, rawSDK string, allowRanges bool) bool {
 	compact := strings.ReplaceAll(strings.ReplaceAll(specifier, " ", ""), "\t", "")
 	if compact == "" {
 		return false
@@ -956,7 +1033,7 @@ func specifierPinsExactSDK(specifier string, target pep440Version, rawSDK string
 			return false
 		}
 	}
-	return hasExactPin
+	return allowRanges || hasExactPin
 }
 
 // matchesOrderedClause 实现 PEP 440 有序比较（<=、>=、<、>），包含 <V 排除 V 的预发布、>V 排除 V 的后发布规则。

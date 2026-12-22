@@ -258,7 +258,12 @@ func TestCandidateService_SolveIsolatesSourcesAndRecordsEvidence(t *testing.T) {
 	var seenProjectDirs, seenCacheDirs []string
 	callIndex := 0
 	runner := stubCandidateRunner{
-		run: func(_ context.Context, _ []string, options uv.RunOptions) (uv.UVResult, error) {
+		run: func(_ context.Context, args []string, options uv.RunOptions) (uv.UVResult, error) {
+			command := strings.Join(args, " ")
+			if !strings.Contains(command, "--prerelease-package auto-mas-maa-adapter=allow") ||
+				strings.Contains(command, "--prerelease ") || strings.Contains(command, "pydantic=allow") {
+				t.Errorf("pre-release policy must only cover managed plugins: %s", command)
+			}
 			callIndex++
 			seenProjectDirs = append(seenProjectDirs, options.ProjectDir)
 			seenCacheDirs = append(seenCacheDirs, options.CacheDir)
@@ -670,6 +675,7 @@ func TestCandidateService_RequiresExactSDKAndPEP440(t *testing.T) {
 		name         string
 		targetSDK    string
 		requiresDist []string
+		allowRanges  bool
 		probeStdout  string
 		wantOK       bool
 	}{
@@ -694,6 +700,18 @@ func TestCandidateService_RequiresExactSDKAndPEP440(t *testing.T) {
 		{name: "unknown marker variable rejected", targetSDK: "5.10.0b1", requiresDist: []string{`auto-mas-core==5.10.0b1; custom_var == "1"`}, wantOK: false},
 		{name: "wildcard version rejected", targetSDK: "5.10.0b1", requiresDist: []string{"auto-mas-core==5.10.*"}, wantOK: false},
 		{name: "range specifier rejected", targetSDK: "5.10.0b1", requiresDist: []string{"auto-mas-core>=5.10.0b1"}, wantOK: false},
+		{name: "legacy exact alongside range", targetSDK: "5.10.0b1", requiresDist: []string{"auto-mas-core>=5", "auto-mas-core==5.10.0b1"}, wantOK: true},
+		{name: "compatible range for current source", targetSDK: "5.10.0b2.dev6", allowRanges: true, requiresDist: []string{"auto-mas-core<6,>=5.9.0b1"}, wantOK: true},
+		{name: "later SDK required", targetSDK: "5.10.0b2.dev6", allowRanges: true, requiresDist: []string{"auto-mas-core>=5.10.0b2"}},
+		{name: "one active requirement excludes target", targetSDK: "5.10.0", allowRanges: true, requiresDist: []string{"auto-mas-core>=5.9", "auto-mas-core!=5.10.*"}},
+		{name: "unrelated target ignored", targetSDK: "5.10.0", allowRanges: true, requiresDist: []string{"auto-mas-core~=5.9", "auto-mas-core>=6; sys_platform == 'linux'"}, wantOK: true},
+		{name: "no applicable SDK", targetSDK: "5.10.0", allowRanges: true, requiresDist: []string{"auto-mas-core>=5; sys_platform == 'linux'"}},
+		{name: "exact mismatch in range mode", targetSDK: "5.10.0", allowRanges: true, requiresDist: []string{"auto-mas-core==5.9.0"}},
+		{name: "no version constraint", targetSDK: "5.10.0", allowRanges: true, requiresDist: []string{"auto-mas-core"}},
+		{name: "bare core alongside valid range", targetSDK: "5.10.0", allowRanges: true, requiresDist: []string{"auto-mas-core>=5.9", "auto_mas_core"}},
+		{name: "active bare core before valid range", targetSDK: "5.10.0b2.dev6", allowRanges: true, requiresDist: []string{"auto-mas-core; sys_platform == 'win32'", "auto-mas-core>=5.9"}},
+		{name: "direct URL alongside valid range", targetSDK: "5.10.0", allowRanges: true, requiresDist: []string{"auto-mas-core>=5.9", "auto-mas-core @ https://example.invalid/core.whl"}},
+		{name: "inactive bare core alongside valid range", targetSDK: "5.10.0", allowRanges: true, requiresDist: []string{"auto-mas-core>=5.9", "auto-mas-core; sys_platform == 'linux'", "auto-mas-core; extra == 'test'"}, wantOK: true},
 		{name: "mismatched sdk version rejected", targetSDK: "5.10.0b1", requiresDist: []string{"auto-mas-core==5.9.0"}, wantOK: false},
 	}
 
@@ -720,6 +738,7 @@ func TestCandidateService_RequiresExactSDKAndPEP440(t *testing.T) {
 					Platform:      "win32-x64",
 				},
 				Baseline:          uv.SolverBaseline{AppVersion: "v5.10.0-beta.1", SDKVersion: tc.targetSDK},
+				AllowSDKRanges:    tc.allowRanges,
 				Requirements:      []string{"auto-mas-maa-adapter==0.1.4"},
 				SDKPinnedPackages: []string{"auto-mas-maa-adapter"},
 				Sources:           []uv.SolverSource{{Key: "pypi", SimpleURL: sourceURL}},

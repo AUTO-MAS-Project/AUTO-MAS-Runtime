@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -479,6 +480,9 @@ func TestService_StageReleaseKeepsActiveCheckout(t *testing.T) {
 	if err != nil || !got.Staged || got.Revision.Commit() != current.Commit {
 		t.Fatalf("stage = %+v, %v", got, err)
 	}
+	if got.SDKVersion != "2.0.1" || !slices.Equal(got.HostDependencies, []string{"httpx[socks]>=0.27", "pywin32; sys_platform == 'win32'"}) {
+		t.Fatalf("stage metadata = %+v, want Core 2.0.1 and both original host requirements", got)
+	}
 	candidate, err := l.CandidateRepoDir(req.OperationID)
 	if err != nil {
 		t.Fatal(err)
@@ -490,6 +494,49 @@ func TestService_StageReleaseKeepsActiveCheckout(t *testing.T) {
 	}
 	if _, err = s.Stage(t.Context(), req); err == nil || *calls != 1 {
 		t.Fatalf("existing candidate overwritten: %v, calls %d", err, *calls)
+	}
+	req.VerifyExisting = true
+	again, err := s.Stage(t.Context(), req)
+	if err != nil || !again.Staged || again.Revision.Commit() != current.Commit || again.SDKVersion != got.SDKVersion || !slices.Equal(again.HostDependencies, got.HostDependencies) || *calls != 1 {
+		t.Fatalf("recheck = %+v, err=%v, calls=%d", again, err, *calls)
+	}
+	if err := os.WriteFile(filepath.Join(candidate, "pyproject.toml"), []byte("changed"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Stage(t.Context(), req); err == nil || *calls != 1 {
+		t.Fatal("modified checkout accepted or replaced")
+	}
+}
+
+func TestService_StageReleaseRejectsHostDriftBeforePublish(t *testing.T) {
+	s, l, req, _ := stagingFixture(t, true)
+	current, err := s.Check(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ReleaseCommit = current.Commit
+	newRuntime := s.newRuntime
+	s.newRuntime = func(ctx context.Context, layout *config.Layout, req SyncRequest, logger OperationLogger) (syncRuntime, error) {
+		rt, err := newRuntime(ctx, layout, req, logger)
+		if err != nil {
+			return nil, err
+		}
+		return stagedTestRuntime{syncRuntime: rt, fetch: func(ctx context.Context, f FetchRequest) (FetchResult, error) {
+			got, err := rt.Fetch(ctx, f)
+			if err != nil {
+				return got, err
+			}
+			return got, os.WriteFile(filepath.Join(got.RepositoryPath, "pyproject.toml"), []byte("[project]"), 0o600)
+		}}, nil
+	}
+	_, err = s.Stage(t.Context(), req)
+	assertGitrepoCode(t, err, protocol.CodeGitRepositoryInvalid)
+	dir, err := l.CandidateRepoDir(req.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("candidate stat = %v, want unpublished", err)
 	}
 }
 

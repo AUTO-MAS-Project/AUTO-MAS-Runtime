@@ -218,6 +218,10 @@ func (s *CandidateService) Solve(
 		}
 
 		args := []string{"lock", "--project", attemptProjectDir, "--python", input.Target.PythonVersion, "--no-python-downloads"}
+		// 只把受维护插件的预发布版纳入最高兼容版本比较，宿主和传递依赖仍用 uv 默认策略。
+		for _, pkg := range input.SDKPinnedPackages {
+			args = append(args, "--prerelease-package", normalizePackageName(pkg)+"=allow")
+		}
 		runOpts := RunOptions{
 			Stage:            protocol.StageCandidateSolve,
 			ProjectDir:       attemptProjectDir,
@@ -258,7 +262,7 @@ func (s *CandidateService) Solve(
 			if !offline && source.SimpleURL != "" {
 				allowedSources = []SolverSource{source}
 			}
-			lockedWheels, verifyErr := verifyLockForInput(lockBytes, input, target, allowedSources)
+			lockedWheels, verifyErr := verifyLockForInput(lockBytes, input, target, allowedSources, protocol.StageCandidateSolve)
 			if verifyErr != nil {
 				attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: 0, QueryIncomplete: true, Status: "lock_rejected", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: verifyErr.Error()})
 				continue
@@ -643,6 +647,12 @@ func writeSolveProject(projectDir string, input SolverInput, target resolvedTarg
 	fmt.Fprintf(&root, "[project]\nname = \"auto-mas\"\nversion = %s\nrequires-python = %s\n", strconv.Quote(strings.TrimSpace(input.Target.SDKVersion)), strconv.Quote(requiresPython))
 	writeTOMLStringArray(&root, "dependencies", deps)
 	root.WriteString("\n[tool.uv]\npackage = false\n")
+	// uv lock 默认会同时求解其他平台。与读取原生锁使用同一份目标平台标记，
+	// 不让其他系统或架构缺少的依赖阻断当前候选。
+	markers := targetMarkerEnvironment(target.pyVer, target.goos, target.goarch).values
+	writeTOMLStringArray(&root, "environments", []string{
+		fmt.Sprintf("sys_platform == '%s' and platform_machine == '%s'", markers["sys_platform"], markers["platform_machine"]),
+	})
 	if len(constraints) > 0 {
 		writeTOMLStringArray(&root, "constraint-dependencies", constraints)
 	}

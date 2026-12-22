@@ -37,8 +37,9 @@ type LockPlan struct {
 var errLockPlan = errors.New("lock plan is invalid")
 
 type lockDocument struct {
-	RequiresPython string        `toml:"requires-python"`
-	Packages       []lockPackage `toml:"package"`
+	SupportedMarkers []string      `toml:"supported-markers"`
+	RequiresPython   string        `toml:"requires-python"`
+	Packages         []lockPackage `toml:"package"`
 }
 
 type lockPackage struct {

@@ -45,6 +45,7 @@ type SolverInput struct {
 	HostConstraints   []string            `json:"hostConstraints,omitempty"`
 	Requirements      []string            `json:"requirements"`
 	SDKPinnedPackages []string            `json:"sdkPinnedPackages,omitempty"`
+	AllowSDKRanges    bool                `json:"allowSdkRanges,omitempty"`
 	ExcludedVersions  map[string][]string `json:"excludedVersions,omitempty"`
 	StagedSourceDir   string              `json:"stagedSourceDir,omitempty"`
 	Sources           []SolverSource      `json:"sources,omitempty"`
@@ -170,6 +171,7 @@ func (i SolverInput) Digest() string {
 		HostConstraints   []string            `json:"hostConstraints"`
 		Requirements      []string            `json:"requirements"`
 		SDKPinnedPackages []string            `json:"sdkPinnedPackages"`
+		AllowSDKRanges    bool                `json:"allowSdkRanges,omitempty"`
 		ExcludedVersions  map[string][]string `json:"excludedVersions"`
 		Sources           []SolverSource      `json:"sources"`
 	}{
@@ -188,6 +190,7 @@ func (i SolverInput) Digest() string {
 		HostConstraints:   normSlice(i.HostConstraints, true),
 		Requirements:      normSlice(i.Requirements, true),
 		SDKPinnedPackages: pinned,
+		AllowSDKRanges:    i.AllowSDKRanges,
 		ExcludedVersions:  excluded,
 		Sources:           sources,
 	})

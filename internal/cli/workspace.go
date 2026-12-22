@@ -74,6 +74,7 @@ func workspaceCheckCommand(deps *deps) *cobra.Command {
 // workspaceStageCommand 注册允许后端继续运行的后台仓库准备。
 func workspaceStageCommand(deps *deps) *cobra.Command {
 	var id, commit string
+	var verifyExisting bool
 	command := &cobra.Command{
 		Use:   "stage",
 		Short: "后台准备后端仓库更新",
@@ -105,14 +106,14 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 					binding := &workspaceLogBinding{}
 					control := workspaceControlFromContext(ctx)
 					operationID := emitter.OperationID()
-					if cmd.Flags().Changed("operation-id") || cmd.Flags().Changed("release-commit") {
+					if verifyExisting || cmd.Flags().Changed("operation-id") || cmd.Flags().Changed("release-commit") {
 						if !protocol.ValidOperationID(id) || !releaseCommitPattern.MatchString(commit) {
 							return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: protocol.StageWorkspaceClone, message: "暂存发行源码需要有效的操作号与提交"}
 						}
 						operationID = id
 					}
 					result, err := stager.Stage(ctx, gitrepo.StageRequest{
-						Target: target, Policy: deps.global.mirrorPolicy, OperationID: operationID, ReleaseCommit: commit,
+						Target: target, Policy: deps.global.mirrorPolicy, OperationID: operationID, ReleaseCommit: commit, VerifyExisting: verifyExisting,
 						PID: uint32(os.Getpid()), Emitter: emitter,
 						LoggerFactory: func(loggerContext context.Context, command string, operationID string) (gitrepo.OperationLogger, error) {
 							logger, loggerErr := deps.options.workspaceLoggerFactory(loggerContext, deps.global.layout, deps.io.Err, command, operationID, deps.options.clock)
@@ -135,6 +136,10 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 					details := map[string]any{
 						"version": result.Revision.Version(), "branch": result.Revision.Branch(), "commit": result.Revision.Commit(), "staged": result.Staged,
 					}
+					if result.Staged && commit != "" {
+						details["sdkVersion"] = result.SDKVersion
+						details["hostDependencies"] = result.HostDependencies
+					}
 					if result.Staged && result.CommitMessage != "" {
 						details["commitMessage"] = result.CommitMessage
 					}
@@ -145,6 +150,7 @@ func workspaceStageCommand(deps *deps) *cobra.Command {
 		},
 	}
 	command.Flags().StringVar(&id, "operation-id", "", "候选操作编号")
+	command.Flags().BoolVar(&verifyExisting, "verify-existing", false, "只读复核已有暂存源码")
 	command.Flags().StringVar(&commit, "release-commit", "", "固定候选发行提交")
 	command.Flags().StringArray("version", nil, "目标版本（例如 v5.4.0-beta.1）")
 	return command

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io"
 	"runtime"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/handoff"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 	"github.com/spf13/cobra"
 )
@@ -22,6 +24,21 @@ func operationCapabilities() []string {
 
 func operationGroup(deps *deps) *cobra.Command {
 	group := &cobra.Command{Use: "operation", Short: "受管候选换入与数据恢复"}
+	var pid uint32
+	identity := &cobra.Command{Use: "identity", Short: "只读核对交接进程的系统创建时间", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, _ []string) {
+		deps.exitCode = runOperation(deps.ctx, deps, commandPath(cmd), protocol.StageWorkspaceVerify, func(ctx context.Context, _ *protocol.Emitter) (sessionSuccess, error) {
+			if pid == 0 {
+				return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: protocol.StageWorkspaceVerify, message: "需要有效的进程号"}
+			}
+			created, err := state.NewSystemPIDProbe().CreatedAt(ctx, pid)
+			if err != nil {
+				return sessionSuccess{}, err
+			}
+			return sessionSuccess{message: "已核对进程创建时间", details: map[string]any{"pid": pid, "startedAt": created.UTC().Format(time.RFC3339Nano)}}, nil
+		})
+	}}
+	identity.Flags().Uint32Var(&pid, "pid", 0, "待核对进程号")
+	group.AddCommand(identity)
 	var id, root string
 	group.PersistentFlags().StringVar(&id, "operation-id", "", "当前 Electron 操作编号")
 	group.PersistentFlags().StringVar(&root, "data-root", "", "用户数据根目录（默认应用根）")
