@@ -153,6 +153,10 @@ func (s *Service) readPreparedFetch(ctx context.Context, transaction state.Trans
 	if err != nil {
 		return FetchResult{}, serviceInternalError(protocol.StageWorkspaceVerify, err)
 	}
+	return s.inspectPrepared(ctx, path, transaction.TargetCommit, target)
+}
+
+func (s *Service) inspectPrepared(ctx context.Context, path, expectedCommit string, target Target) (FetchResult, error) {
 	lease, err := filesystem.PinManagedDirectory(ctx, s.layout, path)
 	if err != nil || lease == nil {
 		if err == nil {
@@ -167,7 +171,7 @@ func (s *Service) readPreparedFetch(ctx context.Context, transaction state.Trans
 		return FetchResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "prepared_update_unreadable", errors.Join(inspectErr, closeErr))
 	}
 	identity, err := repositoryIdentityFromSnapshot(snapshot)
-	if err != nil || identity.version != target.Version() || identity.branch != target.Branch() || identityToken == nil || (transaction.TargetCommit != "" && identity.commit != transaction.TargetCommit) {
+	if err != nil || identity.version != target.Version() || identity.branch != target.Branch() || identityToken == nil || (expectedCommit != "" && identity.commit != expectedCommit) {
 		if err == nil {
 			err = errors.New("prepared repository identity does not match target")
 		}
@@ -215,6 +219,21 @@ func (s *Service) stageRelease(ctx context.Context, rt syncRuntime, req StageReq
 	dest, err := s.layout.CandidateRepoDir(req.OperationID)
 	if err != nil {
 		return StageResult{}, err
+	}
+	if req.VerifyExisting {
+		// 不能让上次中断遗留的工作树绕过固定提交和跟踪文件核验。
+		fetched, err := s.inspectPrepared(ctx, dest, req.ReleaseCommit, req.Target)
+		if err != nil {
+			return StageResult{}, err
+		}
+		if err = VerifyTrackedCheckout(ctx, s.layout, dest, req.ReleaseCommit); err != nil {
+			return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "candidate_source_changed", err)
+		}
+		metadata, err := uv.ReadStagedMetadata(s.layout, dest, req.ReleaseCommit)
+		if err != nil {
+			return StageResult{}, newError(protocol.CodeGitRepositoryInvalid, protocol.StageWorkspaceVerify, "暂存源码的 SDK 或宿主依赖声明无效", nil, err)
+		}
+		return StageResult{Revision: fetched.Revision, Staged: true, SDKVersion: metadata.SDKVersion, HostDependencies: metadata.HostDependencies}, nil
 	}
 	if err = requireTemporaryAbsent(ctx, s.layout, dest); err != nil {
 		return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceClone, "candidate_exists", err)

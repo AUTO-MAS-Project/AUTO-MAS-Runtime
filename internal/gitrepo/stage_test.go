@@ -495,6 +495,17 @@ func TestService_StageReleaseKeepsActiveCheckout(t *testing.T) {
 	if _, err = s.Stage(t.Context(), req); err == nil || *calls != 1 {
 		t.Fatalf("existing candidate overwritten: %v, calls %d", err, *calls)
 	}
+	req.VerifyExisting = true
+	again, err := s.Stage(t.Context(), req)
+	if err != nil || !again.Staged || again.Revision.Commit() != current.Commit || again.SDKVersion != got.SDKVersion || !slices.Equal(again.HostDependencies, got.HostDependencies) || *calls != 1 {
+		t.Fatalf("recheck = %+v, err=%v, calls=%d", again, err, *calls)
+	}
+	if err := os.WriteFile(filepath.Join(candidate, "pyproject.toml"), []byte("changed"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Stage(t.Context(), req); err == nil || *calls != 1 {
+		t.Fatal("modified checkout accepted or replaced")
+	}
 }
 
 func TestService_StageReleaseRejectsHostDriftBeforePublish(t *testing.T) {

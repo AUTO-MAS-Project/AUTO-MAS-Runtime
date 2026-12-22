@@ -53,6 +53,7 @@ type StageReporter func(protocol.Stage)
 // SyncRequest 描述一次 workspace sync 的外部依赖和稳定身份。
 type SyncRequest struct {
 	ReleaseCommit    string
+	VerifyExisting   bool // 固定提交的 stage 只读复核已发布的候选目录。
 	UseCurrent       bool
 	Target           Target
 	Policy           mirror.Policy
