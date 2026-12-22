@@ -175,7 +175,7 @@ func (s *CandidateService) loadCandidateArtifacts(
 	}
 
 	allowedSources := allowedSourcesForLock(selectedSource, offline)
-	lockedWheels, lockErr := verifyLockForInput(lockBytes, input, target, allowedSources)
+	lockedWheels, lockErr := verifyLockForInput(lockBytes, input, target, allowedSources, stage)
 	if lockErr != nil {
 		if failFast {
 			return validatedCandidatePlan{}, nil, newError(protocol.CodeCandidateVerifyFailed, stage, "原生锁前置校验未通过，拒绝准备候选", map[string]any{"operationId": operationID}, lockErr)
@@ -237,7 +237,7 @@ func (s *CandidateService) verifyPreparedVenv(
 }
 
 // verifyLockForInput 核验原生 uv.lock 是否严格满足目标 Python、平台、SDK、源与撤包排除约束。
-func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarget, allowedSources []SolverSource) ([]LockedWheelRecord, error) {
+func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarget, allowedSources []SolverSource, stage protocol.Stage) ([]LockedWheelRecord, error) {
 	if len(lockBytes) == 0 || len(lockBytes) > maxUVLockFileBytes {
 		return nil, errors.New("lockfile is empty or exceeds size limit")
 	}
@@ -246,6 +246,24 @@ func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarg
 		return nil, fmt.Errorf("parse lockfile: %w", err)
 	}
 	pyVer, goos, goarch := target.pyVer, target.goos, target.goarch
+	env := targetMarkerEnvironment(pyVer, goos, goarch)
+	if len(doc.SupportedMarkers) > 0 {
+		// 可以为其他平台求解，但必须在同步前拒绝不适用于本机的目标锁。
+		if stage == protocol.StageCandidatePrepare && (goos != runtime.GOOS || goarch != runtime.GOARCH) {
+			return nil, fmt.Errorf("target %s/%s does not match local %s/%s", goos, goarch, runtime.GOOS, runtime.GOARCH)
+		}
+		supported := false
+		for _, marker := range doc.SupportedMarkers {
+			matches, err := evaluateMarker(marker, env)
+			if err != nil {
+				return nil, fmt.Errorf("lockfile supported marker %q: %w", marker, err)
+			}
+			supported = supported || matches
+		}
+		if !supported {
+			return nil, fmt.Errorf("lockfile does not support target %s/%s", goos, goarch)
+		}
+	}
 	if strings.TrimSpace(doc.RequiresPython) != "" {
 		if err := requirementMatches(pyVer, doc.RequiresPython); err != nil {
 			return nil, fmt.Errorf("target python %s incompatible with lock requires-python %q: %w", pyVer, doc.RequiresPython, err)
@@ -257,7 +275,7 @@ func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarg
 		return nil, fmt.Errorf("lockfile %w", err)
 	}
 
-	walker := newLockWalker(index, targetMarkerEnvironment(pyVer, goos, goarch))
+	walker := newLockWalker(index, env)
 	walker.visit(root, "", root.Dependencies)
 	if len(walker.missing) > 0 {
 		return nil, fmt.Errorf("lockfile missing exact dependency %s", strings.Join(walker.missing, ", "))
@@ -729,8 +747,12 @@ func verifyInstalledEnvironment(ctx context.Context, venvDir string, input Solve
 		} else if err := verifyWheelTags(filepath.Join(dist.dirPath, "WHEEL"), pyVer, goos, goarch); err != nil {
 			mismatches = append(mismatches, fmt.Sprintf("package %s wheel tags incompatible: %v", wheel.Package, err))
 		}
-		if _, pinned := pinnedSDK[wheel.Package]; pinned && !requiresExactSDK(dist.requiresDist, input.Target.SDKVersion, markerEnv) {
-			mismatches = append(mismatches, fmt.Sprintf("package %s METADATA does not pin %s==%s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
+		if _, pinned := pinnedSDK[wheel.Package]; pinned && !requiresTargetSDK(dist.requiresDist, input.Target.SDKVersion, markerEnv, input.AllowSDKRanges) {
+			if input.AllowSDKRanges {
+				mismatches = append(mismatches, fmt.Sprintf("package %s METADATA lacks a compatible %s requirement for %s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
+			} else {
+				mismatches = append(mismatches, fmt.Sprintf("package %s METADATA does not pin %s==%s", wheel.Package, coreDistributionName, input.Target.SDKVersion))
+			}
 		}
 		rows, err := readDistRecord(dist.dirName, filepath.Join(dist.dirPath, "RECORD"))
 		if err != nil {
@@ -890,51 +912,49 @@ func strictTargetMarkerEnvironment(target resolvedTarget, probedEnv map[string]s
 	return env
 }
 
-func requiresExactSDK(requiresDist []string, sdkVersion string, env markerEnvironment) bool {
+func requiresTargetSDK(requiresDist []string, sdkVersion string, env markerEnvironment, allowRanges bool) bool {
 	targetVer, err := parsePEP440(sdkVersion)
 	if err != nil {
 		return false
 	}
+	matched := false
 	for _, raw := range requiresDist {
 		reqPart, markerPart, hasMarker := strings.Cut(raw, ";")
 		reqPart = strings.TrimSpace(reqPart)
 		splitAt := strings.IndexAny(reqPart, " \t<>!=~([@")
-		if splitAt <= 0 || normalizePackageName(reqPart[:splitAt]) != coreDistributionName {
+		if splitAt < 0 {
+			splitAt = len(reqPart)
+		}
+		if normalizePackageName(reqPart[:splitAt]) != coreDistributionName {
 			continue
 		}
+		if marker := strings.TrimSpace(markerPart); hasMarker && marker != "" && !markerAppliesUnconditionallyToTarget(marker, env) {
+			continue
+		}
+		// 每条生效的声明都要核验。裸包名和直接 URL 不能被另一条有效范围掩盖。
 		rest := strings.TrimSpace(reqPart[splitAt:])
 		if strings.HasPrefix(rest, "[") {
-			closeIdx := strings.IndexByte(rest, ']')
-			if closeIdx < 0 {
-				continue
+			if closeIdx := strings.IndexByte(rest, ']'); closeIdx >= 0 {
+				rest = strings.TrimSpace(rest[closeIdx+1:])
 			}
-			rest = strings.TrimSpace(rest[closeIdx+1:])
 		}
-		if strings.HasPrefix(rest, "@") {
-			continue
-		}
-		if strings.HasPrefix(rest, "(") {
-			if !strings.HasSuffix(rest, ")") {
-				continue
-			}
+		if strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
 			rest = strings.TrimSpace(rest[1 : len(rest)-1])
 		}
-		if hasMarker {
-			marker := strings.TrimSpace(markerPart)
-			if marker != "" && !markerAppliesUnconditionallyToTarget(marker, env) {
-				continue
+		if specifierMatchesSDK(rest, targetVer, strings.TrimSpace(sdkVersion), allowRanges) {
+			if !allowRanges {
+				return true // 旧候选只需找到一条生效的精确依赖。
 			}
-		}
-		if specifierPinsExactSDK(rest, targetVer, strings.TrimSpace(sdkVersion)) {
-			return true
+			matched = true
+		} else if allowRanges {
+			return false
 		}
 	}
-	return false
+	return matched
 }
 
-// specifierPinsExactSDK 按 PEP 440 版本说明符规范核验所有逗号分隔子句：
-// 必须至少有一条精确锁定子句（==V 或 ===V，非通配），且其余全部子句（含 !=V.*、有序比较、~=）均不得排除目标 SDK。
-func specifierPinsExactSDK(specifier string, target pep440Version, rawSDK string) bool {
+// specifierMatchesSDK 核验同一条声明的所有 PEP 440 子句。旧输入还要求非通配的精确锁定。
+func specifierMatchesSDK(specifier string, target pep440Version, rawSDK string, allowRanges bool) bool {
 	compact := strings.ReplaceAll(strings.ReplaceAll(specifier, " ", ""), "\t", "")
 	if compact == "" {
 		return false
@@ -1013,7 +1033,7 @@ func specifierPinsExactSDK(specifier string, target pep440Version, rawSDK string
 			return false
 		}
 	}
-	return hasExactPin
+	return allowRanges || hasExactPin
 }
 
 // matchesOrderedClause 实现 PEP 440 有序比较（<=、>=、<、>），包含 <V 排除 V 的预发布、>V 排除 V 的后发布规则。

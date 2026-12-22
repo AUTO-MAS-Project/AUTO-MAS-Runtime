@@ -702,7 +702,28 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	}
 	writeTestSolverInput(t, layout, input)
 
-	// 4. 声明与真实候选解释器不匹配的平台（如 Windows 上声称 linux-x64）→ Prepare 阶段解释器平台探针必拒并清理失败候选。
+	// 其他系统或架构上的依赖冲突不应阻断本次目标。即使运行器不同也以交接声明为准。
+	for i, p := range []struct{ target, system, machine string }{
+		{"win32-x64", "win32", "AMD64"},
+		{"linux-x64", "linux", "x86_64"},
+		{"linux-arm64", "linux", "aarch64"},
+	} {
+		scoped := input
+		scoped.OperationID = fmt.Sprintf("01K9T7V000A1B2C3D4E5F6G7H%d", i)
+		scoped.StagedSourceDir = ""
+		scoped.Target.Platform = p.target
+		scoped.Sources = input.Sources[1:]
+		scoped.HostDependencies = []string{
+			hostSdistName + "==0.9.54",
+			fmt.Sprintf("%s==0.9.55; sys_platform != '%s' or platform_machine != '%s'", hostSdistName, p.system, p.machine),
+		}
+		writeTestSolverInput(t, layout, scoped)
+		if _, err := service.Solve(t.Context(), uv.CandidateSolveRequest{OperationID: scoped.OperationID}); err != nil {
+			t.Errorf("Solve(%s) with conflict outside target: %v", p.target, err)
+		}
+	}
+
+	// 4. 可跨平台求解，但 Prepare 必须拒绝与本机不匹配的平台，不能留下候选环境。
 	wrongPlatInput := input
 	wrongPlatInput.OperationID = opWrongPlat
 	wrongPlatInput.StagedSourceDir = ""
