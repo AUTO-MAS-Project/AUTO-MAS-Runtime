@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -47,12 +48,23 @@ func TestOperationIdentity(t *testing.T) {
 	code := Execute(t.Context(), []string{"--output", "ndjson", "operation", "identity", "--pid", strconv.Itoa(os.Getpid())}, IO{In: strings.NewReader(""), Out: &out, Err: &stderr}, WithCWD(t.TempDir()))
 	lines := bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n"))
 	var result struct {
+		Type    string
+		Code    protocol.Code
 		Details struct {
 			PID       int
 			StartedAt time.Time
 		}
 	}
-	if err := json.Unmarshal(lines[len(lines)-1], &result); err != nil || code != protocol.ExitCodeSuccess || result.Details.PID != os.Getpid() || result.Details.StartedAt.IsZero() || result.Details.StartedAt.After(time.Now()) {
+	if err := json.Unmarshal(lines[len(lines)-1], &result); err != nil || result.Type != "result" {
+		t.Fatalf("identity result: %v, stdout=%s stderr=%s", err, out.String(), stderr.String())
+	}
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		if code != protocol.ExitCodeInvalidArgument || result.Code != protocol.CodeUnsupportedMode {
+			t.Fatalf("identity: exit=%d code=%s, want UNSUPPORTED_MODE", code, result.Code)
+		}
+		return
+	}
+	if code != protocol.ExitCodeSuccess || result.Details.PID != os.Getpid() || result.Details.StartedAt.IsZero() || result.Details.StartedAt.After(time.Now()) {
 		t.Fatalf("identity: %d %s %s", code, out.String(), stderr.String())
 	}
 }
