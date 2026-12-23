@@ -22,9 +22,10 @@ const (
 )
 
 var (
-	hex40Pattern   = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	pep503Splitter = regexp.MustCompile(`[-_.]+`)
-	pep440Pattern  = regexp.MustCompile(
+	canonicalDistribution = regexp.MustCompile("^[a-z0-9]+(-[a-z0-9]+)*$")
+	hex40Pattern          = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	pep503Splitter        = regexp.MustCompile(`[-_.]+`)
+	pep440Pattern         = regexp.MustCompile(
 		`(?i)^v?` +
 			`(?:(?P<epoch>[0-9]+)!)?` +
 			`(?P<release>[0-9]+(?:\.[0-9]+)*)` +
@@ -46,6 +47,7 @@ type SolverInput struct {
 	Requirements      []string            `json:"requirements"`
 	SDKPinnedPackages []string            `json:"sdkPinnedPackages,omitempty"`
 	AllowSDKRanges    bool                `json:"allowSdkRanges,omitempty"`
+	ExcludedPackages  []string            `json:"excludedPackages,omitempty"`
 	ExcludedVersions  map[string][]string `json:"excludedVersions,omitempty"`
 	StagedSourceDir   string              `json:"stagedSourceDir,omitempty"`
 	Sources           []SolverSource      `json:"sources,omitempty"`
@@ -103,6 +105,7 @@ type SourceAttempt struct {
 	Source          string `json:"source"`
 	IndexURL        string `json:"indexUrl"`
 	ExitCode        int    `json:"exitCode"`
+	HTTPStatus      int    `json:"httpStatus,omitempty"`
 	QueryIncomplete bool   `json:"queryIncomplete"`
 	Status          string `json:"status"`
 	DurationMS      int64  `json:"durationMs"`
@@ -172,6 +175,7 @@ func (i SolverInput) Digest() string {
 		Requirements      []string            `json:"requirements"`
 		SDKPinnedPackages []string            `json:"sdkPinnedPackages"`
 		AllowSDKRanges    bool                `json:"allowSdkRanges,omitempty"`
+		ExcludedPackages  []string            `json:"excludedPackages,omitempty"`
 		ExcludedVersions  map[string][]string `json:"excludedVersions"`
 		Sources           []SolverSource      `json:"sources"`
 	}{
@@ -192,6 +196,7 @@ func (i SolverInput) Digest() string {
 		SDKPinnedPackages: pinned,
 		AllowSDKRanges:    i.AllowSDKRanges,
 		ExcludedVersions:  excluded,
+		ExcludedPackages:  normSlice(i.ExcludedPackages, true),
 		Sources:           sources,
 	})
 	return "sha256:" + sha256Hex(payload)
@@ -256,6 +261,11 @@ func (i SolverInput) validateAndResolve() (resolvedTarget, error) {
 		}
 		if err := validateIndexURL(src.SimpleURL); err != nil {
 			return resolvedTarget{}, fmt.Errorf("solver input sources[%d].simpleUrl: %w", idx, err)
+		}
+	}
+	for _, pkg := range i.ExcludedPackages {
+		if !canonicalDistribution.MatchString(pkg) || pkg == "auto-mas-core" {
+			return resolvedTarget{}, errors.New("invalid excluded plugin distribution")
 		}
 	}
 	for pkg, versions := range i.ExcludedVersions {

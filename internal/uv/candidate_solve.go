@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -293,12 +294,13 @@ func (s *CandidateService) Solve(
 			}, nil
 		}
 
-		status, incomplete, detail := classifyUVSolveFailure(uvRes, runErr, offline)
-		attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: uvRes.ExitCode, QueryIncomplete: incomplete, Status: status, DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: detail})
+		httpStatus := solveHTTPStatus(uvRes)
+		status, incomplete, detail := classifyUVSolveFailure(uvRes, runErr, offline, httpStatus)
+		attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: uvRes.ExitCode, HTTPStatus: httpStatus, QueryIncomplete: incomplete, Status: status, DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: detail})
 	}
 
 	outcome := "query_incomplete"
-	if allSourcesProvenUnsolvable(attempts) {
+	if hasCompleteConflict(attempts) {
 		outcome = "unsolvable"
 	}
 	if err := saveEvidence(ctx, outcome, "", "", ""); err != nil {
@@ -312,12 +314,12 @@ func (s *CandidateService) Solve(
 		"uvVersion":    FixedVersion,
 	}
 	if outcome == "unsolvable" {
-		return CandidateSolveResult{}, newError(protocol.CodeDependencyUnsolvable, protocol.StageCandidateSolve, "全部包索引源均已查清，当前依赖组合无可行解", details, errors.New("all sources proved dependency graph unsolvable"))
+		return CandidateSolveResult{}, newError(protocol.CodeDependencyUnsolvable, protocol.StageCandidateSolve, "当前插件及依赖的版本要求无法同时满足", details, errors.New("no valid lock and at least one complete dependency conflict"))
 	}
 	if offline {
 		return CandidateSolveResult{}, newError(protocol.CodeNetworkUnavailable, protocol.StageCandidateSolve, "离线缓存不足，无法完成联合求解", details, errors.New("offline solve incomplete"))
 	}
-	return CandidateSolveResult{}, newError(protocol.CodeUVMetadataReadFailed, protocol.StageCandidateSolve, "联合求解未能完成全部镜像或元数据查询，请重试或切换镜像", details, errors.New("one or more sources did not complete resolution"))
+	return CandidateSolveResult{}, newError(protocol.CodeUVMetadataReadFailed, protocol.StageCandidateSolve, "未能取得可用的依赖检查结果", details, errors.New("no source completed resolution"))
 }
 
 // Prepare 按原样 native.uv.lock 在独立候选目录准备 venv 并完成全量完整性核验。
@@ -472,9 +474,24 @@ func (s *CandidateService) Prepare(
 	}, nil
 }
 
+// 仅识别 uv 的索引提示和 HTTP 错误行，避免把版本号、包名或 URL 中的数字当作响应码。
+var solveHTTPPattern = regexp.MustCompile(`(?im)(?:an index \([^\r\n]*?\) returned (?:a |an )?|http status (?:client |server )?error \()([45][0-9]{2})\b`)
+
+func solveHTTPStatus(result UVResult) int {
+	match := solveHTTPPattern.FindStringSubmatch(result.Stderr + "\n" + result.Stdout)
+	if len(match) != 2 {
+		return 0
+	}
+	status, _ := strconv.Atoi(match[1])
+	return status
+}
+
 // classifyUVSolveFailure 执行增补 3 C25 第 4 条的退出码单向语义：
 // 绝不仅凭退出码 1 反推无解；只有明确无解诊断且无网络/制品/元数据故障时才标记 queryIncomplete=false。
-func classifyUVSolveFailure(result UVResult, runErr error, offline bool) (string, bool, string) {
+func classifyUVSolveFailure(result UVResult, runErr error, offline bool, httpStatus int) (string, bool, string) {
+	if result.ExitCode == 1 && httpStatus != 0 {
+		return "artifact_read_failed", true, fmt.Sprintf("uv index or artifact HTTP %d", httpStatus)
+	}
 	if result.ExitCode == 2 {
 		return "tool_error", true, "uv exited with code 2 (tool error)"
 	}
@@ -505,16 +522,14 @@ func classifyUVSolveFailure(result UVResult, runErr error, offline bool) (string
 	return "artifact_read_failed", true, "uv exit 1 without deterministic unsatisfiable proof"
 }
 
-func allSourcesProvenUnsolvable(attempts []SourceAttempt) bool {
-	if len(attempts) == 0 {
-		return false
-	}
+// 仅在所有来源均未得到通过校验的锁后汇总。单个来源查询失败不否定其他来源的完整冲突证据。
+func hasCompleteConflict(attempts []SourceAttempt) bool {
 	for _, a := range attempts {
-		if a.QueryIncomplete || a.Status != "unsolvable" {
-			return false
+		if a.Tool == "uv" && !a.QueryIncomplete && a.Status == "unsolvable" {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func (s *CandidateService) validateOp(ctx context.Context, operationID string, stage protocol.Stage) error {
@@ -626,6 +641,10 @@ func writeSolveProject(projectDir string, input SolverInput, target resolvedTarg
 
 	deps := append([]string{coreDistributionName}, input.Requirements...)
 	constraints := append([]string(nil), input.HostConstraints...)
+	// 仅作约束，不新增根依赖。禁止传递依赖把已选移除或缺失的插件重新拉进目标锁。
+	for _, pkg := range input.ExcludedPackages {
+		constraints = append(constraints, pkg+"<0,>=0")
+	}
 	excludedNames := make([]string, 0, len(input.ExcludedVersions))
 	for pkg := range input.ExcludedVersions {
 		excludedNames = append(excludedNames, pkg)

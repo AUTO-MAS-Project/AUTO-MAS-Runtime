@@ -21,11 +21,9 @@ func retainCurrent(ctx context.Context, l *config.Layout, root string, m manifes
 	id := m.OperationID
 	result["recoveryResult"] = "retained_current"
 	result["dataRestored"] = false
-	err := oparchive.VerifyAtStop(ctx, root, id, m.Backup)
-	if err == nil {
-		return result, nil
-	}
-	if !errors.Is(err, oparchive.ErrSourceChanged) {
+	// 生命周期模式的停稳摘要描述拆卸后的数据，不能用来决定是否恢复原归档。
+	err := oparchive.Verify(root, id, m.Backup)
+	if err != nil {
 		return nil, fail("RESTORE_FAILED", true, err)
 	}
 	if err = oparchive.Restore(ctx, l, root, id, m.Backup, a); err != nil {

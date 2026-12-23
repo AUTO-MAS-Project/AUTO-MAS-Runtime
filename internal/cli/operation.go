@@ -19,7 +19,7 @@ func operationCapabilities() []string {
 	if platformCommandError(runtime.GOOS, runtime.GOARCH, "operation swap", protocol.StageWorkspaceSwap) != nil {
 		return nil
 	}
-	return []string{string(protocol.CapabilityOperationHandoff)}
+	return []string{string(protocol.CapabilityOperationHandoff), string(protocol.CapabilityOperationLifecycle)}
 }
 
 func operationGroup(deps *deps) *cobra.Command {

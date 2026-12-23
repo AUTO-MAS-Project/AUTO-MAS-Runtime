@@ -241,8 +241,8 @@ func documentedCapabilities(t *testing.T) []protocol.Capability {
 	for _, match := range matches {
 		capabilities = append(capabilities, protocol.Capability(match[1]))
 	}
-	if len(capabilities) != 9 {
-		t.Fatalf("documented capability count = %d, want 9", len(capabilities))
+	if len(capabilities) != 10 {
+		t.Fatalf("documented capability count = %d, want 10", len(capabilities))
 	}
 	return capabilities
 }

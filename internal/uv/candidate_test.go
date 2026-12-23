@@ -245,6 +245,7 @@ func TestCandidateService_SolveIsolatesSourcesAndRecordsEvidence(t *testing.T) {
 			Platform:      "win32-x64",
 		},
 		Baseline:          uv.SolverBaseline{AppVersion: "v5.10.0-beta.1", SDKVersion: "5.10.0b1"},
+		ExcludedPackages:  []string{"removed-plugin"},
 		HostDependencies:  []string{"pydantic>=2.0"},
 		Requirements:      []string{"auto-mas-maa-adapter==0.1.4"},
 		SDKPinnedPackages: []string{"auto-mas-maa-adapter"},
@@ -265,6 +266,10 @@ func TestCandidateService_SolveIsolatesSourcesAndRecordsEvidence(t *testing.T) {
 				t.Errorf("pre-release policy must only cover managed plugins: %s", command)
 			}
 			callIndex++
+			project, err := os.ReadFile(filepath.Join(options.ProjectDir, "pyproject.toml"))
+			if err != nil || !strings.Contains(string(project), "removed-plugin<0,>=0") {
+				t.Fatalf("missing exclusion constraint: %s (%v)", project, err)
+			}
 			seenProjectDirs = append(seenProjectDirs, options.ProjectDir)
 			seenCacheDirs = append(seenCacheDirs, options.CacheDir)
 			if callIndex == 1 {
@@ -332,7 +337,19 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 		wantCode       protocol.Code
 		wantOutcome    string
 		wantIncomplete []bool
+		wantHTTP       int
 	}{
+		{
+			name: "HTTP denial takes precedence over missing package hint",
+			responses: []uv.UVResult{
+				{ExitCode: 1, Stderr: "No solution found because package was not found.\nhint: An index (https://example.invalid/simple) returned a 403 Forbidden error."},
+				{ExitCode: 2, Stderr: "Caused by: HTTP status client error (403 Forbidden) for url (https://example.invalid/simple)"},
+			},
+			wantCode:       protocol.CodeUVMetadataReadFailed,
+			wantOutcome:    "query_incomplete",
+			wantIncomplete: []bool{true, true},
+			wantHTTP:       403,
+		},
 		{
 			name: "all sources prove unsatisfiable",
 			responses: []uv.UVResult{
@@ -354,14 +371,24 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			wantIncomplete: []bool{false, false},
 		},
 		{
-			name: "one unsolvable and one exit-1 artifact read failed must not classify unsolvable",
+			name: "complete conflict survives a later metadata failure",
 			responses: []uv.UVResult{
 				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies"},
 				{ExitCode: 1, Stderr: "error: Failed to read metadata for auto-mas-maa-adapter"},
 			},
-			wantCode:       protocol.CodeUVMetadataReadFailed,
-			wantOutcome:    "query_incomplete",
+			wantCode:       protocol.CodeDependencyUnsolvable,
+			wantOutcome:    "unsolvable",
 			wantIncomplete: []bool{false, true},
+		},
+		{
+			name: "failed connection before a complete conflict",
+			responses: []uv.UVResult{
+				{ExitCode: 1, Stderr: "error: failed to connect"},
+				{ExitCode: 1, Stderr: "No solution found when resolving dependencies: plugin-a requires plugin-b"},
+			},
+			wantCode:       protocol.CodeDependencyUnsolvable,
+			wantOutcome:    "unsolvable",
+			wantIncomplete: []bool{true, false},
 		},
 		{
 			name: "exit-1 without deterministic unsatisfiable diagnostic stays query_incomplete",
@@ -436,6 +463,9 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 				t.Fatalf("evidence.Outcome = %q, want %q", evidence.Outcome, tc.wantOutcome)
 			}
 			for i, wantInc := range tc.wantIncomplete {
+				if evidence.SourceAttempts[i].HTTPStatus != tc.wantHTTP {
+					t.Errorf("attempt[%d].httpStatus = %d, want %d", i, evidence.SourceAttempts[i].HTTPStatus, tc.wantHTTP)
+				}
 				if evidence.SourceAttempts[i].QueryIncomplete != wantInc {
 					t.Errorf("attempt[%d].QueryIncomplete = %v, want %v", i, evidence.SourceAttempts[i].QueryIncomplete, wantInc)
 				}

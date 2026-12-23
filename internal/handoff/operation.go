@@ -178,7 +178,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		return nil, fail("INVALID_OPERATION", false, err)
 	}
 	if action == "discard-candidate" {
-		if m.Status != "needs_repair" || (m.Stage != "preparing" && m.Stage != "backing_up" && m.Stage != "handoff_pending" && m.Stage != "draining_and_preparing") {
+		if m.Backup.Lifecycle || m.Status != "needs_repair" || (m.Stage != "preparing" && m.Stage != "backing_up" && m.Stage != "handoff_pending" && m.Stage != "draining_and_preparing") {
 			return nil, fail("INVALID_STAGE", false, errors.New("discard requires unapplied repair candidate"))
 		}
 		dir := filepath.Join(l.AppRoot(), "runtime", "candidates", id)
@@ -211,6 +211,11 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		}
 	} else {
 		switch m.Backup.VerifiedAtStop {
+		case "pending":
+			// 拆卸后、换入前旧端可能中断。仅允许核验执行前归档并回退。
+			if !rollback || !m.Backup.Lifecycle || m.Kind != "online_plugin_batch" {
+				return nil, fail("BACKUP_REQUIRED", false, errors.New("missing final lifecycle evidence"))
+			}
 		case "created_quiescent", "reused", "rebacked_up":
 		default:
 			return nil, fail("BACKUP_REQUIRED", false, errors.New("backup not verified at stop"))
@@ -218,7 +223,8 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	}
 	if rollback {
 		// 回退策略取决于旧目录的实际包。历史排除集中与旧目录无关的条目不妨碍正常回退。
-		retain := m.Kind == "full_upgrade" || m.ReplacedRevoked
+		// 撤包查询暂未完成时仅恢复数据，不尝试切换到未经确认的版本。
+		retain := m.Kind == "full_upgrade" || m.ReplacedRevoked || m.FailureEvidence.T02YanksStatus == "incomplete"
 		if !retain && len(m.FailureEvidence.ExcludedVersions) > 0 {
 			prev := filepath.Join(l.AppRoot(), "runtime", "previous", id, "venv")
 			info, e := filesystem.InspectManagedDirectory(ctx, l, prev)

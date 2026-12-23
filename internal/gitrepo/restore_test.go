@@ -68,6 +68,62 @@ func sourceRestoreFixture(t *testing.T) (*config.Layout, string) {
 	return layout, hash.String()
 }
 
+func TestVerifyTrackedCheckoutScriptEOL(t *testing.T) {
+	layout, _ := sourceRestoreFixture(t)
+	repo, err := git.PlainOpen(layout.RepoDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const source = "first\nsecond\n"
+	const crlf = "first\r\nsecond\r\n"
+	write := func(name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(layout.RepoDir(), name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, text := range map[string]string{
+		".gitattributes":     "* text=auto eol=lf\n*.ps1 text eol=crlf\n*.cmd text eol=crlf\n",
+		"app/.gitattributes": "*.ps1 text eol=lf\n",
+		"build.ps1":          source, "start.cmd": source, "plain.bat": source, "app/other.ps1": source,
+	} {
+		write(name, text)
+		if _, err := wt.Add(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hash, err := wt.Commit("checkout rules", &git.CommitOptions{Author: &object.Signature{Name: "test", Email: "test@example.invalid", When: time.Unix(2, 0)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		label, path, data string
+		accept            bool
+	}{
+		{"original", "build.ps1", source, true},
+		{"windows", "build.ps1", crlf, runtime.GOOS == "windows"},
+		{"batch", "start.cmd", crlf, runtime.GOOS == "windows"},
+		{"mixed", "build.ps1", "first\nsecond\r\n", false},
+		{"edit", "build.ps1", "First\r\nsecond\r\n", false},
+		{"extra", "build.ps1", crlf + "\r\n", false},
+		{"nested", "app/other.ps1", crlf, false},
+		{"undeclared", "plain.bat", crlf, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			write(tc.path, tc.data)
+			defer write(tc.path, source)
+			err := VerifyTrackedCheckout(t.Context(), layout, layout.RepoDir(), hash.String())
+			if (err == nil) != tc.accept {
+				t.Fatalf("expected accept=%v, got %v", tc.accept, err)
+			}
+		})
+	}
+}
+
 func TestRestoreTrackedFiles_LocalCommit(t *testing.T) {
 	layout, commit := sourceRestoreFixture(t)
 	if err := os.WriteFile(layout.UVLockFile(), []byte("broken"), 0o600); err != nil {
