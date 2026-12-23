@@ -347,11 +347,11 @@ func (s *DependenciesService) runStagedSyncWithEnvironment(
 			options.Environment[key] = value
 		}
 	}
-	return s.runner.Run(
-		ctx,
-		request.syncArguments(stagingDir, rewrite.SimpleBase()),
-		options,
-	)
+	args := request.syncArguments(stagingDir, rewrite.SimpleBase())
+	if request.refresh {
+		args = append(args, "--refresh")
+	}
+	return s.runner.Run(ctx, args, options)
 }
 
 func (s *DependenciesService) removeStagingProject(

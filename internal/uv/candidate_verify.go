@@ -663,12 +663,16 @@ func sameManagedPath(left, right string) bool {
 	return a == b
 }
 
+func sitePackagesDir(venvDir string, pyVer PythonVersion) string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(venvDir, "Lib", "site-packages")
+	}
+	return filepath.Join(venvDir, "lib", fmt.Sprintf("python%d.%d", pyVer.Major, pyVer.Minor), "site-packages")
+}
+
 func verifyInstalledEnvironment(ctx context.Context, venvDir string, input SolverInput, target resolvedTarget, markerEnv markerEnvironment, locked []LockedWheelRecord, baseline bool, baselineOut *string) (string, int, []string, error) {
 	pyVer, goos, goarch := target.pyVer, target.goos, target.goarch
-	sitePackages := filepath.Join(venvDir, "Lib", "site-packages")
-	if runtime.GOOS != "windows" {
-		sitePackages = filepath.Join(venvDir, "lib", fmt.Sprintf("python%d.%d", pyVer.Major, pyVer.Minor), "site-packages")
-	}
+	sitePackages := sitePackagesDir(venvDir, pyVer)
 	for dir := sitePackages; dir != venvDir; dir = filepath.Dir(dir) {
 		info, err := os.Lstat(dir)
 		if err != nil || !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {

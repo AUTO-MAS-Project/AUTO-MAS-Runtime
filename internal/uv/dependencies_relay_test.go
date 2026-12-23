@@ -2,11 +2,16 @@ package uv
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -165,6 +170,96 @@ func TestDependencies_SyncUsesRelayAndSingleAttempt(t *testing.T) {
 	fixture.assertNoStagingLeftovers(t)
 }
 
+// TestDependencies_RelayRefreshesDamagedCache 锁定从零装出的环境可疑时删掉它并跳过缓存重装一次；
+// 沿用现有环境的日常同步不核对，网络失败也不重试。
+func TestDependencies_RelayRefreshesDamagedCache(t *testing.T) {
+	failed := fakeRunnerResponse{result: UVResult{ExitCode: 1}, err: errors.New("uv sync failed")}
+	for _, test := range []struct {
+		name        string
+		existing    bool
+		damaged     bool
+		responses   []fakeRunnerResponse
+		failures    []relay.FileFailure
+		wantRefresh bool
+		wantErr     bool
+	}{
+		{name: "fresh and intact"},
+		{name: "fresh and damaged", damaged: true, wantRefresh: true},
+		{name: "existing environment is not checked", existing: true, damaged: true},
+		{name: "uv rejects the cached package", responses: []fakeRunnerResponse{{}, failed, {}}, wantRefresh: true},
+		{name: "network failure is not retried", responses: []fakeRunnerResponse{{}, failed}, wantErr: true,
+			failures: []relay.FileFailure{{Item: "runtime-test-backend", DiagnosticOnly: true}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newRelayFixture(t, &fakeRelayFactory{session: &fakeRelaySession{
+				baseURL: "http://127.0.0.1:39170", summary: relay.Summary{Failures: test.failures},
+			}})
+			fixture.service.remover = managedTreeRemover{layout: fixture.layout}
+			fixture.runner.responses = test.responses
+			venv := fixture.layout.VenvDir()
+			sitePackages := filepath.Join(venv, "Lib", "site-packages")
+			if runtime.GOOS != "windows" {
+				sitePackages = filepath.Join(venv, "lib", "python3.12", "site-packages")
+			}
+			// 只有空壳的环境（上次装到一半被中断）也算从零安装。
+			existing := sitePackages
+			if test.existing {
+				existing = filepath.Join(sitePackages, "installed-1.0.dist-info")
+			}
+			if err := errors.Join(os.RemoveAll(venv), os.MkdirAll(existing, 0o700)); err != nil {
+				t.Fatal(err)
+			}
+			leftover := filepath.Join(sitePackages, "leftover.py")
+			fixture.runner.onRun = func(args []string, _ RunOptions) {
+				if args[0] != "sync" {
+					return
+				}
+				const content = "value = 1\n"
+				digest := sha256.Sum256([]byte(content))
+				files := map[string]string{
+					"demo.py":                     content,
+					"demo-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n",
+					"demo-1.0.dist-info/RECORD": fmt.Sprintf("demo.py,sha256=%s,%d\ndemo-1.0.dist-info/RECORD,,\n",
+						base64.RawURLEncoding.EncodeToString(digest[:]), len(content)),
+				}
+				if slices.Contains(args, "--refresh") {
+					if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("suspect environment still present before refresh: %v", err)
+					}
+				} else {
+					files["leftover.py"] = ""
+					if test.damaged {
+						files["demo.py"] = "broken"
+					}
+				}
+				for name, text := range files {
+					path := filepath.Join(sitePackages, filepath.FromSlash(name))
+					if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte(text), 0o600)); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			if _, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{})); (err != nil) != test.wantErr {
+				t.Fatalf("Sync() error = %v, want error = %v", err, test.wantErr)
+			}
+			var syncs [][]string
+			for _, call := range fixture.runner.calls {
+				if call.args[0] == "sync" {
+					syncs = append(syncs, call.args)
+				}
+			}
+			wantSyncs := 1
+			if test.wantRefresh {
+				wantSyncs = 2
+			}
+			if len(syncs) != wantSyncs || slices.Contains(syncs[0], "--refresh") ||
+				slices.Contains(syncs[len(syncs)-1], "--refresh") != test.wantRefresh {
+				t.Fatalf("sync calls = %q, want refresh = %v", syncs, test.wantRefresh)
+			}
+			fixture.assertNoStagingLeftovers(t)
+		})
+	}
+}
 func TestDependencies_RelayLimitsConcurrentDownloads(t *testing.T) {
 	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39172"}
 	fixture := newRelayFixture(t, &fakeRelayFactory{session: session})
@@ -249,7 +344,8 @@ func TestDependencies_RelayFailuresMapToMirrorExhausted(t *testing.T) {
 
 	clean := &fakeRelaySession{baseURL: "http://127.0.0.1:39171"}
 	plain := newRelayFixture(t, &fakeRelayFactory{session: clean})
-	plain.runner.responses = []fakeRunnerResponse{{}, {result: UVResult{ExitCode: 2}, err: errors.New("build failed")}}
+	buildFailed := fakeRunnerResponse{result: UVResult{ExitCode: 2}, err: errors.New("build failed")}
+	plain.runner.responses = []fakeRunnerResponse{{}, buildFailed, buildFailed}
 	_, err = plain.service.Sync(t.Context(), plain.request(t, mirror.PolicySpec{}))
 	if !errors.As(err, &structured) || structured.Code() != protocol.CodeDependencySyncFailed {
 		t.Fatalf("Sync() error = %v, want DEPENDENCY_SYNC_FAILED without relay failures", err)
@@ -270,9 +366,11 @@ func TestDependencies_RelayPreservesExecutionDiagnostics(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			session := &fakeRelaySession{baseURL: "http://127.0.0.1:39171"}
 			fixture := newRelayFixture(t, &fakeRelayFactory{session: session})
-			fixture.runner.responses = []fakeRunnerResponse{{}, {
+			failed := fakeRunnerResponse{
 				result: UVResult{ExitCode: test.exitCode, Stderr: "private stderr", Duration: 125 * time.Millisecond}, err: test.cause,
-			}}
+			}
+			// 空环境里 uv 以非零码退出时会跳过缓存再试一次，两次都失败才上报。
+			fixture.runner.responses = []fakeRunnerResponse{{}, failed, failed}
 			_, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{}))
 			assertPythonCode(t, err, protocol.CodeDependencySyncFailed)
 			if !errors.Is(err, test.cause) {

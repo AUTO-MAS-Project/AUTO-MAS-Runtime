@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -51,7 +52,7 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 			fixture := newMirrorSyncFixture(t)
 			files := buildDependencyArtifacts(t)
 			var backendIndexes, helperIndexes, backendArtifacts, helperArtifacts, lockedArtifacts, rejected atomic.Int32
-			var indexOutage atomic.Bool
+			var indexOutage, artifactOutage atomic.Bool
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rejected.Add(1)
 				http.Error(w, "external access blocked", http.StatusForbidden)
@@ -93,7 +94,7 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 					return
 				}
 				content, ok := files[parts[2]]
-				if parts[1] != "packages" || !ok {
+				if parts[1] != "packages" || !ok || artifactOutage.Load() {
 					http.NotFound(w, r)
 					return
 				}
@@ -161,7 +162,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 			}
 			realRunner := &buildIntegrationRunner{runner: runner, pythonDir: pythonDir}
 			catalog := buildIntegrationCatalog(t, server.URL)
-			service, err := NewDependenciesService(fixture.layout, realRunner, &fakeTreeRemover{},
+			service, err := NewDependenciesService(fixture.layout, realRunner, managedTreeRemover{layout: fixture.layout},
 				WithDependenciesStagingRemover(managedTreeRemover{layout: fixture.layout}),
 				WithDependenciesPlanner(mirror.CatalogPlanFunc(catalog)),
 				WithDependenciesRelay(func(ctx context.Context, cfg relay.Config, deps relay.Deps) (relaySession, error) {
@@ -223,6 +224,49 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 						t.Errorf("rebuild with %+v downloaded %d cached artifacts again", policy, got-downloaded)
 					}
 				}
+				// uv 把缓存硬链接进环境，写坏环境里的文件会连缓存一起写坏；重建必须换回正确内容，且只重下这一次。
+				// 源码写坏时 uv 照常成功，元数据写坏时 uv 直接报错，两种都要能恢复。
+				sitePackages := filepath.Dir(installed)
+				plainFile := filepath.Join(sitePackages, "runtime_test_plain.py")
+				rebuild := func(wantDownloads int32) {
+					t.Helper()
+					before := lockedArtifacts.Load()
+					if _, err := service.Sync(ctx, request); err != nil {
+						t.Fatalf("rebuild from damaged cache error = %v, uv stderr = %s", err, realRunner.last.Stderr)
+					}
+					if got, err := os.ReadFile(plainFile); err != nil || string(got) != "plain = True\n" {
+						t.Errorf("rebuilt file = %q, %v, want original content", got, err)
+					}
+					if got := lockedArtifacts.Load() - before; got != wantDownloads {
+						t.Errorf("artifact downloads = %d, want %d", got, wantDownloads)
+					}
+				}
+				damage := func(path string) {
+					t.Helper()
+					info, err := os.Stat(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := errors.Join(os.WriteFile(path, make([]byte, info.Size()), 0o600), os.RemoveAll(fixture.layout.VenvDir())); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, path := range []string{plainFile, filepath.Join(sitePackages, "runtime_test_plain-1.0.dist-info", "METADATA")} {
+					damage(path)
+					rebuild(2)
+					if err := os.RemoveAll(fixture.layout.VenvDir()); err != nil {
+						t.Fatal(err)
+					}
+					rebuild(0)
+				}
+				// 发现损坏后没能重新下载：不得留下坏环境，恢复网络后的普通同步仍要换回正确内容。
+				damage(plainFile)
+				artifactOutage.Store(true)
+				if _, err := service.Sync(ctx, request); err == nil {
+					t.Error("Sync() error = nil while the damaged cache cannot be replaced")
+				}
+				artifactOutage.Store(false)
+				rebuild(2)
 				// 构建依赖的索引全部不可用时必须失败，不得越过中继去访问官方源。
 				indexOutage.Store(true)
 				if err := errors.Join(os.RemoveAll(fixture.layout.VenvDir()), os.RemoveAll(fixture.layout.UVCacheDir())); err != nil {
@@ -319,27 +363,42 @@ func buildIntegrationCatalog(t *testing.T, base string) *mirror.Catalog {
 
 func buildDependencyArtifacts(t *testing.T) map[string][]byte {
 	t.Helper()
-	backend := `import os, zipfile
+	backend := `import base64, hashlib, os, zipfile
 import runtime_test_wheel
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     name = "runtime_test_sdist-1.0-py3-none-any.whl"
+    record = "runtime_test_sdist-1.0.dist-info/RECORD"
+    files = {
+        "runtime_test_sdist.py": "built = True\n",
+        "runtime_test_sdist-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: runtime-test-sdist\nVersion: 1.0\n",
+        "runtime_test_sdist-1.0.dist-info/WHEEL": "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    rows = record + ",,\n"
     with zipfile.ZipFile(os.path.join(wheel_directory, name), "w") as wheel:
-        wheel.writestr("runtime_test_sdist.py", "built = True\n")
-        wheel.writestr("runtime_test_sdist-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: runtime-test-sdist\nVersion: 1.0\n")
-        wheel.writestr("runtime_test_sdist-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
-        wheel.writestr("runtime_test_sdist-1.0.dist-info/RECORD", "")
+        for path, text in files.items():
+            digest = base64.urlsafe_b64encode(hashlib.sha256(text.encode()).digest()).rstrip(b"=").decode()
+            rows += f"{path},sha256={digest},{len(text)}\n"
+            wheel.writestr(path, text)
+        wheel.writestr(record, rows)
     return name
 `
 	files := map[string][]byte{}
 	for module, source := range map[string]string{"runtime_test_backend": backend, "runtime_test_wheel": "fixture = True\n", "runtime_test_plain": "plain = True\n"} {
 		var buffer bytes.Buffer
 		writer := zip.NewWriter(&buffer)
-		for path, text := range map[string]string{
+		contents := map[string]string{
 			module + ".py":                     source,
 			module + "-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: " + strings.ReplaceAll(module, "_", "-") + "\nVersion: 1.0\n",
 			module + "-1.0.dist-info/WHEEL":    "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-			module + "-1.0.dist-info/RECORD":   "",
-		} {
+		}
+		record := module + "-1.0.dist-info/RECORD"
+		rows := record + ",,\n"
+		for path, text := range contents {
+			digest := sha256.Sum256([]byte(text))
+			rows += fmt.Sprintf("%s,sha256=%s,%d\n", path, base64.RawURLEncoding.EncodeToString(digest[:]), len(text))
+		}
+		contents[record] = rows
+		for path, text := range contents {
 			entry, err := writer.Create(path)
 			if err != nil {
 				t.Fatal(err)

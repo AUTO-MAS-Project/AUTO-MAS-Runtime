@@ -110,7 +110,9 @@ func TestRewriteLockfile_LoopbackKeepsRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mirror.NewLoopbackRewrite() error = %v", err)
 	}
-	result := rewriteLockfile(lockFixture, rewrite)
+	// 随包求解输入的索引带尾斜杠，uv 会原样写进候选锁；缓存身份必须归一，否则首装与升级仍不命中。
+	slashed := strings.Replace(lockFixture, `registry = "https://pypi.org/simple"`, `registry = "https://pypi.org/simple/"`, 1)
+	result := rewriteLockfile(slashed, rewrite)
 
 	if result.Indexes != 0 || result.Artifacts != lockFixtureArtifacts {
 		t.Fatalf("counts = %d indexes/%d artifacts, want 0/%d", result.Indexes, result.Artifacts, lockFixtureArtifacts)

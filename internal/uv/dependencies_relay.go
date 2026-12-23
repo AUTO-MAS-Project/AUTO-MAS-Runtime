@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -137,10 +139,21 @@ func (s *DependenciesService) syncWithRelay(
 	}
 	relayRequest := request
 	relayRequest.Line = request.Line
-	uvResult, runErr := s.runStagedSyncWithEnvironment(ctx, relayRequest, rewrite, lock, projectFile, map[string]string{
+	environment := map[string]string{
 		uvHTTPTimeoutEnv:         relayUVHTTPTimeoutSeconds,
 		uvConcurrentDownloadsEnv: strconv.Itoa(relay.DefaultMaxFiles),
-	})
+	}
+	empty := environmentEmpty(request)
+	uvResult, runErr := s.runStagedSyncWithEnvironment(ctx, relayRequest, rewrite, lock, projectFile, environment)
+	if empty && cacheSuspect(ctx, request, uvResult, runErr, session.Summary()) {
+		relayLogf(request.RelayLog, "warning", "fresh environment is damaged, reinstalling without cache", map[string]any{"exitCode": uvResult.ExitCode})
+		// 先删再装：重装中断后环境仍是空的，下次同步会重新核对，坏环境不会被当成就绪。
+		if err := s.removeEnvironment(ctx, request, "reinstall damaged environment"); err != nil {
+			return DependenciesResult{}, true, err
+		}
+		relayRequest.refresh = true
+		uvResult, runErr = s.runStagedSyncWithEnvironment(ctx, relayRequest, rewrite, lock, projectFile, environment)
+	}
 	summary := session.Summary()
 	if runErr == nil && uvResult.ExitCode == 0 {
 		return DependenciesResult{
@@ -171,6 +184,37 @@ func (s *DependenciesService) syncWithRelay(
 		)
 	}
 	return DependenciesResult{}, true, withRelayDiagnostics(dependencySyncError(uvResult, runErr), summary)
+}
+
+// environmentEmpty 报告环境里还没有装过任何发行包；装到一半被中断留下的空壳也算。
+func environmentEmpty(request DependenciesRequest) bool {
+	entries, err := os.ReadDir(sitePackagesDir(request.ProjectEnvDir, parsePythonVersionLoose(request.PythonVersion)))
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return !slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
+		return strings.HasSuffix(strings.ToLower(entry.Name()), ".dist-info")
+	})
+}
+
+// cacheSuspect 判断从零安装的结果是否说明 uv 缓存已经写坏。
+//
+// uv 把缓存里的文件硬链接进环境，环境里的文件写坏（断电、原地改写）会连缓存一起写坏，
+// 而 uv 复用缓存时不再校验内容：源码坏了照常装回，元数据坏了直接报错，重试多少次都一样。
+// 有网络失败或已取消时不归咎于缓存。
+func cacheSuspect(ctx context.Context, request DependenciesRequest, result UVResult, runErr error, summary relay.Summary) bool {
+	if ctx.Err() != nil || errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+		return false
+	}
+	if runErr != nil || result.ExitCode != 0 {
+		return result.ExitCode > 0 && len(summary.Failures) == 0
+	}
+	if environmentEmpty(request) {
+		return false
+	}
+	target := resolvedTarget{pyVer: parsePythonVersionLoose(request.PythonVersion)}
+	_, _, mismatches, err := verifyInstalledEnvironment(ctx, request.ProjectEnvDir, SolverInput{}, target, markerEnvironment{}, nil, true, nil)
+	return err == nil && ctx.Err() == nil && len(mismatches) > 0
 }
 
 func hasRelayTransferFailure(summary relay.Summary) bool {

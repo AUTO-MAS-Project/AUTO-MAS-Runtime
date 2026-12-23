@@ -22,7 +22,9 @@ const maxUVLockFileBytes = 16 << 20
 // DependenciesRequest 描述一次主项目依赖操作的固定工作区和 Python 身份。
 type DependenciesRequest struct {
 	// 由受管源码或原生锁校验过的启动项目不重算锁，回退官方源和离线时也必须冻结。
-	frozen        bool
+	frozen bool
+	// 缓存疑似写坏时置位，让 uv 重新下载并替换缓存条目。
+	refresh       bool
 	ProjectDir    string
 	ProjectEnvDir string
 	PythonVersion string
@@ -48,7 +50,7 @@ type DependenciesResult struct {
 	SourceKind string
 	// Source 是实际完成同步的源 key；回退原锁时为官方源 key，离线时为空。
 	Source string
-	// AttemptCount 是实际执行 uv sync 的次数，含回退那次。
+	// AttemptCount 是尝试过的源数，含回退那次；经中继时恒为 1，与是否跳过缓存重装无关。
 	AttemptCount int
 	// LockRewritten 报告成功那次是否用了改写后的锁副本。
 	LockRewritten bool
@@ -344,6 +346,24 @@ func (s *DependenciesService) Rebuild(
 		return DependenciesResult{}, rebuildFailure(result, err)
 	}
 	return DependenciesResult{Rebuilt: result.Removed}, nil
+}
+
+// removeEnvironment 删除本次同步的目标环境：现役 venv 或当前操作的候选 venv。
+func (s *DependenciesService) removeEnvironment(ctx context.Context, request DependenciesRequest, reason string) error {
+	kind := filesystem.DeleteManagedVenv
+	if !sameManagedPath(request.ProjectEnvDir, s.layout.VenvDir()) {
+		kind = filesystem.DeleteCandidateVenv
+	}
+	result, err := s.remover.RemoveTree(ctx, filesystem.DeleteRequest{
+		Kind: kind, Target: request.ProjectEnvDir, OperationID: request.OperationID, Reason: reason,
+	})
+	if err == nil && result.Partial {
+		err = errors.New("environment removal was partial")
+	}
+	if err != nil {
+		return rebuildFailure(result, err)
+	}
+	return nil
 }
 
 func (s *DependenciesService) validateRequest(
