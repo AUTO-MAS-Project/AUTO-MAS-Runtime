@@ -98,7 +98,15 @@ func (p *chunkPlan) progress(key string, count int64) {
 
 // end 注销 key 的进行中片并释放取消入口。
 func (p *chunkPlan) end(key string) {
+	p.endAndPush(key, nil)
+}
+
+// endAndPush 在单次持锁内把未完成范围回队并注销 key 的进行中片，避免在两者之间出现「无在飞且无待取」窗口。
+func (p *chunkPlan) endAndPush(key string, piece *chunk) {
 	p.mu.Lock()
+	if piece != nil {
+		p.pending = append(p.pending, *piece)
+	}
 	if entry, ok := p.inflight[key]; ok {
 		entry.cancel()
 		delete(p.inflight, key)
@@ -181,8 +189,13 @@ func (p *chunkPlan) demoteTailLaggard(self string, selfCompleted bool) (bool, ti
 }
 
 // awaitChange 等待 pending / inflight 发生变化，或 ctx 结束；用于降级后等待慢源把剩余范围回队。
+// 持锁先检查 pending 是否已有片或已无在飞片，避免慢源在调用前已完成回队导致丢唤醒。
 func (p *chunkPlan) awaitChange(ctx context.Context) bool {
 	p.mu.Lock()
+	if len(p.pending) > 0 || len(p.inflight) == 0 {
+		p.mu.Unlock()
+		return true
+	}
 	changed := p.changed
 	p.mu.Unlock()
 	select {
@@ -195,10 +208,14 @@ func (p *chunkPlan) awaitChange(ctx context.Context) bool {
 
 // awaitChangeOrTimeout 等待 pending / inflight 变化、定时器到期或 ctx 结束；ctx 结束返回 false。
 func (p *chunkPlan) awaitChangeOrTimeout(ctx context.Context, wait timer) bool {
+	defer stopAndDrainTimer(wait)
 	p.mu.Lock()
+	if len(p.pending) > 0 || len(p.inflight) == 0 {
+		p.mu.Unlock()
+		return true
+	}
 	changed := p.changed
 	p.mu.Unlock()
-	defer stopAndDrainTimer(wait)
 	select {
 	case <-changed:
 		return true
@@ -408,8 +425,8 @@ func (e *engine) chunkWorker(
 		attempt := AttemptOutcome{Source: upstream.Key}
 		startedAt := e.now()
 		received, outcome := e.fetchChunk(chunkCtx, spec, upstream, piece, file, plan, &attempt)
-		plan.end(upstream.Key)
 		if outcome == "" {
+			plan.end(upstream.Key)
 			plan.credit(upstream.Key, received)
 			plan.complete()
 			selfCompleted = true
@@ -422,15 +439,18 @@ func (e *engine) chunkWorker(
 			continue
 		}
 		if plan.isSlow(upstream.Key) && ctx.Err() == nil {
-			// 被判慢：已写下的字节有效并计入贡献，剩余范围回队；本 worker 退出，不算失败。
+			// 被判慢：已写下的字节有效并计入贡献，剩余范围与注销在同一把锁内生效；本 worker 退出，不算失败。
 			plan.credit(upstream.Key, received)
+			var remaining *chunk
 			if received < piece.length() {
-				plan.push(chunk{start: piece.start + received, end: piece.end})
+				rest := chunk{start: piece.start + received, end: piece.end}
+				remaining = &rest
 			}
+			plan.endAndPush(upstream.Key, remaining)
 			e.demoteUpstream(spec.key.route, upstream.Key)
 			return
 		}
-		plan.push(piece)
+		plan.endAndPush(upstream.Key, &piece)
 		e.tracker.discard(spec.key, upstream.Key, received)
 		e.finishAttempt(&attempt, outcome, startedAt)
 		plan.markFailed(upstream.Key, outcome, &attempt)

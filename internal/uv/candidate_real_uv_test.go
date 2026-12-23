@@ -23,10 +23,17 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/handoff"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/oparchive"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
@@ -178,25 +185,33 @@ func findHostManagedPython312(t *testing.T, uvExe string) string {
 		t.Skipf("uv python dir unavailable: %v", err)
 	}
 	pythonDir := strings.TrimSpace(string(out))
-	matches, _ := filepath.Glob(filepath.Join(pythonDir, "cpython-3.12.13-*"))
-	if len(matches) == 0 {
+	if findManagedPython312Install(pythonDir) == "" {
 		t.Skipf("managed cpython-3.12.13 not installed under %s", pythonDir)
 	}
 	return pythonDir
 }
 
-// prepareTestManagedPythonDir 在 POSIX 上将宿主机托管的 cpython-3.12.13 复制到 layout.PythonDir()，
-// 使真实 uv 建出的 venv 软链真实落在受管 PythonDir 内；Windows 上直接复用宿主机目录。
+func findManagedPython312Install(pythonDir string) string {
+	matches, _ := filepath.Glob(filepath.Join(pythonDir, "cpython-3.12.13-*"))
+	exeRel := filepath.Join("bin", "python3")
+	if runtime.GOOS == "windows" {
+		exeRel = "python.exe"
+	}
+	for _, candidate := range matches {
+		if info, err := os.Stat(filepath.Join(candidate, exeRel)); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// prepareTestManagedPythonDir places the test interpreter under the real Runtime layout.
 func prepareTestManagedPythonDir(t *testing.T, layout *config.Layout, hostPythonDir string) string {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		return hostPythonDir
-	}
-	matches, _ := filepath.Glob(filepath.Join(hostPythonDir, "cpython-3.12.13-*"))
-	if len(matches) == 0 {
+	srcDir := findManagedPython312Install(hostPythonDir)
+	if srcDir == "" {
 		t.Skipf("managed cpython-3.12.13 not installed under %s", hostPythonDir)
 	}
-	srcDir := matches[0]
 	dstDir := filepath.Join(layout.PythonDir(), filepath.Base(srcDir))
 	if err := copyTestTree(srcDir, dstDir); err != nil {
 		t.Fatalf("copy managed python into layout.PythonDir: %v", err)
@@ -228,8 +243,13 @@ func copyTestTree(srcRoot, dstRoot string) error {
 		if info.IsDir() {
 			return os.MkdirAll(target, info.Mode().Perm())
 		}
-		if err := os.Link(path, target); err == nil {
-			return nil
+		// Windows 锁定正在执行的映像，包括其他测试或本机解释器使用的硬链接。
+		// 只复制可加载的二进制文件，避免临时目录清理与并行 Python 进程相互影响。
+		ext := strings.ToLower(filepath.Ext(path))
+		if runtime.GOOS != "windows" || (ext != ".exe" && ext != ".dll" && ext != ".pyd") {
+			if err := os.Link(path, target); err == nil {
+				return nil
+			}
 		}
 		srcFile, err := os.Open(path)
 		if err != nil {
@@ -271,6 +291,9 @@ func mismatchedTargetPlatform() string {
 // 5. 源上同版本替换 wheel 字节被真实 uv sync --frozen 拒绝并清理失败候选、保留现役环境；
 // 6. 真实 uv 确定无解分类为 DEPENDENCY_UNSOLVABLE。
 func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("candidate targets require Windows or Linux")
+	}
 	uvExe, err := exec.LookPath("uv")
 	if err != nil {
 		t.Skip("real uv not found in PATH")
@@ -346,24 +369,35 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 		t.Fatalf("NewLayout: %v", err)
 	}
 	pythonDir = prepareTestManagedPythonDir(t, layout, pythonDir)
-	if err := os.MkdirAll(layout.VenvDir(), 0o700); err != nil {
-		t.Fatalf("mkdir active venv: %v", err)
+	cmd := exec.CommandContext(t.Context(), uvExe, "venv", "--python", "3.12.13", "--managed-python", "--no-python-downloads", layout.VenvDir())
+	cmd.Env = append(os.Environ(), "UV_PYTHON_INSTALL_DIR="+pythonDir)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create managed baseline: %v: %s", err, output)
 	}
 	activeSentinel := filepath.Join(layout.VenvDir(), "active.sentinel")
 	if err := os.WriteFile(activeSentinel, []byte("intact"), 0o600); err != nil {
 		t.Fatalf("write active sentinel: %v", err)
 	}
 
+	stagedRel := "runtime/candidates/" + opID + "/repo"
+	staged := filepath.Join(root, filepath.FromSlash(stagedRel))
+	baselineCommit := writeHandoffRepo(t, layout.RepoDir(), "5.10.0b1", "baseline")
+	// 先在发行方目录产生目标提交。模拟用户确认前只持有提交号和宿主声明。
+	published := filepath.Join(root, "published")
+	targetCommit := writeHandoffRepo(t, published, sdkVer, "candidate")
+
 	input := uv.SolverInput{
 		SchemaVersion: 1,
 		OperationID:   opID,
 		Target: uv.SolverTarget{
-			AppVersion:    "v5.10.0-beta.1",
-			SDKVersion:    sdkVer,
-			PythonVersion: "3.12.13",
-			Platform:      currentTargetPlatform(),
+			AppVersion:         "v5.10.0-beta.1",
+			SDKVersion:         sdkVer,
+			PythonVersion:      "3.12.13",
+			Platform:           currentTargetPlatform(),
+			TargetSourceCommit: targetCommit,
 		},
 		Baseline:          uv.SolverBaseline{AppVersion: "v5.10.0-beta.1", SDKVersion: sdkVer},
+		StagedSourceDir:   stagedRel,
 		HostDependencies:  []string{hostSdistName + "==0.9.54"},
 		HostConstraints:   []string{"unused-constrained-pkg<2.0"},
 		Requirements:      []string{pkgName + ">=0.1.3"},
@@ -408,6 +442,19 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	if solveRes.SelectedSource != "mirror-good" || solveRes.AttemptCount != 2 || len(solveRes.Wheels) != 2 {
 		t.Fatalf("Solve() = %+v, want mirror-good with 2 attempts and 2 locked artifacts", solveRes)
 	}
+	if _, err := os.Stat(filepath.Dir(staged)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("solve created candidate material: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(staged), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(published, staged); err != nil {
+		t.Fatal(err)
+	}
+	preflight, err := service.Verify(t.Context(), uv.CandidateVerifyRequest{OperationID: opID, LockOnly: true})
+	if err != nil || preflight.Verified || preflight.LockSHA256 != solveRes.LockSHA256 || len(preflight.Wheels) != len(solveRes.Wheels) {
+		t.Fatalf("lock preflight = %+v, %v", preflight, err)
+	}
 	evidenceRaw, err := os.ReadFile(filepath.Join(layout.AppRoot(), filepath.FromSlash(solveRes.EvidencePath)))
 	if err != nil {
 		t.Fatalf("read evidence.json: %v", err)
@@ -419,6 +466,83 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	if evidence.SolverInputDigest != input.Digest() || !evidence.SourceAttempts[0].QueryIncomplete || evidence.SourceAttempts[1].Status != "succeeded" {
 		t.Fatalf("unexpected evidence: %+v", evidence)
 	}
+
+	managedUV, err := layout.UVExecutable(uv.FixedVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(managedUV), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.ReadFile(uvExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(managedUV, binary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("managed workspace via production relay", func(t *testing.T) {
+		// 使用相同制品构建独立的 PyPI 锁夹具。原求解的输入、证据和原生锁保持不变。
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(solveRes.LockPath)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		locked := []byte(strings.NewReplacer(server.URL+"/good/simple", "https://pypi.org/simple", server.URL+"/good/packages/", "https://files.pythonhosted.org/packages/").Replace(string(data)))
+		request := input
+		request.OperationID = "01K9T7V000A1B2C3D4E5F6G7H8"
+		request.StagedSourceDir = ""
+		request.Sources = []uv.SolverSource{{Key: "pypi", SimpleURL: "https://pypi.org/simple"}}
+		dir := filepath.Dir(writeTestSolverInput(t, layout, request))
+		ev := evidence
+		ev.OperationID = request.OperationID
+		ev.SelectedSource, ev.SelectedIndexURL = request.Sources[0].Key, request.Sources[0].SimpleURL
+		ev.SourceAttempts = []uv.SourceAttempt{{Tool: "uv", Source: ev.SelectedSource, IndexURL: ev.SelectedIndexURL, Status: "succeeded"}}
+		ev.SolverInputDigest = request.Digest()
+		ev.LockSHA256 = fmt.Sprintf("%x", sha256.Sum256(locked))
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, content := range map[string][]byte{"native.uv.lock": locked, "evidence.json": raw} {
+			if err := os.WriteFile(filepath.Join(dir, name), content, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 直接访问非回环地址时立即失败，避免中继回退让用例依赖公网。
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("unexpected non-loopback request")
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer proxy.Close()
+		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} {
+			t.Setenv(key, proxy.URL)
+		}
+		t.Setenv("NO_PROXY", "127.0.0.1,localhost")
+		upstream := httptest.NewTLSServer(server.Config.Handler)
+		defer upstream.Close()
+		env, err := uv.NewProductionEnvironment(layout, uv.WithLocalCandidateRelay(t, upstream))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var logs []string
+		var transferred atomic.Bool
+		prepared, err := env.PrepareCandidate(t.Context(), uv.CandidatePrepareRequest{OperationID: request.OperationID,
+			Progress: func(p relay.Progress) error {
+				if p.Received > 0 {
+					transferred.Store(true)
+				}
+				return nil
+			},
+			Line: func(_ context.Context, stream, line string) error { logs = append(logs, stream+": "+line); return nil },
+		})
+		if err != nil || !transferred.Load() || prepared.LockSHA256 != ev.LockSHA256 || len(prepared.Wheels) != 2 {
+			t.Fatalf("managed prepare=%+v, transfer=%v, error=%v, logs=%v", prepared, transferred.Load(), err, logs)
+		}
+		if after, err := os.ReadFile(filepath.Join(dir, "native.uv.lock")); err != nil || !bytes.Equal(locked, after) {
+			t.Fatalf("native lock changed: %v", err)
+		}
+	})
 
 	// 2. 真实 uv sync --frozen：构建 sdist 宿主依赖 + 安装 console_scripts 插件 wheel 并全量核验。
 	var prepLogs []string
@@ -437,6 +561,134 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 		t.Fatalf("real uv Verify() = (%+v, %v), want verified with 2 dists", verifyRes, err)
 	}
 
+	t.Run("T08 partial swap and takeover", func(t *testing.T) {
+		dataRoot := t.TempDir()
+		runtimeExe := os.Getenv("AUTO_MAS_HANDOFF_TEST_RUNTIME")
+		backup, err := oparchive.Backup(t.Context(), dataRoot, opID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baselineDigest, err := uv.EnvironmentDigest(t.Context(), layout, layout.VenvDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := map[string]any{
+			"schemaVersion": 1, "handoffProtocol": 1, "writer": "electron", "operationId": opID,
+			"kind": "same_sdk_hot_update", "stage": "swapping", "status": "in_progress",
+			"baseline":        map[string]any{"appVersion": input.Target.AppVersion, "sourceCommit": baselineCommit, "environmentDigest": baselineDigest},
+			"target":          map[string]any{"appVersion": input.Target.AppVersion, "targetSourceCommit": targetCommit},
+			"candidate":       map[string]any{"venvDir": prepRes.VenvDir, "stagedSourceDir": stagedRel, "candidateDigest": prepRes.CandidateDigest},
+			"backup":          backup,
+			"failureEvidence": map[string]any{"excludedVersions": map[string][]string{}},
+			"processHandoff":  map[string]any{"oldBackend": map[string]any{"pid": 2147483647, "startedAt": time.Now().UTC()}},
+		}
+		run := func(action string) map[string]any {
+			t.Helper()
+			payload, err := json.Marshal(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "runtime-state", "operations", "active.json"), payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if runtimeExe != "" {
+				var stderr bytes.Buffer
+				cmd := exec.CommandContext(t.Context(), runtimeExe, "operation", action,
+					"--operation-id", opID, "--app-root", root, "--data-root", dataRoot, "--output", "ndjson", "--offline")
+				cmd.Stderr = &stderr
+				out, err := cmd.Output()
+				if err != nil {
+					t.Fatalf("%s: %v\n%s\n%s", action, err, out, &stderr)
+				}
+				var event struct {
+					Type    string
+					Success bool
+					Details map[string]any
+				}
+				var sawWorkspace bool
+				dec := json.NewDecoder(bytes.NewReader(out))
+				for dec.More() {
+					if err := dec.Decode(&event); err != nil {
+						t.Fatal(err)
+					}
+					if event.Type == "state" && event.Details["workspace"] != nil {
+						sawWorkspace = true
+					}
+				}
+				if action == "baseline-digest" && !sawWorkspace {
+					t.Fatalf("missing workspace check before digest: %s", out)
+				}
+				if event.Type != "result" || !event.Success {
+					t.Fatalf("%s no successful CLI result: %s", action, out)
+				}
+				return event.Details
+			}
+			details, err := handoff.Run(t.Context(), layout, dataRoot, opID, action, noopAudit{}, service.Verify, false)
+			if err != nil {
+				t.Fatalf("%s: %v", action, err)
+			}
+			return details
+		}
+		if runtimeExe != "" {
+			if details := run("baseline-digest"); details["environmentDigest"] != baselineDigest {
+				t.Fatalf("CLI baseline digest does not match: %v", details)
+			}
+		}
+		if details := run("verify-takeover"); details["nextStage"] != nil {
+			t.Fatalf("unmoved candidate reported active: %v", details)
+		}
+		previous := filepath.Join(root, "runtime", "previous", opID)
+		if err := os.MkdirAll(previous, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(layout.VenvDir(), filepath.Join(previous, "venv")); err != nil {
+			t.Fatal(err)
+		}
+		swapped := run("swap")
+		if details := swapped; details["nextStage"] != "verifying_boot" {
+			t.Fatalf("partial swap did not converge: %v", details)
+		}
+		if _, err := os.Stat(filepath.Join(layout.VenvDir(), uv.ManagedPluginsMarker)); err != nil {
+			t.Fatal(err)
+		}
+		beforeImport, err := uv.EnvironmentDigest(t.Context(), layout, layout.VenvDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if swapped["environmentDigest"] != beforeImport {
+			t.Fatalf("swap digest %v != baseline %s", swapped["environmentDigest"], beforeImport)
+		}
+		python := config.PythonExecutableInVenv(layout.VenvDir())
+		probe := exec.CommandContext(t.Context(), python, "-E", "-c",
+			"import auto_mas_demo_plugin, pathlib; assert pathlib.Path(auto_mas_demo_plugin.__cached__).is_file()")
+		if out, err := probe.CombinedOutput(); err != nil {
+			t.Fatalf("real installed plugin import did not write bytecode: %v: %s", err, out)
+		}
+		afterImport, err := uv.EnvironmentDigest(t.Context(), layout, layout.VenvDir(), nil)
+		if err != nil || afterImport != beforeImport {
+			t.Fatalf("real Python bytecode changed the baseline digest: %v", err)
+		}
+		if err := os.Mkdir(filepath.Join(dataRoot, "config"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dataRoot, "config", "frontend_config.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if details := run("verify-takeover"); details["nextStage"] != "verifying_boot" {
+			t.Fatalf("moved source or venv failed takeover: %v", details)
+		}
+		if details := run("swap"); details["nextStage"] != "verifying_boot" {
+			t.Fatalf("swap replay rejected later frontend save: %v", details)
+		}
+		record["stage"] = "rolling_back"
+		if details := run("recover"); details["recoveryResult"] != "restored_previous" || details["skippedCommit"] != targetCommit {
+			t.Fatalf("matched environment and source were not recovered: %v", details)
+		}
+		if _, err := os.Stat(filepath.Join(layout.VenvDir(), uv.ManagedPluginsMarker)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("old M5 environment unexpectedly marked as managed: %v", err)
+		}
+	})
+
 	// 3. 重写 solver-input.json 新增待装插件（基线与源不变）→ Prepare 与 Verify 均必须拒绝复用旧锁。
 	var uvErr *uv.Error
 	rewritten := input
@@ -450,9 +702,31 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	}
 	writeTestSolverInput(t, layout, input)
 
-	// 4. 声明与真实候选解释器不匹配的平台（如 Windows 上声称 linux-x64）→ Prepare 阶段解释器平台探针必拒并清理失败候选。
+	// 其他系统或架构上的依赖冲突不应阻断本次目标。即使运行器不同也以交接声明为准。
+	for i, p := range []struct{ target, system, machine string }{
+		{"win32-x64", "win32", "AMD64"},
+		{"linux-x64", "linux", "x86_64"},
+		{"linux-arm64", "linux", "aarch64"},
+	} {
+		scoped := input
+		scoped.OperationID = fmt.Sprintf("01K9T7V000A1B2C3D4E5F6G7H%d", i)
+		scoped.StagedSourceDir = ""
+		scoped.Target.Platform = p.target
+		scoped.Sources = input.Sources[1:]
+		scoped.HostDependencies = []string{
+			hostSdistName + "==0.9.54",
+			fmt.Sprintf("%s==0.9.55; sys_platform != '%s' or platform_machine != '%s'", hostSdistName, p.system, p.machine),
+		}
+		writeTestSolverInput(t, layout, scoped)
+		if _, err := service.Solve(t.Context(), uv.CandidateSolveRequest{OperationID: scoped.OperationID}); err != nil {
+			t.Errorf("Solve(%s) with conflict outside target: %v", p.target, err)
+		}
+	}
+
+	// 4. 可跨平台求解，但 Prepare 必须拒绝与本机不匹配的平台，不能留下候选环境。
 	wrongPlatInput := input
 	wrongPlatInput.OperationID = opWrongPlat
+	wrongPlatInput.StagedSourceDir = ""
 	wrongPlatInput.Target.Platform = mismatchedTargetPlatform()
 	wrongPlatInput.Sources = []uv.SolverSource{{Key: "mirror-good", SimpleURL: server.URL + "/good/simple"}}
 	writeTestSolverInput(t, layout, wrongPlatInput)
@@ -509,6 +783,7 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	// 8. 真实 uv 确定无解：排除全部可用版本（0.1.3 与 0.1.4）→ 稳定分类为 DEPENDENCY_UNSOLVABLE 且不修改现役环境。
 	unsolvableInput := input
 	unsolvableInput.OperationID = opUnsolvable
+	unsolvableInput.StagedSourceDir = ""
 	unsolvableInput.Sources = []uv.SolverSource{{Key: "mirror-good", SimpleURL: server.URL + "/good/simple"}}
 	unsolvableInput.ExcludedVersions = map[string][]string{pkgName: {"0.1.3", "0.1.4"}}
 	writeTestSolverInput(t, layout, unsolvableInput)
@@ -518,4 +793,37 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	if got, readErr := os.ReadFile(activeSentinel); readErr != nil || string(got) != "intact" {
 		t.Fatalf("active venv modified after unsolvable solve: %q, err=%v", string(got), readErr)
 	}
+}
+
+func writeHandoffRepo(t *testing.T, dir, sdk, content string) string {
+	t.Helper()
+	repo, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{
+		"main.py":                              content,
+		"plugins/auto_mas_core/pyproject.toml": "[project]\nname = 'auto-mas-core'\nversion = '" + sdk + "'\n",
+		"plugins/auto_mas_core/src/auto_mas_core/__init__.py": "# Core SDK\n",
+	} {
+		target := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tree.Add(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head, err := tree.Commit(content, &git.CommitOptions{Author: &object.Signature{Name: "T08 Test", Email: "test@example.invalid", When: time.Now()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return head.String()
 }

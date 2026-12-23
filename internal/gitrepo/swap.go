@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
@@ -106,6 +108,9 @@ func (s *Swapper) Swap(ctx context.Context, request SwapRequest) (SwapResult, er
 	reportSwapStage(request, protocol.StageWorkspaceSwap)
 	if err := ctx.Err(); err != nil {
 		return SwapResult{}, swapCancelledError(err)
+	}
+	if err := excludeOperationSwap(s.layout); err != nil {
+		return SwapResult{}, err
 	}
 	if request.UpdateIdentity == nil {
 		return SwapResult{}, newError(
@@ -254,6 +259,17 @@ func (s *Swapper) Swap(ctx context.Context, request SwapRequest) (SwapResult, er
 	}
 	result.CleanupCompleted = true
 	return result, nil
+}
+
+// An operation owns both repo and venv through business readiness. A legacy
+// workspace swap would retire and delete only repo before that checkpoint.
+func excludeOperationSwap(layout *config.Layout) error {
+	_, err := os.Lstat(filepath.Join(layout.StateDir(), "operations", "active.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return newError(protocol.CodeUpdateStateAmbiguous, protocol.StageWorkspaceSwap,
+		messageForCode(protocol.CodeUpdateStateAmbiguous), map[string]any{"reason": "operation_handoff"}, err)
 }
 
 func validateSwapRequest(request SwapRequest) error {

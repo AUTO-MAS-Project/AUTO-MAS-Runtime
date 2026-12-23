@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -65,6 +66,7 @@ type fakeBackendConfig struct {
 	Health                    []healthResponse `json:"health"`
 	HealthRaw                 []string         `json:"healthRaw"`
 	HealthHTTPStatus          []int            `json:"healthHttpStatus"`
+	CloseConflicts            int              `json:"closeConflicts"`
 	CloseStatus               int              `json:"closeStatus"`
 	CrashAfterHealthRequests  int              `json:"crashAfterHealthRequests"`
 	CrashExitCode             int              `json:"crashExitCode"`
@@ -90,9 +92,10 @@ type outputEvent struct {
 }
 
 type fakeBackend struct {
-	config   fakeBackendConfig
-	exit     func(int)
-	shutdown func()
+	closeAttempts atomic.Int32
+	config        fakeBackendConfig
+	exit          func(int)
+	shutdown      func()
 
 	// mu 保护 healthRequests；两个 Once 分别串行化崩溃和关闭回调。
 	mu             sync.Mutex
@@ -179,6 +182,11 @@ func sequenceValue[T any](values []T, requestCount int, fallback T) T {
 func (b *fakeBackend) handleClose(writer http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodPost {
 		writer.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if int(b.closeAttempts.Add(1)) <= b.config.CloseConflicts {
+		writer.WriteHeader(http.StatusConflict)
+		_, _ = writer.Write([]byte(`{"detail":{"reason":"backup_in_progress"}}`))
 		return
 	}
 	status := b.config.CloseStatus

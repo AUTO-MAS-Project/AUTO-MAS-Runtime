@@ -45,6 +45,7 @@ type SolverInput struct {
 	HostConstraints   []string            `json:"hostConstraints,omitempty"`
 	Requirements      []string            `json:"requirements"`
 	SDKPinnedPackages []string            `json:"sdkPinnedPackages,omitempty"`
+	AllowSDKRanges    bool                `json:"allowSdkRanges,omitempty"`
 	ExcludedVersions  map[string][]string `json:"excludedVersions,omitempty"`
 	StagedSourceDir   string              `json:"stagedSourceDir,omitempty"`
 	Sources           []SolverSource      `json:"sources,omitempty"`
@@ -122,7 +123,8 @@ type LockedWheelRecord struct {
 	Registry     string `json:"registry,omitempty"`
 }
 
-// Digest 计算整份 SolverInput 的规范 sha256 摘要（"sha256:<64hex>"），
+// 暂存路径只描述源码位置，提交与 SDK 另行强校验，不参与环境复用摘要。
+// Digest 计算 SolverInput 的规范 sha256 摘要（"sha256:<64hex>"），
 // 用于把 evidence.json 与本轮完整输入绑定，防止重写 solver-input.json 后复用旧锁。
 func (i SolverInput) Digest() string {
 	normSlice := func(items []string, sortItems bool) []string {
@@ -169,8 +171,8 @@ func (i SolverInput) Digest() string {
 		HostConstraints   []string            `json:"hostConstraints"`
 		Requirements      []string            `json:"requirements"`
 		SDKPinnedPackages []string            `json:"sdkPinnedPackages"`
+		AllowSDKRanges    bool                `json:"allowSdkRanges,omitempty"`
 		ExcludedVersions  map[string][]string `json:"excludedVersions"`
-		StagedSourceDir   string              `json:"stagedSourceDir"`
 		Sources           []SolverSource      `json:"sources"`
 	}{
 		SchemaVersion: i.SchemaVersion,
@@ -188,8 +190,8 @@ func (i SolverInput) Digest() string {
 		HostConstraints:   normSlice(i.HostConstraints, true),
 		Requirements:      normSlice(i.Requirements, true),
 		SDKPinnedPackages: pinned,
+		AllowSDKRanges:    i.AllowSDKRanges,
 		ExcludedVersions:  excluded,
-		StagedSourceDir:   strings.TrimSpace(i.StagedSourceDir),
 		Sources:           sources,
 	})
 	return "sha256:" + sha256Hex(payload)

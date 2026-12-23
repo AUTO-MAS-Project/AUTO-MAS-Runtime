@@ -82,7 +82,7 @@ func TestDependencies_LockReadPreservesCancellation(t *testing.T) {
 				ctx, cancel = context.WithDeadline(t.Context(), time.Time{})
 			}
 			cancel()
-			err = service.checkLockfile(ctx, dependencyTestRequest(layout))
+			err = service.checkLockfile(ctx, dependencyTestRequest(layout), "")
 			var failure *Error
 			if !errors.Is(err, test.err) || errors.As(err, &failure) {
 				t.Fatalf("error = %v, want unwrapped %v", err, test.err)

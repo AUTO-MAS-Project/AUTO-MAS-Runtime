@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
 // StageRequest 使用同一套操作身份与日志依赖；暂存自己获取锁，不接受外部 mutation 租约。
@@ -16,9 +18,11 @@ type StageRequest = SyncRequest
 
 // StageResult 只有已完整校验且不同于当前仓库时才报告 Staged。
 type StageResult struct {
-	Revision      Revision
-	Staged        bool
-	CommitMessage string
+	Revision         Revision
+	Staged           bool
+	CommitMessage    string
+	SDKVersion       string
+	HostDependencies []string
 }
 
 const maxStagedCommitMessageRunes = 1000
@@ -70,19 +74,22 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 	if nilMutationLease(lease) {
 		return StageResult{}, serviceInternalError(protocol.StageWorkspaceClone, errInvalidService)
 	}
-	current, err := s.Check(ctx)
-	if err != nil {
-		return StageResult{}, err
-	}
-	if !current.Healthy || current.Version != request.Target.Version() || current.Branch != request.Target.Branch() {
-		return StageResult{}, serviceInvalidArgumentError(errors.New("stage target must match the active release branch"))
-	}
 	runtime, err = s.newRuntime(ctx, s.layout, request, logger)
 	if err != nil {
 		return StageResult{}, serviceInternalError(protocol.StageWorkspaceClone, err)
 	}
 	if nilSyncRuntime(runtime) {
 		return StageResult{}, serviceInternalError(protocol.StageWorkspaceClone, errInvalidService)
+	}
+	if request.ReleaseCommit != "" {
+		return s.stageRelease(ctx, runtime, request)
+	}
+	current, err := s.Check(ctx)
+	if err != nil {
+		return StageResult{}, err
+	}
+	if !current.Healthy || current.Version != request.Target.Version() || current.Branch != request.Target.Branch() {
+		return StageResult{}, serviceInvalidArgumentError(errors.New("stage target must match the active release branch"))
 	}
 	pending, err := runtime.ReadTransaction(ctx, state.TransactionUpdate)
 	if err == nil {
@@ -103,9 +110,9 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 	} else if !errors.Is(err, state.ErrNotFound) {
 		return StageResult{}, serviceStateWriteError(protocol.StageWorkspaceCheck, err)
 	}
-	plan, err := s.buildPlan(ctx, request.Policy)
+	plan, err := s.stagePlan(ctx, request.Policy)
 	if err != nil {
-		return StageResult{}, servicePolicyArgumentError(err)
+		return StageResult{}, err
 	}
 	tx, err := runtime.NewTransaction(state.TransactionUpdate, state.TransactionInput{
 		OperationID: request.OperationID, Command: "workspace stage", PID: request.PID,
@@ -146,6 +153,10 @@ func (s *Service) readPreparedFetch(ctx context.Context, transaction state.Trans
 	if err != nil {
 		return FetchResult{}, serviceInternalError(protocol.StageWorkspaceVerify, err)
 	}
+	return s.inspectPrepared(ctx, path, transaction.TargetCommit, target)
+}
+
+func (s *Service) inspectPrepared(ctx context.Context, path, expectedCommit string, target Target) (FetchResult, error) {
 	lease, err := filesystem.PinManagedDirectory(ctx, s.layout, path)
 	if err != nil || lease == nil {
 		if err == nil {
@@ -154,13 +165,13 @@ func (s *Service) readPreparedFetch(ctx context.Context, transaction state.Trans
 		return FetchResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "prepared_update_missing", err)
 	}
 	identityToken := lease.Identity()
-	snapshot, inspectErr := s.reader.Inspect(ctx, path)
+	snapshot, inspectErr := s.reader.Inspect(ctx, repositoryAccess{path: path, lease: lease})
 	closeErr := lease.Close()
 	if inspectErr != nil || closeErr != nil {
 		return FetchResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "prepared_update_unreadable", errors.Join(inspectErr, closeErr))
 	}
 	identity, err := repositoryIdentityFromSnapshot(snapshot)
-	if err != nil || identity.version != target.Version() || identity.branch != target.Branch() || identityToken == nil || (transaction.TargetCommit != "" && identity.commit != transaction.TargetCommit) {
+	if err != nil || identity.version != target.Version() || identity.branch != target.Branch() || identityToken == nil || (expectedCommit != "" && identity.commit != expectedCommit) {
 		if err == nil {
 			err = errors.New("prepared repository identity does not match target")
 		}
@@ -183,4 +194,130 @@ func stagedCommitMessage(message string) string {
 		count++
 	}
 	return message
+}
+
+func (s *Service) stagePlan(ctx context.Context, policy mirror.Policy) (mirror.Plan, error) {
+	plan, err := s.buildPlan(ctx, policy)
+	if ctx.Err() != nil {
+		return mirror.Plan{}, serviceCancelledError(protocol.StageWorkspaceClone, ctx.Err())
+	}
+	if err != nil {
+		if isCancellation(ctx, err) {
+			return mirror.Plan{}, serviceCancelledError(protocol.StageWorkspaceClone, err)
+		}
+		return mirror.Plan{}, servicePolicyArgumentError(err)
+	}
+	return plan, nil
+}
+
+// stageRelease 使用主根的暂存锁和下载目录，只有精确命中目标提交后才原子发布到候选。
+// 交接检查点归 Electron 管理，不创建或消费后台热更的 update 事务。
+func (s *Service) stageRelease(ctx context.Context, rt syncRuntime, req StageRequest) (StageResult, error) {
+	if !protocol.ValidOperationID(req.OperationID) {
+		return StageResult{}, serviceInvalidArgumentError(errors.New("invalid candidate operation id"))
+	}
+	dest, err := s.layout.CandidateRepoDir(req.OperationID)
+	if err != nil {
+		return StageResult{}, err
+	}
+	if req.VerifyExisting {
+		// 不能让上次中断遗留的工作树绕过固定提交和跟踪文件核验。
+		fetched, err := s.inspectPrepared(ctx, dest, req.ReleaseCommit, req.Target)
+		if err != nil {
+			return StageResult{}, err
+		}
+		if err = VerifyTrackedCheckout(ctx, s.layout, dest, req.ReleaseCommit); err != nil {
+			return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "candidate_source_changed", err)
+		}
+		metadata, err := uv.ReadStagedMetadata(s.layout, dest, req.ReleaseCommit)
+		if err != nil {
+			return StageResult{}, newError(protocol.CodeGitRepositoryInvalid, protocol.StageWorkspaceVerify, "暂存源码的 SDK 或宿主依赖声明无效", nil, err)
+		}
+		return StageResult{Revision: fetched.Revision, Staged: true, SDKVersion: metadata.SDKVersion, HostDependencies: metadata.HostDependencies}, nil
+	}
+	if err = requireTemporaryAbsent(ctx, s.layout, dest); err != nil {
+		return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceClone, "candidate_exists", err)
+	}
+	src, err := s.layout.RepoUpdateDir(req.OperationID)
+	if err != nil {
+		return StageResult{}, err
+	}
+	info, err := filesystem.InspectManagedDirectory(ctx, s.layout, src)
+	if err != nil {
+		return StageResult{}, err
+	}
+	op, err := filesystem.New(ctx, s.layout, req.Auditor)
+	if err != nil {
+		return StageResult{}, err
+	}
+	var fetched FetchResult
+	needFetch := !info.Exists
+	if info.Exists {
+		// 仅处置本次发行下载的临时目录。不能消费后台暂存或换入事务的工作树。
+		for _, kind := range []state.TransactionKind{state.TransactionUpdate, state.TransactionMutation} {
+			tx, readErr := rt.ReadTransaction(ctx, kind)
+			if readErr != nil && !errors.Is(readErr, state.ErrNotFound) {
+				return StageResult{}, serviceStateWriteError(protocol.StageWorkspaceCheck, readErr)
+			}
+			if readErr == nil && tx.State().OperationID == req.OperationID {
+				return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "staging_in_use", errors.New("staging directory belongs to another transaction"))
+			}
+		}
+		// 下载完成后、发布前中断，只复用同一编号下可重新核验的工作树。
+		fetched, err = s.readPreparedFetch(ctx, state.TransactionState{OperationID: req.OperationID, TargetCommit: req.ReleaseCommit}, req.Target)
+		if err == nil {
+			err = VerifyTrackedCheckout(ctx, s.layout, src, req.ReleaseCommit)
+		}
+		if err != nil {
+			if isCancellation(ctx, err) {
+				return StageResult{}, serviceCancelledError(protocol.StageWorkspaceVerify, err)
+			}
+			if info.Identity == nil || isAmbiguousFilesystemError(err) {
+				return StageResult{}, err
+			}
+			if err := removeTemporaryCheckout(ctx, op, src, req.OperationID, info.Identity); err != nil {
+				return StageResult{}, err
+			}
+			needFetch = true
+		}
+	}
+	if needFetch {
+		plan, planErr := s.stagePlan(ctx, req.Policy)
+		if planErr != nil {
+			return StageResult{}, planErr
+		}
+		fetched, err = rt.Fetch(ctx, FetchRequest{Plan: plan, Target: req.Target, OperationID: req.OperationID, ReleaseCommit: req.ReleaseCommit, StageReporter: req.StageReporter})
+	}
+	if err != nil {
+		return StageResult{}, err
+	}
+	if fetched.Revision.Commit() != req.ReleaseCommit || fetched.DirectoryIdentity == nil {
+		return StageResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "release_commit_mismatch", errors.New("unverified release checkout"))
+	}
+	metadata, err := uv.ReadStagedMetadata(s.layout, src, fetched.Revision.Commit())
+	if err != nil {
+		return StageResult{}, newError(protocol.CodeGitRepositoryInvalid, protocol.StageWorkspaceVerify, "暂存源码的 SDK 或宿主依赖声明无效", nil, err)
+	}
+	parent, err := s.layout.CandidateDir(req.OperationID)
+	if err != nil {
+		return StageResult{}, err
+	}
+	dir, err := filesystem.EnsureManagedDirectory(ctx, s.layout, parent)
+	if err != nil {
+		return StageResult{}, err
+	}
+	if err = dir.Close(); err != nil {
+		return StageResult{}, err
+	}
+	_, err = op.AtomicRename(ctx, filesystem.RenameRequest{
+		Kind: filesystem.RenameHandoff, Source: src, Destination: dest, OperationID: req.OperationID,
+		ExpectedSourceIdentity: fetched.DirectoryIdentity, Reason: "stage-release-candidate",
+	})
+	if err != nil {
+		return StageResult{}, err
+	}
+	return StageResult{
+		Revision: fetched.Revision, Staged: true, CommitMessage: stagedCommitMessage(fetched.CommitMessage),
+		SDKVersion: metadata.SDKVersion, HostDependencies: metadata.HostDependencies,
+	}, nil
 }

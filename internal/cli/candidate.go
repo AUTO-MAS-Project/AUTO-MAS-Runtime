@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 
 	"github.com/spf13/cobra"
 
@@ -19,17 +20,24 @@ type candidateEnvironmentService interface {
 	VerifyCandidate(context.Context, uv.CandidateVerifyRequest) (uv.CandidateVerifyResult, error)
 }
 
+func candidateCapabilities() []string {
+	if platformCommandError(runtime.GOOS, runtime.GOARCH, "candidate solve", protocol.StageCandidateSolve) != nil {
+		return nil
+	}
+	return []string{string(protocol.CapabilityCandidateSolveV1)}
+}
+
 func candidateGroup(deps *deps) *cobra.Command {
 	group := &cobra.Command{Use: "candidate", Short: "联合求解与独立候选环境操作"}
 	group.AddCommand(
-		newCandidateCommand(deps, "solve", "按源隔离执行受管 uv 联合求解并产出原样原生锁与尝试证据", protocol.StageCandidateSolve, false, runCandidateSolve),
+		newCandidateCommand(deps, "solve", "按源隔离执行受管 uv 联合求解并产出原样原生锁与尝试证据", protocol.StageCandidateSolve, true, runCandidateSolve),
 		newCandidateCommand(deps, "prepare", "在 AcquireStaging 锁下按原样原生锁准备并核验独立候选 venv", protocol.StageCandidatePrepare, true, runCandidatePrepare),
 		newCandidateCommand(deps, "verify", "只读重验独立候选环境的锁哈希、wheel 完整性、源码提交、平台、SDK 与基线", protocol.StageCandidateVerify, false, runCandidateVerify),
 	)
 	return group
 }
 
-type candidateHandler func(ctx context.Context, deps *deps, cmd *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, line uv.LineFunc) (sessionSuccess, error)
+type candidateHandler func(ctx context.Context, deps *deps, cmd *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, logger workspaceLogger) (sessionSuccess, error)
 
 func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, stagingLock bool, handler candidateHandler) *cobra.Command {
 	cmd := &cobra.Command{
@@ -39,14 +47,14 @@ func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, st
 		RunE: func(c *cobra.Command, _ []string) error {
 			deps.exitCode = runOperationWithStdinCancel(
 				deps.ctx, deps, commandPath(c), stage,
-				[]string{string(protocol.CapabilityStdinCancel), string(protocol.CapabilityCandidateSolveV1)},
+				append([]string{string(protocol.CapabilityStdinCancel)}, candidateCapabilities()...),
 				func(ctx context.Context, emitter *protocol.Emitter) (success sessionSuccess, returnErr error) {
 					opID, err := c.Flags().GetString("operation-id")
 					if err != nil || !protocol.ValidOperationID(opID) {
 						return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: stage, message: "缺少或无效的 --operation-id（必须为 26 位规范 ULID）", details: map[string]any{"field": "operation-id"}, cause: errors.New("invalid operation-id")}
 					}
 					if stagingLock {
-						release, err := acquireCandidateStagingLock(ctx, deps)
+						release, err := acquireCandidateStagingLock(ctx, deps, stage)
 						if err != nil {
 							return sessionSuccess{}, err
 						}
@@ -77,7 +85,7 @@ func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, st
 					if err := requireUVReady(ctx, service, line); err != nil {
 						return sessionSuccess{}, err
 					}
-					return handler(ctx, deps, c, emitter, candidateSvc, opID, line)
+					return handler(ctx, deps, c, emitter, candidateSvc, opID, logger)
 				},
 			)
 			return nil
@@ -85,19 +93,22 @@ func newCandidateCommand(deps *deps, use, short string, stage protocol.Stage, st
 	}
 	cmd.Flags().String("operation-id", "", "本次操作的 26 位规范 ULID 编号")
 	if use == "verify" {
+		cmd.Flags().Bool("lock-only", false, "仅核验原生锁和证据，供恢复前复查撤包")
 		cmd.Flags().String("expected-digest", "", "可选：期望的 candidateDigest（sha256:<64hex>）")
 	}
 	return cmd
 }
 
-func runCandidateSolve(ctx context.Context, deps *deps, _ *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, line uv.LineFunc) (sessionSuccess, error) {
+func runCandidateSolve(ctx context.Context, deps *deps, _ *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, logger workspaceLogger) (sessionSuccess, error) {
 	if err := emitM5Progress(emitter, protocol.StageCandidateSolve, protocol.ProgressRunning, "正在按源隔离执行联合求解"); err != nil {
 		return sessionSuccess{}, err
 	}
 	res, err := svc.SolveCandidate(ctx, uv.CandidateSolveRequest{
 		OperationID:  opID,
 		MirrorPolicy: deps.global.mirrorPolicy,
-		Line:         line,
+		Line:         uvLogLine(logger),
+		Progress:     relayProgress(emitter, protocol.StageCandidateSolve, "正在下载受管 Python"),
+		RelayLog:     relayLog(logger),
 		Attempt: func(_ context.Context, source uv.SolverSource, index, total int) error {
 			cur, tot := int64(index), int64(total)
 			return emitter.EmitProgress(protocol.ProgressEvent{Stage: protocol.StageCandidateSolve, Status: protocol.ProgressRunning, Current: &cur, Total: &tot, Source: source.Key, Message: fmt.Sprintf("正在使用包索引源 %s 执行联合求解", source.Key)})
@@ -120,11 +131,15 @@ func runCandidateSolve(ctx context.Context, deps *deps, _ *cobra.Command, emitte
 	}, nil
 }
 
-func runCandidatePrepare(ctx context.Context, deps *deps, _ *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, line uv.LineFunc) (sessionSuccess, error) {
+func runCandidatePrepare(ctx context.Context, deps *deps, _ *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, logger workspaceLogger) (sessionSuccess, error) {
 	if err := emitM5Progress(emitter, protocol.StageCandidatePrepare, protocol.ProgressRunning, "正在按原生锁准备独立候选环境"); err != nil {
 		return sessionSuccess{}, err
 	}
-	res, err := svc.PrepareCandidate(ctx, uv.CandidatePrepareRequest{OperationID: opID, MirrorPolicy: deps.global.mirrorPolicy, Line: line})
+	res, err := svc.PrepareCandidate(ctx, uv.CandidatePrepareRequest{
+		OperationID: opID, MirrorPolicy: deps.global.mirrorPolicy, Line: uvLogLine(logger),
+		Progress: relayProgress(emitter, protocol.StageCandidatePrepare, "正在下载候选环境依赖"),
+		RelayLog: relayLog(logger),
+	})
 	if err != nil {
 		return sessionSuccess{}, err
 	}
@@ -143,14 +158,23 @@ func runCandidatePrepare(ctx context.Context, deps *deps, _ *cobra.Command, emit
 	}, nil
 }
 
-func runCandidateVerify(ctx context.Context, deps *deps, cmd *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, line uv.LineFunc) (sessionSuccess, error) {
+func runCandidateVerify(ctx context.Context, deps *deps, cmd *cobra.Command, emitter *protocol.Emitter, svc candidateEnvironmentService, opID string, logger workspaceLogger) (sessionSuccess, error) {
 	expectedDigest, _ := cmd.Flags().GetString("expected-digest")
+	lockOnly, _ := cmd.Flags().GetBool("lock-only")
+	if lockOnly && expectedDigest != "" {
+		return sessionSuccess{}, &commandError{code: protocol.CodeInvalidArgument, stage: protocol.StageCandidateVerify, message: "仅核验锁时不可指定环境摘要"}
+	}
 	if err := emitM5Progress(emitter, protocol.StageCandidateVerify, protocol.ProgressRunning, "正在核验独立候选环境完整性"); err != nil {
 		return sessionSuccess{}, err
 	}
-	res, err := svc.VerifyCandidate(ctx, uv.CandidateVerifyRequest{OperationID: opID, ExpectedDigest: expectedDigest, Offline: deps.global.mirrorPolicy.Offline(), Line: line})
+	res, err := svc.VerifyCandidate(ctx, uv.CandidateVerifyRequest{OperationID: opID, LockOnly: lockOnly, ExpectedDigest: expectedDigest, Offline: deps.global.mirrorPolicy.Offline(), Line: uvLogLine(logger)})
 	if err != nil {
 		return sessionSuccess{}, err
+	}
+	if lockOnly {
+		return sessionSuccess{message: "候选原生锁核验通过", details: map[string]any{
+			"operationId": res.OperationID, "lockVerified": true, "lockSha256": res.LockSHA256, "wheels": res.Wheels,
+		}}, nil
 	}
 	if err := emitM5Progress(emitter, protocol.StageCandidateVerify, protocol.ProgressSucceeded, "独立候选环境核验通过"); err != nil {
 		return sessionSuccess{}, err
@@ -168,14 +192,14 @@ func runCandidateVerify(ctx context.Context, deps *deps, cmd *cobra.Command, emi
 	}, nil
 }
 
-func acquireCandidateStagingLock(ctx context.Context, deps *deps) (func() error, error) {
+func acquireCandidateStagingLock(ctx context.Context, deps *deps, stage protocol.Stage) (func() error, error) {
 	locks, err := lock.NewSet(ctx, deps.global.layout)
 	if err != nil {
-		return nil, mapCandidateLockError(err)
+		return nil, mapCandidateLockError(err, stage)
 	}
 	acq, err := locks.AcquireStaging(ctx)
 	if err != nil {
-		return nil, errors.Join(mapCandidateLockError(err), locks.Close())
+		return nil, errors.Join(mapCandidateLockError(err, stage), locks.Close())
 	}
 	lease := acq.Lease()
 	return func() error {
@@ -188,7 +212,7 @@ func acquireCandidateStagingLock(ctx context.Context, deps *deps) (func() error,
 	}, nil
 }
 
-func mapCandidateLockError(err error) error {
+func mapCandidateLockError(err error, stage protocol.Stage) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
@@ -197,5 +221,5 @@ func mapCandidateLockError(err error) error {
 	if errors.As(err, &coded) && coded.Code() != "" {
 		code = coded.Code()
 	}
-	return &commandError{code: code, stage: protocol.StageCandidatePrepare, message: "无法获取候选准备暂存锁", details: map[string]any{}, cause: err}
+	return &commandError{code: code, stage: stage, message: "无法获取候选暂存锁", details: map[string]any{}, cause: err}
 }

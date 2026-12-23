@@ -17,14 +17,17 @@ func versionCommand(deps *deps) *cobra.Command {
 		Short: "显示 Runtime 与协议版本",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			candidateCaps := candidateCapabilities()
+			operationCaps := operationCapabilities()
+			capabilities := append(append([]string(nil), candidateCaps...), operationCaps...)
 			deps.exitCode = runOperationWithCapabilities(
 				deps.ctx,
 				deps,
 				commandPath(cmd),
 				protocol.StageRuntimeHandshake,
-				[]string{string(protocol.CapabilityCandidateSolveV1)},
+				capabilities,
 				func(ctx context.Context, emitter *protocol.Emitter) (sessionSuccess, error) {
-					return runVersion(ctx, deps.options.versionSource, emitter)
+					return runVersion(ctx, deps.options.versionSource, emitter, len(candidateCaps) > 0, len(operationCaps) > 0)
 				},
 			)
 			return nil
@@ -37,6 +40,8 @@ func runVersion(
 	ctx context.Context,
 	source versionSourceFunc,
 	emitter *protocol.Emitter,
+	candidateSolve bool,
+	operationHandoff bool,
 ) (sessionSuccess, error) {
 	info, err := source(ctx)
 	if err != nil {
@@ -76,7 +81,8 @@ func runVersion(
 			"goVersion":                 info.GoVersion,
 			"alphaBackend":              "dev",
 			"bootstrapEnvironmentReuse": true,
-			"candidateSolve":            true,
+			"candidateSolve":            candidateSolve,
+			"operationHandoff":          operationHandoff,
 		},
 	}, nil
 }

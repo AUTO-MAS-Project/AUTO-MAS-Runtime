@@ -2,8 +2,19 @@ package process
 
 import (
 	"errors"
+	"os"
+
 	"golang.org/x/sys/unix"
 )
+
+// probeSessionSignaling 在启动任何后代前证明 pidfd 可用，避免回退到无身份校验的裸 Kill。
+func probeSessionSignaling() error {
+	probeFD, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		return err
+	}
+	return unix.Close(probeFD)
+}
 
 // sessionSignalAPI 注入内核进程身份边界，测试可确定性复现 PID 校验期间的消亡。
 type sessionSignalAPI struct {

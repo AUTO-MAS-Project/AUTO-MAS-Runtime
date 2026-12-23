@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export GOTOOLCHAIN=go1.26.11 AUTO_MAS_TELEMETRY=disabled CGO_ENABLED=1
+export GOTOOLCHAIN=go1.26.12 AUTO_MAS_TELEMETRY=disabled CGO_ENABLED=1
 cd "$(git rev-parse --show-toplevel)"
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT

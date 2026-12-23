@@ -9,6 +9,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/gitrepo"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/logging"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/process"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
@@ -48,10 +49,21 @@ func (r productionRepository) Check(ctx context.Context) (RepositoryResult, erro
 type productionUV struct {
 	runner   *uv.UVRunner
 	expected string
+	layout   *config.Layout
 }
 
 func (r productionUV) Check(ctx context.Context, options uv.RunOptions) error {
+	if r.layout != nil && options.ProjectEnvDir == r.layout.VenvDir() {
+		if err := filesystem.ValidateManagedVenvPython(ctx, r.layout, r.layout.VenvPythonExecutable()); err != nil {
+			return managedVenvUnavailable(options.Stage, err)
+		}
+	}
 	return r.runner.CheckVersionWithOptions(ctx, r.expected, options)
+}
+
+func managedVenvUnavailable(stage protocol.Stage, err error) error {
+	return newError(protocol.CodeEnvironmentBroken, stage, "受管虚拟环境不可用，请重新准备发行版环境",
+		map[string]any{"field": "managed_venv", "reason": developmentPathReason(err)}, err)
 }
 
 func (r productionUV) Executable() string { return r.runner.Executable }

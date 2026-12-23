@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-git/go-billy/v5/osfs"
 	git "github.com/go-git/go-git/v5"
 	gitcfg "github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -58,6 +57,7 @@ var (
 
 // FetchRequest 固定一次 Git 获取操作的目标、镜像计划和目录所有者。
 type FetchRequest struct {
+	ReleaseCommit string
 	Plan          mirror.Plan
 	Target        Target
 	OperationID   string
@@ -87,7 +87,7 @@ type gitClient interface {
 		sourceURL string,
 		caBundle []byte,
 	) ([]*plumbing.Reference, error)
-	Clone(ctx context.Context, path string, options git.CloneOptions) error
+	Clone(ctx context.Context, access repositoryAccess, options git.CloneOptions) error
 }
 
 type treeRemover interface {
@@ -141,7 +141,7 @@ type fetcherDependencies struct {
 	caBundle       []byte
 	cleanupContext cleanupContextFactory
 	newTicker      tickerFactory
-	bindRevision   func(context.Context, string, Revision) error
+	bindRevision   func(context.Context, repositoryAccess, Revision) error
 }
 
 // Fetcher 获取并验证一个固定目标分支，不负责激活仓库目录。
@@ -156,7 +156,7 @@ type Fetcher struct {
 	caBundle       []byte
 	cleanupContext cleanupContextFactory
 	newTicker      tickerFactory
-	bindRevision   func(context.Context, string, Revision) error
+	bindRevision   func(context.Context, repositoryAccess, Revision) error
 }
 
 // NewFetcher 创建使用 go-git 传输和真实静态校验器的仓库获取器。
@@ -470,7 +470,8 @@ func (f *Fetcher) fetchAttempt(
 	defer cancelClone()
 	heartbeat := newCloneHeartbeat(f.emitProgress, f.newTicker, cloneHeartbeatInterval, cancelClone)
 	heartbeat.start()
-	cloneErr := f.git.Clone(cloneCtx, repositoryPath, git.CloneOptions{
+	access := repositoryAccess{path: repositoryPath, lease: lease, pinned: request.ReleaseCommit}
+	cloneErr := f.git.Clone(cloneCtx, access, git.CloneOptions{
 		URL:               attempt.Source.BaseURL(),
 		RemoteName:        "origin",
 		ReferenceName:     plumbing.NewBranchReferenceName(request.Target.Branch()),
@@ -552,6 +553,7 @@ func (f *Fetcher) fetchAttempt(
 
 	reportFetchStage(request, protocol.StageWorkspaceVerify)
 	verification, verifyErr := f.verifier.Verify(ctx, VerificationRequest{
+		lease:          lease,
 		RepositoryPath: repositoryPath,
 		Target:         request.Target,
 		Source:         attempt.Source,
@@ -615,7 +617,7 @@ func (f *Fetcher) fetchAttempt(
 			lease,
 		)
 	}
-	if err := f.bindRevision(ctx, repositoryPath, verification); err != nil {
+	if err := f.bindRevision(ctx, access, verification); err != nil {
 		return f.finishFailedAttempt(ctx, request, repositoryPath, mirror.OutcomeTargetFailure,
 			failureRepositoryInvalid, invalidRepositoryError("version_mismatch", err), true, lease)
 	}
@@ -835,10 +837,14 @@ func (f *Fetcher) cleanupTemporary(
 		return ErrInvalidFetcher
 	}
 	defer cancel()
-	result, err := f.remover.RemoveTree(cleanupCtx, filesystem.DeleteRequest{
+	return removeTemporaryCheckout(cleanupCtx, f.remover, repositoryPath, request.OperationID, expectedIdentity)
+}
+
+func removeTemporaryCheckout(ctx context.Context, remover treeRemover, repositoryPath, id string, expectedIdentity *filesystem.DirectoryIdentity) error {
+	result, err := remover.RemoveTree(ctx, filesystem.DeleteRequest{
 		Kind:             filesystem.DeleteRepositoryUpdate,
 		Target:           repositoryPath,
-		OperationID:      request.OperationID,
+		OperationID:      id,
 		Reason:           cloneCleanupReason,
 		ExpectedIdentity: expectedIdentity,
 	})
@@ -1243,23 +1249,35 @@ func (goGitClient) ListReferences(
 
 func (c goGitClient) Clone(
 	ctx context.Context,
-	path string,
+	access repositoryAccess,
 	options git.CloneOptions,
-) error {
+) (returnErr error) {
 	if !c.policy.valid() || !options.NoCheckout {
 		return errInvalidCheckoutPolicy
 	}
-	worktree := osfs.New(path)
-	gitDirectory, err := worktree.Chroot(git.GitDirName)
+	files, err := openGitFiles(ctx, access)
 	if err != nil {
-		return fmt.Errorf("create git directory: %w", err)
+		return fmt.Errorf("open git filesystem: %w", err)
 	}
-	diskStore := gitfilesystem.NewStorage(gitDirectory, gitcache.NewObjectLRUDefault())
+	defer func() { returnErr = errors.Join(returnErr, files.close()) }()
+	diskStore := gitfilesystem.NewStorage(files.metadata, gitcache.NewObjectLRUDefault())
 	store := cloneStorage{
 		Storer: diskStore,
 		init:   diskStore.Init,
 	}
-	repository, err := git.CloneContext(ctx, store, worktree, &options)
+	var repository *git.Repository
+	if access.pinned == "" {
+		repository, err = git.CloneContext(ctx, store, files.worktree, &options)
+	} else {
+		// 发行分支可继续前移。只取安装收据指定的对象，保留 release 分支和浅克隆形态。
+		if !validCommit(access.pinned) {
+			return ErrInvalidVersion
+		}
+		repository, err = git.Init(store, files.worktree)
+		if err == nil {
+			err = fetchReleaseCommit(ctx, repository, options, access.pinned)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -1293,6 +1311,25 @@ func (c goGitClient) Clone(
 		return fmt.Errorf("sparse checkout repository: %w", err)
 	}
 	return ctx.Err()
+}
+
+func fetchReleaseCommit(ctx context.Context, repo *git.Repository, opts git.CloneOptions, sha string) error {
+	remote, err := repo.CreateRemote(&gitcfg.RemoteConfig{Name: opts.RemoteName, URLs: []string{opts.URL}})
+	if err != nil {
+		return err
+	}
+	err = remote.FetchContext(ctx, &git.FetchOptions{Depth: 1, Tags: git.NoTags, Progress: opts.Progress, CABundle: opts.CABundle, RefSpecs: []gitcfg.RefSpec{gitcfg.RefSpec(sha + ":" + opts.ReferenceName.String())}})
+	if err != nil {
+		return err
+	}
+	if err = repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, opts.ReferenceName)); err != nil {
+		return err
+	}
+	head, err := repo.Head()
+	if err != nil || head.Hash().String() != sha {
+		return errors.New("release commit not fetched")
+	}
+	return nil
 }
 
 var _ gitClient = goGitClient{}

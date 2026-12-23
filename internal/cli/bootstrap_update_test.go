@@ -210,6 +210,7 @@ func testBootstrapDependencyReadiness(t *testing.T, option string) {
 		offline         bool
 		wantSync        bool
 		wantCode        protocol.Code
+		wantBroken      bool
 		pythonErr       error
 		postErr         error
 		postOutputFault bool
@@ -217,6 +218,11 @@ func testBootstrapDependencyReadiness(t *testing.T, option string) {
 		{name: "healthy", result: uv.DependenciesResult{LockfileChecked: true, Synchronized: true}},
 		{name: "healthy offline", result: uv.DependenciesResult{LockfileChecked: true, Synchronized: true}, offline: true},
 		{name: "base interpreter missing", err: interpreterMissing, wantSync: true},
+		{name: "wrong architecture invalidates ready state", err: &commandError{
+			code: protocol.CodeDependencySyncFailed, stage: protocol.StageDependenciesCheck,
+			details: map[string]any{"failureKind": "venv_interpreter_unavailable"},
+			cause:   filesystem.ErrExecutableArchitecture,
+		}, wantCode: protocol.CodeDependencySyncFailed, wantBroken: true},
 		{name: "packages missing", err: unsynchronized, wantSync: true},
 		{name: "packages missing offline", err: unsynchronized, offline: true, wantSync: true},
 		{name: "repair leaves interpreter broken", err: interpreterMissing, postErr: interpreterMissing, wantSync: true, wantCode: protocol.CodeDependencySyncFailed},
@@ -328,8 +334,18 @@ func testBootstrapDependencyReadiness(t *testing.T, option string) {
 			if got := base.syncCalls > 0; got != test.wantSync {
 				t.Fatalf("sync calls=%d, want sync=%t", base.syncCalls, test.wantSync)
 			}
-			if !test.wantSync && (base.pythonPrepareCalls != 0 || len(store.writes) != 0) {
+			if !test.wantSync && !test.wantBroken && (base.pythonPrepareCalls != 0 || len(store.writes) != 0) {
 				t.Fatalf("python calls=%d, state writes=%v, want no preparation", base.pythonPrepareCalls, store.writes)
+			}
+			if test.wantBroken {
+				if base.pythonPrepareCalls != 0 || len(store.writes) != 1 {
+					t.Fatalf("python prepare calls=%d, state writes=%v, want only one broken state write", base.pythonPrepareCalls, store.writes)
+				}
+				saved := store.writes[0]
+				if saved.Status != protocol.StateEnvironmentBroken || saved.LastSuccessful.Commit != commit ||
+					saved.Broken == nil || saved.Broken.Stage != protocol.StageDependenciesCheck || saved.Broken.PythonVersion != "3.12.10" {
+					t.Fatalf("saved state = %+v, want broken dependencies.check and previous revision", saved)
+				}
 			}
 			if test.wantSync {
 				wantStatus := protocol.StateReadyToStart

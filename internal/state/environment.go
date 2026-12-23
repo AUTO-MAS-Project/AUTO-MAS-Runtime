@@ -1,12 +1,29 @@
 package state
 
 import (
+	"context"
+	"errors"
 	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
+
+// PublishActivatedRevision binds the existing supervisor preflight to the environment
+// and source pair verified by operation swap or recover. The caller holds mutation.
+func PublishActivatedRevision(ctx context.Context, layout *config.Layout, productVersion, commit string) (err error) {
+	s, err := NewStore(ctx, layout)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	value, err := s.NewReadyEnvironment(productVersion, commit)
+	if err != nil {
+		return err
+	}
+	return s.WriteEnvironment(ctx, value)
+}
 
 // Revision 标识一个已验证的产品版本和 Git Commit。
 type Revision struct {

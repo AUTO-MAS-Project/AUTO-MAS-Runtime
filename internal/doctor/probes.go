@@ -28,9 +28,10 @@ const probeUVBudget = probeUVTimeout
 // ProductionProbes 返回生产环境探测实现。
 func ProductionProbes() Probes {
 	return Probes{
-		UVVersion:  probeUVVersion,
-		DiskFree:   probeDiskFree,
-		FileSystem: filesystem.FileSystemName,
+		UVVersion:       probeUVVersion,
+		DiskFree:        probeDiskFree,
+		FileSystem:      filesystem.FileSystemName,
+		VenvInterpreter: filesystem.ValidateManagedVenvPython,
 	}
 }
 
@@ -40,8 +41,9 @@ func ProductionProbesForLayout(layout *config.Layout) Probes {
 		UVVersionWithLayout: func(ctx context.Context, _ *config.Layout, exePath string) (string, error) {
 			return probeUVVersionWithLayout(ctx, layout, exePath, probeUVTimeout)
 		},
-		DiskFree:   probeDiskFree,
-		FileSystem: filesystem.FileSystemName,
+		DiskFree:        probeDiskFree,
+		FileSystem:      filesystem.FileSystemName,
+		VenvInterpreter: filesystem.ValidateManagedVenvPython,
 	}
 	if runtime.GOOS != "windows" {
 		probes.PythonExecutable = probeManagedPythonExecutable
@@ -73,6 +75,9 @@ func probeUVVersionWithLayout(
 ) (string, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if err := validateProbeExecutable(probeCtx, exePath); err != nil {
+		return "", err
+	}
 	base := filepath.Dir(exePath)
 	projectDir := base
 	pythonInstallDir := filepath.Join(base, "python")
@@ -117,6 +122,9 @@ func probeManagedPythonExecutable(ctx context.Context, layout *config.Layout) (s
 	if err != nil {
 		return "", err
 	}
+	if err := validateProbeExecutable(ctx, executable); err != nil {
+		return "", err
+	}
 	runner, err := uv.NewRunner(uv.RunnerConfig{Executable: executable, ProjectDir: layout.AppRoot(), PythonInstallDir: layout.PythonDir(), ProjectEnvDir: layout.VenvDir(), CacheDir: layout.UVCacheDir()})
 	if err != nil {
 		return "", err
@@ -132,4 +140,11 @@ func probeManagedPythonExecutable(ctx context.Context, layout *config.Layout) (s
 		return "", errors.New("managed python path is invalid")
 	}
 	return filepath.Clean(path), nil
+}
+
+func validateProbeExecutable(ctx context.Context, executable string) error {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	return filesystem.ValidateDarwinExecutable(ctx, executable)
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -229,3 +230,13 @@ func (l *Layout) RuntimeLogSegmentFile(command string, localDate time.Time, sequ
 	}
 	return strings.TrimSuffix(path, ".log") + fmt.Sprintf(".%03d.log", sequence), nil
 }
+
+// SolveCacheDir 用索引地址摘要隔离不同源，同一源可以复用 uv 的元数据缓存。
+func (l *Layout) SolveCacheDir(source string) string {
+	return filepath.Join(l.RuntimeCacheDir(), "uv-solve", fmt.Sprintf("%x", sha256.Sum256([]byte(source))))
+}
+
+func (l *Layout) OperationLockFile() string {
+	return filepath.Join(l.OperationsDir(), "operation.lock")
+}
+func (l *Layout) ActiveOperationFile() string { return filepath.Join(l.OperationsDir(), "active.json") }

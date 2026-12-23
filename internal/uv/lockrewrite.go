@@ -49,3 +49,25 @@ func rewriteLockfile(lock string, rewrite mirror.PackageIndexRewrite) lockRewrit
 		Artifacts: strings.Count(lock, officialArtifactPrefix),
 	}
 }
+
+// managedLockCopy 将内置镜像的临时锁还原为中继识别的前缀。只匹配目录中登记的索引，
+// 不信任外部传入的镜像名称，不改写原生锁或来源证据。
+func managedLockCopy(raw []byte, index string) ([]byte, bool) {
+	index = strings.TrimRight(index, "/")
+	if index == officialIndexPrefix {
+		return raw, true
+	}
+	catalog, err := mirror.DefaultCatalog()
+	if err != nil {
+		return raw, false
+	}
+	for _, source := range catalog.Sources(mirror.KindPackageIndex) {
+		rw, ok := source.PackageIndexRewrite()
+		if !ok || index != rw.SimpleBase() || rw.PackagesBase() == "" {
+			continue
+		}
+		replace := strings.NewReplacer(`"`+rw.PackagesBase(), `"`+officialArtifactPrefix, `"`+rw.SimpleBase()+`"`, `"`+officialIndexPrefix+`"`, `"`+rw.SimpleBase()+`/"`, `"`+officialIndexPrefix+`/"`)
+		return []byte(replace.Replace(string(raw))), true
+	}
+	return raw, false
+}

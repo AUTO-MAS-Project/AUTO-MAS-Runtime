@@ -21,7 +21,7 @@ var (
 	ErrStateFileTooLarge          = errors.New("state file exceeds size limit")
 	ErrStateRecoveryRequired      = errors.New("state file recovery is required")
 	ErrPOSIXUnlinkUnsupported     = errors.New("filesystem POSIX unlink is unsupported")
-	ErrUnsupportedCaseSensitivity = errors.New("filesystem case-sensitive directory is unsupported")
+	ErrUnsupportedCaseSensitivity = errors.New("filesystem requires a case-insensitive directory")
 )
 
 // Error 携带可映射到协议层的文件系统错误码。
@@ -114,7 +114,7 @@ func (k DeleteKind) String() string { return string(k) }
 
 func (k DeleteKind) Valid() bool {
 	switch k {
-	case DeleteUVCache,
+	case DeleteHandoff, DeleteOperationRestore, DeleteUVCache,
 		DeleteUVVersion,
 		DeleteManagedVenv,
 		DeleteManagedPython,
@@ -140,6 +140,8 @@ type DeleteRequest struct {
 	OperationID string
 	Version     string
 	Reason      string
+	// RestoreDataRoot 仅用于授权还原操作在数据根下创建的临时目录。
+	RestoreDataRoot string
 	// ExpectedIdentity 可选地约束删除目标必须仍是分类时的同一目录叶子。
 	ExpectedIdentity *DirectoryIdentity
 }

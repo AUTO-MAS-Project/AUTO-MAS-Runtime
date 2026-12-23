@@ -109,10 +109,10 @@ func TestManaged_WorkingDirOverridesProjectDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := readTestRecord(t, recordPath)
-	if got, want := record["cwd"], filepath.Clean(workingDir); got != want {
+	if got, want := record["cwd"], normalizedTestWorkingDir(workingDir); got != want {
 		t.Fatalf("child cwd = %q, want %q", got, want)
 	}
-	if got := record["cwd"]; got == filepath.Clean(runner.ProjectDir) {
+	if got := record["cwd"]; got == normalizedTestWorkingDir(runner.ProjectDir) {
 		t.Fatalf("child cwd = %q, want a directory other than the project dir", got)
 	}
 }
@@ -148,7 +148,7 @@ func TestManaged_WorkingDirDefaultsToProjectDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := readTestRecord(t, recordPath)
-	if got, want := record["cwd"], filepath.Clean(projectDir); got != want {
+	if got, want := record["cwd"], normalizedTestWorkingDir(projectDir); got != want {
 		t.Fatalf("child cwd = %q, want %q", got, want)
 	}
 }
@@ -690,6 +690,81 @@ func TestManaged_RejectsInvalidSupervisedPort(t *testing.T) {
 			managed, err := runner.StartManaged(t.Context(), []string{"run"}, ManagedOptions{
 				RunOptions: RunOptions{Stage: protocol.StageBackendSpawn},
 				Port:       port,
+			}, nil)
+			if managed != nil || err == nil {
+				t.Fatalf("StartManaged() = %#v, %v, want validation error", managed, err)
+			}
+		})
+	}
+}
+
+func TestManaged_InjectsLaunchContext(t *testing.T) {
+	runner := newTestRunner(t)
+	recordPath := filepath.Join(t.TempDir(), "managed-launch-context-record.txt")
+	managed, err := runner.StartManaged(t.Context(), []string{"-test.run=^TestFakeUVProcess$"}, ManagedOptions{
+		RunOptions: RunOptions{Stage: protocol.StageBackendSpawn, Environment: map[string]string{
+			"FAKE_UV_RECORD":        recordPath,
+			"auto_mas_start_reason": "restart",
+		}},
+		LaunchContext: &SupervisionLaunchContext{
+			OperationID:     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+			StartReason:     "update_restart",
+			TimedResumeFrom: "2026-12-09T10:00:00Z",
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartManaged() error = %v", err)
+	}
+	waitManagedProcess(t, managed)
+	record := readTestRecord(t, recordPath)
+	want := map[string]string{
+		autoMASOperationID:     "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+		autoMASStartReason:     "update_restart",
+		autoMASTimedResumeFrom: "2026-12-09T10:00:00Z",
+	}
+	for key, value := range want {
+		if record[key] != value {
+			t.Errorf("environment[%q] = %q, want %q", key, record[key], value)
+		}
+	}
+}
+
+// 普通启动没有跨进程交接操作号：不注入 AUTO_MAS_OPERATION_ID，宿主残留的同名变量也不继承，
+// 否则后端会把它当成受管操作接管期。
+func TestManaged_OmitsOperationIDWithoutHandoff(t *testing.T) {
+	runner := newTestRunner(t)
+	recordPath := filepath.Join(t.TempDir(), "managed-no-operation-record.txt")
+	managed, err := runner.StartManaged(t.Context(), []string{"-test.run=^TestFakeUVProcess$"}, ManagedOptions{
+		RunOptions: RunOptions{Stage: protocol.StageBackendSpawn, Environment: map[string]string{
+			"FAKE_UV_RECORD":   recordPath,
+			autoMASOperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+		}},
+		LaunchContext: &SupervisionLaunchContext{StartReason: "normal"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartManaged() error = %v", err)
+	}
+	waitManagedProcess(t, managed)
+	record := readTestRecord(t, recordPath)
+	if value, ok := record[autoMASOperationID]; ok {
+		t.Fatalf("environment[%q] = %q, want absent", autoMASOperationID, value)
+	}
+	if record[autoMASStartReason] != "normal" {
+		t.Fatalf("environment[%q] = %q, want normal", autoMASStartReason, record[autoMASStartReason])
+	}
+}
+
+func TestManaged_RejectsInvalidLaunchContext(t *testing.T) {
+	cases := []SupervisionLaunchContext{
+		{OperationID: "bad", StartReason: "normal"},
+		{OperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", StartReason: "unknown"},
+		{OperationID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", StartReason: "normal", TimedResumeFrom: "yesterday"},
+	}
+	for _, launch := range cases {
+		t.Run(launch.StartReason, func(t *testing.T) {
+			runner := newTestRunner(t)
+			managed, err := runner.StartManaged(t.Context(), []string{"run"}, ManagedOptions{
+				RunOptions: RunOptions{Stage: protocol.StageBackendSpawn}, LaunchContext: &launch,
 			}, nil)
 			if managed != nil || err == nil {
 				t.Fatalf("StartManaged() = %#v, %v, want validation error", managed, err)

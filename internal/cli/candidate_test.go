@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol/contracttest"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
@@ -73,7 +75,15 @@ func (f *fakeCandidateEnvironment) VerifyCandidate(ctx context.Context, req uv.C
 	return f.verifyFn(ctx, req)
 }
 
+func requireCandidateTestPlatform(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("candidate commands require Windows or Linux")
+	}
+}
+
 func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	t.Parallel()
 
 	const opID = "01K9T7C000A1B2C3D4E5F6G7H8"
@@ -84,6 +94,12 @@ func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
 	fake := &fakeCandidateEnvironment{
 		uvReady: true,
 		solveFn: func(ctx context.Context, req uv.CandidateSolveRequest) (uv.CandidateSolveResult, error) {
+			if req.Progress == nil || req.RelayLog == nil {
+				return uv.CandidateSolveResult{}, errors.New("missing solve relay callbacks")
+			}
+			if err := req.Progress(relay.Progress{Item: "python.tar.gz", Source: "aliyun", Received: 20, Total: 100}); err != nil {
+				return uv.CandidateSolveResult{}, err
+			}
 			if req.Attempt != nil {
 				_ = req.Attempt(ctx, uv.SolverSource{Key: "pypi", SimpleURL: "https://pypi.org/simple"}, 1, 1)
 			}
@@ -101,6 +117,12 @@ func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
 			}, nil
 		},
 		prepareFn: func(_ context.Context, req uv.CandidatePrepareRequest) (uv.CandidatePrepareResult, error) {
+			if req.Progress == nil || req.RelayLog == nil {
+				return uv.CandidatePrepareResult{}, errors.New("missing relay callbacks")
+			}
+			if err := req.Progress(relay.Progress{Item: "test.whl", Source: "aliyun", Received: 20, Total: 100}); err != nil {
+				return uv.CandidatePrepareResult{}, err
+			}
 			return uv.CandidatePrepareResult{
 				OperationID:        req.OperationID,
 				VenvDir:            "runtime/candidates/" + opID + "/venv",
@@ -179,6 +201,21 @@ func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
 		if !foundCap {
 			t.Fatalf("%s hello.capabilities = %v, want %s", tc.name, caps, protocol.CapabilityCandidateSolveV1)
 		}
+		if tc.wantStage != "candidate.verify" {
+			item := "test.whl"
+			if tc.wantStage == "candidate.solve" {
+				item = "python.tar.gz"
+			}
+			found := false
+			for _, event := range events {
+				if eventString(event, "stage") == tc.wantStage && eventString(event, "item") == item && event.object["current"] == float64(20) && eventString(event, "source") == "aliyun" {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("missing candidate download progress: %s", stdout.String())
+			}
+		}
 		last := events[len(events)-1]
 		if got := eventString(last, "stage"); got != tc.wantStage {
 			t.Errorf("%s result.stage = %q, want %q", tc.name, got, tc.wantStage)
@@ -189,7 +226,37 @@ func TestCandidateCommands_NDJSONContractAndCapabilities(t *testing.T) {
 	}
 }
 
+func TestCandidateSolve_StagingBusy(t *testing.T) {
+	requireCandidateTestPlatform(t)
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks, err := lock.NewSet(t.Context(), layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locks.Close()
+	pending, err := locks.AcquireStaging(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pending.Lease().Close()
+	var stdout, stderr strings.Builder
+	code := Execute(t.Context(), []string{"--app-root", root, "--output", "ndjson", "candidate", "solve", "--operation-id", "01K9T7C000A1B2C3D4E5F6G7H8"},
+		IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr}, WithCWD(root), WithEnvironmentFactory(func(*config.Layout) (environmentService, error) {
+			return nil, errors.New("solve entered while staging is busy")
+		}))
+	events := parseNDJSON(t, stdout.String())
+	last := events[len(events)-1]
+	if code == 0 || eventString(last, "stage") != "candidate.solve" || !strings.Contains(stdout.String(), string(protocol.CodeMutationInProgress)) {
+		t.Fatalf("expected solve staging conflict, got %d: %s", code, stdout.String())
+	}
+}
+
 func TestCandidateCommands_InvalidOperationIDRejected(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	t.Parallel()
 
 	appRoot := t.TempDir()
@@ -211,6 +278,7 @@ func TestCandidateCommands_InvalidOperationIDRejected(t *testing.T) {
 }
 
 func TestCandidateCommands_UnsolvableMapsExitCodeAndNonRetryable(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	t.Parallel()
 
 	const opID = "01K9T7N000A1B2C3D4E5F6G7H8"
@@ -250,14 +318,17 @@ func TestCandidateCommands_UnsolvableMapsExitCodeAndNonRetryable(t *testing.T) {
 }
 
 func TestCandidateSolveContract(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	contracttest.Register(t, "candidate solve", candidateContractRunner("candidate solve", "solve"))
 }
 
 func TestCandidatePrepareContract(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	contracttest.Register(t, "candidate prepare", candidateContractRunner("candidate prepare", "prepare"))
 }
 
 func TestCandidateVerifyContract(t *testing.T) {
+	requireCandidateTestPlatform(t)
 	contracttest.Register(t, "candidate verify", candidateContractRunner("candidate verify", "verify"))
 }
 

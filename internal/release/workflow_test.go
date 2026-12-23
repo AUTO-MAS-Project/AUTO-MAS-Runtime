@@ -88,8 +88,8 @@ func TestReleaseWorkflow_ArtifactHandoffContract(t *testing.T) {
 		},
 		{
 			name: "Download release assets", end: "      - name: Verify signed release assets before publication",
-			required:  []string{downloadAction, "name: runtime-release-assets", "path: release-assets"},
-			forbidden: []string{"github-token:", "repository:", "run-id:", "artifact-ids:", "pattern:"},
+			required:  []string{downloadAction, "pattern: runtime-release-assets*", "merge-multiple: true", "path: release-assets"},
+			forbidden: []string{"github-token:", "repository:", "run-id:", "artifact-ids:"},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -73,7 +73,7 @@ func (k RenameKind) String() string { return string(k) }
 
 func (k RenameKind) Valid() bool {
 	switch k {
-	case RenameRepositoryToRetired,
+	case RenameHandoff, RenameRepositoryToRetired,
 		RenameUpdateToRepository,
 		RenameRepositoryRollback,
 		RenameUVStagingToVersion:

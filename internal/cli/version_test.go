@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -43,13 +44,21 @@ func TestVersionCommand_NDJSONDetails(t *testing.T) {
 	events := parseNDJSON(t, result.stdout)
 	caps, _ := events[0].object["capabilities"].([]any)
 	foundCandidateCap := false
+	foundOperationCap := false
 	for _, item := range caps {
-		if item == string(protocol.CapabilityCandidateSolveV1) {
+		switch item {
+		case string(protocol.CapabilityCandidateSolveV1):
 			foundCandidateCap = true
+		case string(protocol.CapabilityOperationHandoff):
+			foundOperationCap = true
 		}
 	}
-	if !foundCandidateCap {
-		t.Errorf("hello capabilities = %v, want %s", caps, protocol.CapabilityCandidateSolveV1)
+	wantCandidate := runtime.GOOS == "windows" || runtime.GOOS == "linux"
+	if foundCandidateCap != wantCandidate {
+		t.Errorf("hello capabilities = %v, want %s present = %v", caps, protocol.CapabilityCandidateSolveV1, wantCandidate)
+	}
+	if foundOperationCap != wantCandidate {
+		t.Errorf("hello capabilities = %v, want %s present = %v", caps, protocol.CapabilityOperationHandoff, wantCandidate)
 	}
 	last := events[len(events)-1]
 	if eventType(last) != string(protocol.TypeResult) {
@@ -71,8 +80,11 @@ func TestVersionCommand_NDJSONDetails(t *testing.T) {
 	if got := details["bootstrapEnvironmentReuse"]; got != true {
 		t.Errorf("details.bootstrapEnvironmentReuse = %v, want true", got)
 	}
-	if got := details["candidateSolve"]; got != true {
-		t.Errorf("details.candidateSolve = %v, want true", got)
+	if got := details["candidateSolve"]; got != wantCandidate {
+		t.Errorf("details.candidateSolve = %v, want %v", got, wantCandidate)
+	}
+	if got := details["operationHandoff"]; got != wantCandidate {
+		t.Errorf("details.operationHandoff = %v, want %v", got, wantCandidate)
 	}
 	if got := details["protocolVersion"]; got != float64(protocol.Version) {
 		t.Errorf("details.protocolVersion = %v, want %d", got, protocol.Version)

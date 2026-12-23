@@ -12,6 +12,7 @@ import (
 
 type identityAPI struct {
 	information func(windows.Handle, uint32, unsafe.Pointer, uintptr) error
+	caseFlags   func(windows.Handle) (uint32, error)
 	legacy      func(windows.Handle, *windows.ByHandleFileInformation) error
 	volume      func(windows.Handle) (string, uint32, error)
 }
@@ -19,6 +20,7 @@ type identityAPI struct {
 func newIdentityAPI() identityAPI {
 	return identityAPI{
 		information: getFileInformationWindows,
+		caseFlags:   directoryCaseFlagsWindows,
 		legacy:      windows.GetFileInformationByHandle,
 		volume:      volumeInformationWindows,
 	}
@@ -47,7 +49,11 @@ func volumeInformationWindows(handle windows.Handle) (string, uint32, error) {
 func isUnsupportedFileInformation(err error) bool {
 	return errors.Is(err, windows.ERROR_INVALID_PARAMETER) ||
 		errors.Is(err, windows.ERROR_NOT_SUPPORTED) ||
-		errors.Is(err, windows.ERROR_INVALID_FUNCTION)
+		errors.Is(err, windows.ERROR_INVALID_FUNCTION) ||
+		errors.Is(err, windows.STATUS_INVALID_PARAMETER) ||
+		errors.Is(err, windows.STATUS_NOT_SUPPORTED) ||
+		errors.Is(err, windows.STATUS_INVALID_DEVICE_REQUEST) ||
+		errors.Is(err, windows.STATUS_INVALID_INFO_CLASS)
 }
 
 func exFATVolumeWith(handle windows.Handle, queryErr error, api identityAPI) (uint32, error) {

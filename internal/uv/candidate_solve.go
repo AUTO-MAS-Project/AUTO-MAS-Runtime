@@ -16,16 +16,19 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 )
 
 // CandidateService 承接受管 uv 按源隔离联合求解、独立候选准备与只读核验（T15.2 / #2442）。
 // 仅读写 T01 冻结产物路径，绝不写 active.json 或修改现役 venv/repo。
 type CandidateService struct {
-	layout  *config.Layout
-	runner  Runner
-	remover TreeRemover
-	plan    mirror.PlanFunc
-	clock   func() time.Time
+	preparePython func(context.Context, PythonRequest) (PythonResult, error)
+	syncFrozen    func(context.Context, DependenciesRequest) (DependenciesResult, error)
+	layout        *config.Layout
+	runner        Runner
+	remover       TreeRemover
+	plan          mirror.PlanFunc
+	clock         func() time.Time
 }
 
 // NewCandidateService 创建候选求解与校验服务；plan 为 nil 时回退默认包索引目录顺序。
@@ -56,6 +59,8 @@ func NewCandidateService(
 
 // CandidateSolveRequest 描述一次按源隔离的联合求解请求。
 type CandidateSolveRequest struct {
+	Progress     func(relay.Progress) error
+	RelayLog     func(level, message string, fields map[string]any)
 	OperationID  string
 	MirrorPolicy mirror.Policy
 	Line         LineFunc
@@ -79,6 +84,8 @@ type CandidateSolveResult struct {
 
 // CandidatePrepareRequest 描述基于原生锁准备独立候选 venv 的请求。
 type CandidatePrepareRequest struct {
+	Progress     func(relay.Progress) error
+	RelayLog     func(level, message string, fields map[string]any)
 	OperationID  string
 	MirrorPolicy mirror.Policy
 	Line         LineFunc
@@ -112,9 +119,18 @@ func (s *CandidateService) Solve(
 	if err != nil {
 		return CandidateSolveResult{}, err
 	}
-	if input.StagedSourceDir != "" {
-		if err := verifyStagedSource(s.layout, input.StagedSourceDir, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
-			return CandidateSolveResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateSolve, "暂存源码提交或 SDK 与目标不一致", map[string]any{"operationId": request.OperationID}, err)
+	// 启动预检只持有目标提交和宿主元数据。允许规范候选路径尚未创建，
+	// 已暂存的源码照常核验；prepare 与 verify 始终要求实际提交和 SDK 匹配。
+	if staged := input.StagedSourceDir; staged != "" {
+		expected, err := s.layout.CandidateRepoDir(request.OperationID)
+		if err != nil {
+			return CandidateSolveResult{}, err
+		}
+		_, stageErr := os.Lstat(expected)
+		if staged != relativeToAppRoot(s.layout, expected) || !errors.Is(stageErr, os.ErrNotExist) {
+			if err := VerifyStagedSource(s.layout, staged, input.Target.TargetSourceCommit, input.Target.SDKVersion); err != nil {
+				return CandidateSolveResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateSolve, "暂存源码提交或 SDK 与目标不一致", map[string]any{"operationId": request.OperationID}, err)
+			}
 		}
 	}
 	sources, offline, err := s.resolveSources(ctx, input, request.MirrorPolicy, protocol.StageCandidateSolve)
@@ -176,18 +192,36 @@ func (s *CandidateService) Solve(
 			}
 		}
 
-		// 每源使用独立 attempt-NN/{project,cache,venv} 实现隔离，退出时由 defer 统一经受管 filesystem 清理。
+		// 项目与 venv 按次清理，缓存按索引地址隔离，不能用不可信的源名称拼接目录。
 		attemptDir := filepath.Join(stagingRoot, fmt.Sprintf("attempt-%02d", index+1))
 		attemptProjectDir := filepath.Join(attemptDir, "project")
-		attemptCacheDir := filepath.Join(attemptDir, "cache")
+		attemptCacheDir := s.layout.SolveCacheDir(strings.TrimRight(source.SimpleURL, "/"))
 		if err := writeSolveProject(attemptProjectDir, input, target); err != nil {
 			return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "无法构造候选求解项目", map[string]any{"operationId": request.OperationID}, err)
 		}
-		if err := os.MkdirAll(attemptCacheDir, 0o700); err != nil {
+		// 只在首个尝试前准备精确解释器。候选项目不依赖尚未下载的源码。
+		if index == 0 && s.preparePython != nil {
+			if _, err := s.preparePython(ctx, PythonRequest{
+				ProjectDir: attemptProjectDir, ProjectEnvDir: filepath.Join(attemptDir, "venv"),
+				Commit: input.Target.TargetSourceCommit, MirrorPolicy: request.MirrorPolicy,
+				Line: request.Line, Progress: request.Progress, RelayLog: request.RelayLog,
+			}); err != nil {
+				return CandidateSolveResult{}, candidatePythonError(err, request.OperationID, protocol.StageCandidateSolve)
+			}
+		}
+		cache, err := filesystem.EnsureManagedDirectory(ctx, s.layout, attemptCacheDir)
+		if err == nil {
+			err = cache.Close()
+		}
+		if err != nil {
 			return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "无法创建候选求解缓存目录", map[string]any{"operationId": request.OperationID}, err)
 		}
 
-		args := []string{"lock", "--project", attemptProjectDir, "--python", input.Target.PythonVersion}
+		args := []string{"lock", "--project", attemptProjectDir, "--python", input.Target.PythonVersion, "--no-python-downloads"}
+		// 只把受维护插件的预发布版纳入最高兼容版本比较，宿主和传递依赖仍用 uv 默认策略。
+		for _, pkg := range input.SDKPinnedPackages {
+			args = append(args, "--prerelease-package", normalizePackageName(pkg)+"=allow")
+		}
 		runOpts := RunOptions{
 			Stage:            protocol.StageCandidateSolve,
 			ProjectDir:       attemptProjectDir,
@@ -201,7 +235,6 @@ func (s *CandidateService) Solve(
 		if offline {
 			runOpts = withOfflineUV(runOpts)
 		} else {
-			args = append(args, "--refresh")
 			if strings.TrimSpace(source.SimpleURL) != "" {
 				args = append(args, "--default-index", strings.TrimSpace(source.SimpleURL))
 			}
@@ -229,7 +262,7 @@ func (s *CandidateService) Solve(
 			if !offline && source.SimpleURL != "" {
 				allowedSources = []SolverSource{source}
 			}
-			lockedWheels, verifyErr := verifyLockForInput(lockBytes, input, target, allowedSources)
+			lockedWheels, verifyErr := verifyLockForInput(lockBytes, input, target, allowedSources, protocol.StageCandidateSolve)
 			if verifyErr != nil {
 				attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: 0, QueryIncomplete: true, Status: "lock_rejected", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: verifyErr.Error()})
 				continue
@@ -296,7 +329,7 @@ func (s *CandidateService) Prepare(
 	if err := s.validateOp(ctx, request.OperationID, protocol.StageCandidatePrepare); err != nil {
 		return CandidatePrepareResult{}, err
 	}
-	plan, _, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidatePrepare, request.MirrorPolicy.Offline(), true)
+	plan, _, err := s.loadCandidateArtifacts(request.OperationID, protocol.StageCandidatePrepare, request.MirrorPolicy.Offline(), true, false)
 	if err != nil {
 		return CandidatePrepareResult{}, err
 	}
@@ -330,45 +363,89 @@ func (s *CandidateService) Prepare(
 	if err := writeSolveProject(prepareProjectDir, plan.input, plan.target); err != nil {
 		return CandidatePrepareResult{}, newError(protocol.CodeDependencySyncFailed, protocol.StageCandidatePrepare, "无法构造候选同步项目", map[string]any{"operationId": request.OperationID}, err)
 	}
-	if err := os.WriteFile(filepath.Join(prepareProjectDir, "uv.lock"), plan.lockBytes, 0o600); err != nil {
+	// prepare 可跨进程接管，在清理缓存或 Python 升版后也必须走受管安装链。
+	if s.preparePython != nil {
+		if _, err := s.preparePython(ctx, PythonRequest{
+			fromSolvedLock: true, ProjectDir: prepareProjectDir, ProjectEnvDir: candidateVenvDir,
+			Commit: plan.input.Target.TargetSourceCommit, MirrorPolicy: request.MirrorPolicy,
+			Line: request.Line, Progress: request.Progress, RelayLog: request.RelayLog,
+		}); err != nil {
+			return CandidatePrepareResult{}, candidatePythonError(err, request.OperationID, protocol.StageCandidatePrepare)
+		}
+	}
+	lockBytes, managed := managedLockCopy(plan.lockBytes, plan.selectedSource.SimpleURL)
+	if s.syncFrozen == nil || request.MirrorPolicy.Offline() {
+		lockBytes = plan.lockBytes
+	}
+	if err := os.WriteFile(filepath.Join(prepareProjectDir, "uv.lock"), lockBytes, 0o600); err != nil {
 		return CandidatePrepareResult{}, newError(protocol.CodeDependencySyncFailed, protocol.StageCandidatePrepare, "无法复制原生锁至暂存目录", map[string]any{"operationId": request.OperationID}, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(candidateVenvDir), 0o700); err != nil {
 		return CandidatePrepareResult{}, err
 	}
 
-	args := []string{"sync", "--project", prepareProjectDir, "--python", plan.input.Target.PythonVersion, "--frozen", "--no-default-groups", "--no-install-workspace"}
-	runOpts := RunOptions{
-		Stage:            protocol.StageCandidatePrepare,
-		ProjectDir:       prepareProjectDir,
-		ProjectEnvDir:    candidateVenvDir,
-		PythonInstallDir: s.layout.PythonDir(),
-		CacheDir:         s.layout.UVCacheDir(),
-		PythonVersion:    plan.input.Target.PythonVersion,
-		Commit:           plan.input.Target.TargetSourceCommit,
-		Line:             request.Line,
-	}
-	if request.MirrorPolicy.Offline() {
-		runOpts = withOfflineUV(runOpts)
-	} else if plan.selectedSource.SimpleURL != "" {
-		args = append(args, "--default-index", plan.selectedSource.SimpleURL)
-	}
-
-	uvRes, runErr := s.runner.Run(ctx, args, runOpts)
-	if runErr != nil || uvRes.ExitCode != 0 {
-		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
-			return CandidatePrepareResult{}, runErr
+	// 仅受管索引接入镜像中继。用户指定的第三方源不得被替换。
+	if s.syncFrozen != nil && managed && !request.MirrorPolicy.Offline() {
+		_, err := s.syncFrozen(ctx, DependenciesRequest{
+			ProjectDir: prepareProjectDir, ProjectEnvDir: candidateVenvDir, OperationID: request.OperationID,
+			PythonVersion: plan.input.Target.PythonVersion, Commit: plan.input.Target.TargetSourceCommit,
+			MirrorPolicy: request.MirrorPolicy, Line: request.Line, frozen: true,
+			Progress: request.Progress, RelayLog: request.RelayLog,
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return CandidatePrepareResult{}, err
+			}
+			// 冻结安装复用依赖同步的错误码和中继诊断，对外仍归属当前候选。
+			details := map[string]any{"operationId": request.OperationID, "source": plan.selectedSource.Key}
+			var failure *Error
+			if errors.As(err, &failure) {
+				candidate := *failure
+				candidate.stage = protocol.StageCandidatePrepare
+				candidate.details = mergeDetails(failure.details, details)
+				candidate.cause = err
+				return CandidatePrepareResult{}, &candidate
+			}
+			code := protocolErrorCode(err)
+			if code == "" {
+				code = protocol.CodeDependencySyncFailed
+			}
+			return CandidatePrepareResult{}, newError(code, protocol.StageCandidatePrepare, "独立候选环境安装失败，已保留当前可用环境", details, err)
 		}
-		code, msg := protocol.CodeDependencySyncFailed, "独立候选环境安装失败，已保留当前可用环境"
+	} else {
+		args := []string{"sync", "--project", prepareProjectDir, "--python", plan.input.Target.PythonVersion, "--frozen", "--no-default-groups", "--no-install-workspace", "--no-python-downloads"}
+		runOpts := RunOptions{
+			Stage:            protocol.StageCandidatePrepare,
+			ProjectDir:       prepareProjectDir,
+			ProjectEnvDir:    candidateVenvDir,
+			PythonInstallDir: s.layout.PythonDir(),
+			CacheDir:         s.layout.UVCacheDir(),
+			PythonVersion:    plan.input.Target.PythonVersion,
+			Commit:           plan.input.Target.TargetSourceCommit,
+			Line:             request.Line,
+		}
 		if request.MirrorPolicy.Offline() {
-			code, msg = protocol.CodeNetworkUnavailable, "离线缓存不足，独立候选环境准备失败"
+			runOpts = withOfflineUV(runOpts)
+		} else if plan.selectedSource.SimpleURL != "" {
+			args = append(args, "--default-index", plan.selectedSource.SimpleURL)
 		}
-		failure := newError(code, protocol.StageCandidatePrepare, msg, mergeDetails(uvFailureDetails(uvRes, "candidate_prepare_nonzero"), map[string]any{"operationId": request.OperationID, "source": plan.selectedSource.Key}), nonNilRunError(runErr))
-		failure.diagnostics = executionDiagnostics(uvRes, runErr, "candidate_prepare")
-		return CandidatePrepareResult{}, failure
-	}
 
-	candidateDigest, distCount, mismatches, err := s.verifyPreparedVenv(ctx, candidateVenvDir, plan, "", request.Line)
+		uvRes, runErr := s.runner.Run(ctx, args, runOpts)
+		if runErr != nil || uvRes.ExitCode != 0 {
+			if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+				return CandidatePrepareResult{}, runErr
+			}
+			code, msg := protocol.CodeDependencySyncFailed, "独立候选环境安装失败，已保留当前可用环境"
+			if request.MirrorPolicy.Offline() {
+				code, msg = protocol.CodeNetworkUnavailable, "离线缓存不足，独立候选环境准备失败"
+			}
+			failure := newError(code, protocol.StageCandidatePrepare, msg, mergeDetails(uvFailureDetails(uvRes, "candidate_prepare_nonzero"), map[string]any{"operationId": request.OperationID, "source": plan.selectedSource.Key}), nonNilRunError(runErr))
+			failure.diagnostics = executionDiagnostics(uvRes, runErr, "candidate_prepare")
+			return CandidatePrepareResult{}, failure
+		}
+
+	}
+	candidateDigest, distCount, mismatches, err := s.verifyPreparedVenv(ctx, candidateVenvDir, plan, "", request.Line, nil)
 	if err != nil {
 		return CandidatePrepareResult{}, err
 	}
@@ -376,6 +453,9 @@ func (s *CandidateService) Prepare(
 		return CandidatePrepareResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateVerify, "候选环境核验失败，已保留当前可用环境", map[string]any{"operationId": request.OperationID, "lockSha256": plan.lockSHA, "mismatchReasons": mismatches}, errors.New(strings.Join(mismatches, "; ")))
 	}
 
+	if err := os.WriteFile(filepath.Join(candidateVenvDir, ManagedPluginsMarker), nil, 0o600); err != nil {
+		return CandidatePrepareResult{}, err
+	}
 	succeeded = true
 	return CandidatePrepareResult{
 		OperationID:        request.OperationID,
@@ -539,6 +619,9 @@ func writeSolveProject(projectDir string, input SolverInput, target resolvedTarg
 	if err := os.MkdirAll(coreDir, 0o700); err != nil {
 		return err
 	}
+	if err := os.WriteFile(filepath.Join(projectDir, ".python-version"), []byte(target.pyVer.String()+"\n"), 0600); err != nil {
+		return err
+	}
 	requiresPython := fmt.Sprintf("==%d.%d.*", target.pyVer.Major, target.pyVer.Minor)
 
 	deps := append([]string{coreDistributionName}, input.Requirements...)
@@ -564,6 +647,12 @@ func writeSolveProject(projectDir string, input SolverInput, target resolvedTarg
 	fmt.Fprintf(&root, "[project]\nname = \"auto-mas\"\nversion = %s\nrequires-python = %s\n", strconv.Quote(strings.TrimSpace(input.Target.SDKVersion)), strconv.Quote(requiresPython))
 	writeTOMLStringArray(&root, "dependencies", deps)
 	root.WriteString("\n[tool.uv]\npackage = false\n")
+	// uv lock 默认会同时求解其他平台。与读取原生锁使用同一份目标平台标记，
+	// 不让其他系统或架构缺少的依赖阻断当前候选。
+	markers := targetMarkerEnvironment(target.pyVer, target.goos, target.goarch).values
+	writeTOMLStringArray(&root, "environments", []string{
+		fmt.Sprintf("sys_platform == '%s' and platform_machine == '%s'", markers["sys_platform"], markers["platform_machine"]),
+	})
 	if len(constraints) > 0 {
 		writeTOMLStringArray(&root, "constraint-dependencies", constraints)
 	}
@@ -618,4 +707,16 @@ func allowedSourcesForLock(selectedSource SolverSource, offline bool) []SolverSo
 		return nil
 	}
 	return []SolverSource{selectedSource}
+}
+
+// 解释器准备通过 M14 的原有镜像和中继。外层仍然上报候选编号及失败的命令阶段。
+func candidatePythonError(err error, id string, stage protocol.Stage) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var failure *Error
+	if errors.As(err, &failure) {
+		return newError(failure.Code(), stage, "受管 Python 准备失败", mergeDetails(failure.Details(), map[string]any{"operationId": id, "pythonStage": string(failure.Stage())}), err)
+	}
+	return newError(protocol.CodeUVExecFailed, stage, "受管 Python 准备失败", map[string]any{"operationId": id}, err)
 }

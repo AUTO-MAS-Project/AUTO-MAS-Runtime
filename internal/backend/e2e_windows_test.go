@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,6 +57,7 @@ type backendE2EConfig struct {
 	LeaveGrandchildOnCrash    bool               `json:"leaveGrandchildOnCrash,omitempty"`
 	LeaveGrandchildOnShutdown bool               `json:"leaveGrandchildOnShutdown,omitempty"`
 	Health                    []backendE2EHealth `json:"health,omitempty"`
+	CloseConflicts            int                `json:"closeConflicts,omitempty"`
 	CloseStatus               int                `json:"closeStatus,omitempty"`
 	CrashAfterHealthRequests  int                `json:"crashAfterHealthRequests,omitempty"`
 	CrashExitCode             int                `json:"crashExitCode,omitempty"`
@@ -815,8 +817,15 @@ func assertE2EDevelopmentUVEnvironment(t *testing.T, fixture *backendE2EFixture)
 // BACKEND_FORCE_TERMINATED 并把它带进 result.details.warnings。根因是根进程刚退出时
 // 的进程表过渡态被当成了「有存活后代」，而不是后端真的没关干净。
 func TestBackendE2E_GracefulShutdownDoesNotWarnForceTerminated(t *testing.T) {
+	t.Run("normal", func(t *testing.T) { testGracefulClose(t, 0) })
+	t.Run("backup_conflict_then_success", func(t *testing.T) { testGracefulClose(t, 1) })
+}
+
+func testGracefulClose(t *testing.T, conflicts int) {
+	t.Helper()
 	fixture := newBackendE2EFixture(t, backendE2EConfig{
-		Events: e2EOutputEvents("graceful"),
+		Events:         e2EOutputEvents("graceful"),
+		CloseConflicts: conflicts,
 	})
 	done := fixture.supervise(t.Context())
 	running := fixture.emitter.waitState(t, protocol.StateRunning, 1)
@@ -1040,7 +1049,7 @@ func TestBackendE2E_ForcedShutdownReapsTree(t *testing.T) {
 	fixture := newBackendE2EFixture(t, backendE2EConfig{
 		SpawnGrandchild:      true,
 		GrandchildLifetimeMS: 60_000,
-		CloseStatus:          503,
+		CloseStatus:          http.StatusServiceUnavailable,
 		Events:               e2EOutputEvents("forced"),
 	})
 	done := fixture.supervise(t.Context())

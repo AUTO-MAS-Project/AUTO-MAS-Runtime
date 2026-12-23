@@ -3,7 +3,9 @@ package backend
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
@@ -149,8 +151,31 @@ func developmentPathReason(err error) string {
 		return "reparse_point"
 	case errors.Is(err, errDevelopmentPathType):
 		return "not_ordinary"
+	case errors.Is(err, filesystem.ErrExecutableArchitecture):
+		return "executable_arch"
 	default:
 		return "inspect_failed"
+	}
+}
+
+func (s *ManagedSupervisor) inspectReusedManagedEnvironment(ctx context.Context) error {
+	if err := inspectDevelopmentObject(ctx, s.layout.VenvConfigFile(), false); err != nil {
+		return err
+	}
+	executable := s.layout.VenvPythonExecutable()
+	if runtime.GOOS != "darwin" {
+		return inspectDevelopmentObject(ctx, executable, false)
+	}
+	// macOS 的 uv 使用到受管 CPython 的标准链接，复用依赖检查的同一验证边界。
+	err := filesystem.ValidateManagedVenvPython(ctx, s.layout, executable)
+	var failure *filesystem.Error
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return errors.Join(errDevelopmentPathMissing, err)
+	case errors.As(err, &failure) && failure.Code() == protocol.CodeUnsafeReparsePoint:
+		return errors.Join(errDevelopmentPathUnsafe, err)
+	default:
+		return err
 	}
 }
 

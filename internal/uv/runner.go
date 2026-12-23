@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -40,6 +41,9 @@ const (
 	autoMASProtocol           = "AUTO_MAS_RUNTIME_PROTOCOL"
 	autoMASVersion            = "AUTO_MAS_EXPECTED_VERSION"
 	autoMASCommit             = "AUTO_MAS_EXPECTED_COMMIT"
+	autoMASOperationID        = "AUTO_MAS_OPERATION_ID"
+	autoMASStartReason        = "AUTO_MAS_START_REASON"
+	autoMASTimedResumeFrom    = "AUTO_MAS_TIMED_RESUME_FROM"
 	autoMASSupervised         = "AUTO_MAS_SUPERVISED"
 	autoMASDeferBusinessStart = "AUTO_MAS_DEFER_BUSINESS_START"
 	// 以下四个键按增补 1 C11 下发受管基础设施与有序镜像源，与上面五个身份键
@@ -425,6 +429,11 @@ func (r *UVRunner) CheckVersion(
 
 // CheckVersionWithOptions 使用调用方显式提供的路径上下文验证受管 uv 版本。
 func (r *UVRunner) CheckVersionWithOptions(ctx context.Context, expected string, options RunOptions) error {
+	if runtime.GOOS == "darwin" && r != nil && r.Executable != "" && ctx != nil && ctx.Err() == nil {
+		if err := checkDarwinUVExecutable(ctx, r.Executable, expected, options.Stage); err != nil {
+			return err
+		}
+	}
 	result, err := r.Run(ctx, []string{"--version"}, options)
 	if err != nil {
 		return err
@@ -694,6 +703,10 @@ func canonicalSupervisionEnvironmentKey(key string) (string, bool) {
 		autoMASProtocol,
 		autoMASVersion,
 		autoMASCommit,
+		autoMASOperationID,
+		autoMASStartReason,
+		autoMASTimedResumeFrom,
+		"AUTO_MAS_RESTORE_MANIFEST", // 过滤旧版遗留环境变量，禁止再次触发 Python 还原。
 		autoMASSupervised,
 		autoMASDeferBusinessStart,
 		autoMASUVCacheDir,

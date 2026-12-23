@@ -256,61 +256,36 @@ func TestJob_QueryConfirmsTreeEmpty(t *testing.T) {
 	}
 }
 
-// TestJob_SnapshotAfterRootExitReportsEmptyTreeWithoutError 锁定一个曾造成
-// BACKEND_FORCE_TERMINATED 系统性误报的过渡态：snapshot 先查 Job 的 pid 列表、
-// 再查 Toolhelp32，刚退出的根进程会出现在前者而不在后者。那不是故障，是「成员在
-// 两次查询之间退出了」，必须当成已退出跳过，而不是让整个快照失败。
+// TestJob_SnapshotAfterRootExitReportsEmptyTreeWithoutError 验证根进程回收后
+// 立即取得快照仍能成功，并且系统控制台进程退出后 Job 最终清空。
 func TestJob_SnapshotAfterRootExitReportsEmptyTreeWithoutError(t *testing.T) {
-	// 该竞态与调度相关，重复若干轮以免偶然的时序掩盖回归。
 	for attempt := range 5 {
-		spec, signal, release := testManagedSpec(t, managedChildRootRole)
-		managed, err := StartManaged(t.Context(), spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = waitTestSignal(t, signal)
-		if err := os.WriteFile(release, []byte("release"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		<-managed.Exited()
-		members, snapshotErr := managed.Snapshot()
-		if snapshotErr != nil {
-			t.Fatalf("attempt %d: Snapshot() right after root exit error = %v, want nil", attempt, snapshotErr)
-		}
-		// CREATE_NO_WINDOW 会由 Windows 为控制台根进程拉起同 Job 的 conhost.exe，
-		// 在根进程刚退出的微秒窗口内可能尚未完成异步退出；允许该过渡态，随后用 WaitEmpty 确认彻底清空。
-		for _, member := range members {
-			if member.PID == managed.PID() || isTransientConhostForRoot(member, managed.PID()) {
-				continue
+		t.Run(strconv.Itoa(attempt), func(t *testing.T) {
+			managed, signal, release := startTestManaged(t.Context(), t, managedChildRootRole)
+			defer cleanupTestManaged(t, managed)
+			_ = waitTestSignal(t, signal)
+			if err := os.WriteFile(release, []byte("release"), 0o600); err != nil {
+				t.Fatal(err)
 			}
-			t.Fatalf("attempt %d: snapshot after root exit = %#v, want no surviving descendant", attempt, members)
-		}
-		waitManagedSuccess(t, managed)
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		waitEmptyErr := managed.WaitEmpty(ctx)
-		cancel()
-		if waitEmptyErr != nil {
-			t.Fatalf("attempt %d: WaitEmpty() after root exit error = %v", attempt, waitEmptyErr)
-		}
-		if remaining, err := managed.Snapshot(); err != nil || len(remaining) != 0 {
-			t.Fatalf("attempt %d: Snapshot() after WaitEmpty = (%#v, %v), want empty", attempt, remaining, err)
-		}
-		if err := managed.Close(); err != nil {
-			t.Fatal(err)
-		}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			select {
+			case <-managed.Exited():
+			case <-ctx.Done():
+				t.Fatalf("wait for root exit: %v", ctx.Err())
+			}
+			members, err := managed.Snapshot()
+			if err != nil || snapshotContains(members, managed.PID()) {
+				t.Fatalf("Snapshot() right after root exit = %#v, %v, want no error or reaped root", members, err)
+			}
+			// Windows 可以在根进程退出后继续清理 Job 中的 conhost。
+			waitManagedSuccess(t, managed)
+			members, err = managed.Snapshot()
+			if err != nil || len(members) != 0 {
+				t.Fatalf("Snapshot() after job drained = %#v, %v, want empty tree", members, err)
+			}
+		})
 	}
-}
-
-func isTransientConhostForRoot(member Info, rootPID uint32) bool {
-	if member.ParentPID != rootPID {
-		return false
-	}
-	systemRoot := os.Getenv("SystemRoot")
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
-	want := filepath.Join(systemRoot, "System32", "conhost.exe")
-	return strings.EqualFold(filepath.Clean(member.Executable), filepath.Clean(want))
 }
 
 func TestJobE2E_FastChildSpawnIsAlreadyInJob(t *testing.T) {

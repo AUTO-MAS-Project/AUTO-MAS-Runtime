@@ -2,10 +2,12 @@ package backend
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/health"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
@@ -62,28 +64,37 @@ func (c loopbackHTTPCloser) Close(ctx context.Context) error {
 		return errors.New("backend shutdown context is nil")
 	}
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, backendCloseURL(c.port), nil)
-	if err != nil {
-		return err
+	defer client.CloseIdleConnections()
+	for {
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, backendCloseURL(c.port), nil)
+		if err != nil {
+			return err
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			return err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+		if err := errors.Join(readErr, response.Body.Close()); err != nil {
+			return err
+		}
+		if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
+			return nil
+		}
+		statusErr := fmt.Errorf("backend close returned status %d", response.StatusCode)
+		var conflict struct{ Detail struct{ Reason string } }
+		if response.StatusCode != http.StatusConflict || json.Unmarshal(body, &conflict) != nil ||
+			conflict.Detail.Reason != "backup_in_progress" {
+			return statusErr
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(statusErr, ctx.Err())
+		case <-timer.C:
+		}
 	}
-	response, err := client.Do(request)
-	if err != nil {
-		return err
-	}
-	readErr := error(nil)
-	if response.Body != nil {
-		_, readErr = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
-	}
-	closeErr := error(nil)
-	if response.Body != nil {
-		closeErr = response.Body.Close()
-	}
-	client.CloseIdleConnections()
-	statusErr := error(nil)
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		statusErr = fmt.Errorf("backend close returned status %d", response.StatusCode)
-	}
-	return errors.Join(statusErr, readErr, closeErr)
 }
 
 var _ HTTPCloser = loopbackHTTPCloser{}

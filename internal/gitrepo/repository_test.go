@@ -18,7 +18,7 @@ func TestRepositoryReader_InspectsCommittedIdentity(t *testing.T) {
 	sourceURL := "https://example.test/AUTO-MAS.git"
 	repositoryPath, commit := createVerifiedRepository(t, version, sourceURL)
 
-	snapshot, err := (goGitRepositoryReader{}).Inspect(t.Context(), repositoryPath)
+	snapshot, err := inspectTestRepository(t, repositoryPath)
 	if err != nil {
 		t.Fatalf("Inspect() error = %v", err)
 	}
@@ -98,6 +98,23 @@ func createVerifiedRepository(t *testing.T, version, sourceURL string) (string, 
 	}
 	if _, err := worktree.Add("res/version.json"); err != nil {
 		t.Fatalf("Add() error = %v", err)
+	}
+	for name, data := range map[string]string{
+		"pyproject.toml": `[project]
+dependencies = ["httpx[socks]>=0.27", "pywin32; sys_platform == 'win32'"]`,
+		"plugins/auto_mas_core/pyproject.toml": `[project]
+version = "2.0.1"`,
+	} {
+		path := filepath.Join(repositoryPath, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := worktree.Add(name); err != nil {
+			t.Fatal(err)
+		}
 	}
 	hash, err := worktree.Commit("test release", &git.CommitOptions{
 		Author: &object.Signature{

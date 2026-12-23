@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"regexp"
 
 	"github.com/spf13/cobra"
 
@@ -67,8 +68,10 @@ func environmentCheckCommand(deps *deps) *cobra.Command {
 	}
 }
 
+var releaseCommitPattern = regexp.MustCompile("^[0-9a-f]{40}$")
+
 func environmentEnsureCommand(deps *deps) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "ensure",
 		Short: "准备固定版本 uv",
 		Args:  cobra.NoArgs,
@@ -203,6 +206,7 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 			return nil
 		},
 	}
+	return cmd
 }
 
 func environmentRepairCommand(deps *deps) *cobra.Command {

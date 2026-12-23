@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 )
 
@@ -355,12 +356,18 @@ func (s *ProductionEnvironment) candidateService() (*CandidateService, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewCandidateService(
+	candidate, err := NewCandidateService(
 		s.layout,
 		runner,
 		filesystemDependencyRemover{layout: s.layout, command: "candidate"},
 		s.plan,
 	)
+	if err != nil {
+		return nil, err
+	}
+	candidate.preparePython = s.PreparePython
+	candidate.syncFrozen = s.SyncDependencies
+	return candidate, nil
 }
 
 // Check 只读取固定 uv、Python 契约和锁文件状态。
@@ -488,6 +495,9 @@ func (s *ProductionEnvironment) services(
 	)
 	if err != nil {
 		return nil, err
+	}
+	dependencies.validateVenvPython = func(ctx context.Context, executable string) error {
+		return filesystem.ValidateManagedVenvPython(ctx, s.layout, executable)
 	}
 	return NewEnvironmentService(verifiedUV{path: uvExecutable}, python, dependencies)
 }

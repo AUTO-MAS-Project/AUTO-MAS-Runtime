@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/gitrepo"
@@ -22,7 +26,7 @@ type stagingContractService struct {
 	wait bool
 }
 
-func (s stagingContractService) Stage(ctx context.Context, _ gitrepo.StageRequest) (gitrepo.StageResult, error) {
+func (s stagingContractService) Stage(ctx context.Context, req gitrepo.StageRequest) (gitrepo.StageResult, error) {
 	if s.wait {
 		<-ctx.Done()
 		return gitrepo.StageResult{}, ctx.Err()
@@ -31,7 +35,57 @@ func (s stagingContractService) Stage(ctx context.Context, _ gitrepo.StageReques
 	if err != nil {
 		return gitrepo.StageResult{}, err
 	}
-	return gitrepo.StageResult{Revision: revision, Staged: s.err == nil, CommitMessage: "修复后台更新提示"}, s.err
+	result := gitrepo.StageResult{Revision: revision, Staged: s.err == nil, CommitMessage: "修复后台更新提示"}
+	if req.ReleaseCommit != "" {
+		result.SDKVersion = "2.0.1"
+		result.HostDependencies = []string{"httpx[socks]"}
+	}
+	return result, s.err
+}
+
+func TestOperationIdentity(t *testing.T) {
+	var out, stderr bytes.Buffer
+	code := Execute(t.Context(), []string{"--output", "ndjson", "operation", "identity", "--pid", strconv.Itoa(os.Getpid())}, IO{In: strings.NewReader(""), Out: &out, Err: &stderr}, WithCWD(t.TempDir()))
+	lines := bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n"))
+	var result struct {
+		Type    string
+		Code    protocol.Code
+		Details struct {
+			PID       int
+			StartedAt time.Time
+		}
+	}
+	if err := json.Unmarshal(lines[len(lines)-1], &result); err != nil || result.Type != "result" {
+		t.Fatalf("identity result: %v, stdout=%s stderr=%s", err, out.String(), stderr.String())
+	}
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		if code != protocol.ExitCodeInvalidArgument || result.Code != protocol.CodeUnsupportedMode {
+			t.Fatalf("identity: exit=%d code=%s, want UNSUPPORTED_MODE", code, result.Code)
+		}
+		return
+	}
+	if code != protocol.ExitCodeSuccess || result.Details.PID != os.Getpid() || result.Details.StartedAt.IsZero() || result.Details.StartedAt.After(time.Now()) {
+		t.Fatalf("identity: %d %s %s", code, out.String(), stderr.String())
+	}
+}
+
+func TestWorkspaceStage_ReleaseMetadataInResult(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	commit := strings.Repeat("b", 40)
+	code := Execute(t.Context(), []string{"--output", "ndjson", "workspace", "stage", "--version", "v1.0.0", "--operation-id", "01M2JKMFDXMVX7D2DX7FJ3AF4Q", "--release-commit", commit},
+		IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr}, WithCWD(t.TempDir()),
+		WithWorkspaceFactory(func(*config.Layout) (workspaceService, error) { return stagingContractService{}, nil }), WithWorkspaceLoggerFactory(workspaceTestLoggerFactory))
+	lines := bytes.Split(bytes.TrimSpace(stdout.Bytes()), []byte("\n"))
+	var result struct {
+		Type    string
+		Details map[string]any
+	}
+	if err := json.Unmarshal(lines[len(lines)-1], &result); err != nil {
+		t.Fatal(err)
+	}
+	if code != protocol.ExitCodeSuccess || result.Type != "result" || result.Details["commit"] != commit || result.Details["sdkVersion"] != "2.0.1" || !reflect.DeepEqual(result.Details["hostDependencies"], []any{"httpx[socks]"}) {
+		t.Fatalf("exit=%d stdout=%s, want staged commit, SDK and host dependencies", code, stdout.String())
+	}
 }
 
 func TestWorkspaceStage_CommitMessageInResult(t *testing.T) {

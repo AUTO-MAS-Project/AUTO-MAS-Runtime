@@ -124,22 +124,23 @@ func TestCaseSensitiveWindows_ExFATFallback(t *testing.T) {
 		wantErr error
 	}{
 		{name: "supported_sensitive", want: true},
-		{name: "exfat_unsupported", err: windows.ERROR_INVALID_PARAMETER, format: "exFAT"},
-		{name: "exfat_not_supported", err: windows.ERROR_NOT_SUPPORTED, format: "EXFAT"},
-		{name: "exfat_invalid_function", err: windows.ERROR_INVALID_FUNCTION, format: "exFAT"},
-		{name: "exfat_sensitive_capability", err: windows.ERROR_INVALID_PARAMETER, format: "exFAT", flags: windows.FILE_CASE_SENSITIVE_SEARCH, wantErr: windows.ERROR_INVALID_PARAMETER},
-		{name: "ntfs", err: windows.ERROR_INVALID_PARAMETER, format: "NTFS", wantErr: windows.ERROR_INVALID_PARAMETER},
-		{name: "permission", err: windows.ERROR_ACCESS_DENIED, format: "exFAT", wantErr: windows.ERROR_ACCESS_DENIED},
+		{name: "ordinary_directory"},
+		{name: "exfat_invalid_parameter", err: windows.STATUS_INVALID_PARAMETER, format: "exFAT"},
+		{name: "exfat_invalid_device_request", err: windows.STATUS_INVALID_DEVICE_REQUEST, format: "exFAT"},
+		{name: "exfat_invalid_info_class", err: windows.STATUS_INVALID_INFO_CLASS, format: "exFAT"},
+		{name: "exfat_native_not_supported", err: windows.STATUS_NOT_SUPPORTED, format: "EXFAT"},
+		{name: "exfat_sensitive_capability", err: windows.STATUS_NOT_SUPPORTED, format: "exFAT", flags: windows.FILE_CASE_SENSITIVE_SEARCH, wantErr: windows.STATUS_NOT_SUPPORTED},
+		{name: "ntfs", err: windows.STATUS_INVALID_PARAMETER, format: "NTFS", wantErr: windows.STATUS_INVALID_PARAMETER},
+		{name: "permission", err: windows.STATUS_ACCESS_DENIED, format: "exFAT", wantErr: windows.STATUS_ACCESS_DENIED},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			api := identityAPI{
-				information: func(_ windows.Handle, class uint32, p unsafe.Pointer, _ uintptr) error {
-					if class != fileCaseSensitiveClass {
-						t.Fatalf("got class %d, want case-sensitive class", class)
+				caseFlags: func(windows.Handle) (uint32, error) {
+					if test.want {
+						return windows.FILE_CS_FLAG_CASE_SENSITIVE_DIR, nil
 					}
-					*(*fileCaseSensitiveInfo)(p) = fileCaseSensitiveInfo{flags: fileCaseSensitiveDir}
-					return test.err
+					return 0, test.err
 				},
 				volume: func(windows.Handle) (string, uint32, error) { return test.format, test.flags, nil },
 			}
@@ -155,11 +156,12 @@ func simulatedExFATIdentityAPI() identityAPI {
 	api := newIdentityAPI()
 	query := api.information
 	api.information = func(handle windows.Handle, class uint32, p unsafe.Pointer, size uintptr) error {
-		if class == fileIDInfoClass || class == fileCaseSensitiveClass {
+		if class == fileIDInfoClass {
 			return windows.ERROR_INVALID_PARAMETER
 		}
 		return query(handle, class, p, size)
 	}
+	api.caseFlags = func(windows.Handle) (uint32, error) { return 0, windows.STATUS_NOT_SUPPORTED }
 	api.volume = func(windows.Handle) (string, uint32, error) { return "exFAT", 0, nil }
 	return api
 }
