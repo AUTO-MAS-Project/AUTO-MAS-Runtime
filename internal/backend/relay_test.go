@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -99,6 +100,65 @@ func TestBackendSupervise_InjectsRelayAsFirstMirror(t *testing.T) {
 	}
 	if !strings.HasSuffix(session.config.StagingDir, filepath.Join("downloads", "relay")) {
 		t.Errorf("relay staging dir = %q", session.config.StagingDir)
+	}
+}
+
+// superviseRelayConfig 跑一次监督并返回交给中继的配置。
+func superviseRelayConfig(t *testing.T, f *backendFixture, request Request) relay.Config {
+	t.Helper()
+	f.uv.checkErr = nil
+	f.proc.keepAlive = true
+	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}
+	f.relay, _ = fakeRelayStarter(session, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- f.supervisor().Supervise(ctx, request) }()
+	waitFor(t, f.emitter.running)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Supervise() error = %v, want context.Canceled", err)
+	}
+	return session.config
+}
+
+// TestBackendSupervise_RelayReusesClientCache 锁定增补 2 C17 第 10 条：常驻中继允许客户端缓存，
+// 并避开受监督后端自己的端口。
+func TestBackendSupervise_RelayReusesClientCache(t *testing.T) {
+	f := newBackendFixture(t)
+	config := superviseRelayConfig(t, f, f.request())
+	if !config.ClientCache {
+		t.Error("relay ClientCache = false, want true for the supervised relay")
+	}
+	want := supervisedRelayPorts(f.layout.IdentityKey(), 0)
+	if !slices.Equal(config.Ports, want) {
+		t.Fatalf("relay ports = %v, want %v", config.Ports, want)
+	}
+
+	again := newBackendFixture(t)
+	again.layout = f.layout
+	request := again.request()
+	request.Port = want[0]
+	if got := superviseRelayConfig(t, again, request).Ports; !slices.Equal(got, want[1:]) {
+		t.Fatalf("relay ports with backend on %d = %v, want %v", want[0], got, want[1:])
+	}
+}
+
+func TestSupervisedRelayPorts(t *testing.T) {
+	first := supervisedRelayPorts(`d:\auto-mas`, 0)
+	if len(first) != 4 {
+		t.Fatalf("ports = %v, want 4 candidates", first)
+	}
+	for _, port := range first {
+		if port < 40000 || port > 46999 {
+			t.Errorf("port %d is outside 40000-46999", port)
+		}
+	}
+	if again := supervisedRelayPorts(`d:\auto-mas`, 0); !slices.Equal(first, again) {
+		t.Errorf("ports for one root changed: %v then %v", first, again)
+	}
+	if other := supervisedRelayPorts(`d:\auto-mas-dev`, 0); slices.Equal(first, other) {
+		t.Errorf("two roots share ports %v", first)
 	}
 }
 
