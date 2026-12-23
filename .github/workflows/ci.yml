@@ -73,16 +73,20 @@ jobs:
 
       - name: Verify changes to Windows CI in normal mode
         if: github.event_name == 'pull_request'
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          # 仅验证编排自身的变更。普通代码 PR 保持 #62 的去重行为。
-          $changed = @(git diff --no-renames --name-only 'HEAD^1' HEAD -- '.github/workflows/ci.yml' 'scripts/*-windows-gates.ps1')
-          if ($LASTEXITCODE -ne 0 -or $changed.Count -gt 0) {
-            pwsh -NoLogo -NoProfile -NonInteractive -File scripts/test-windows-gates.ps1
-            if ($LASTEXITCODE -ne 0) { throw "Windows gate checks failed" }
+          # 只有在确认合并提交和 PR 头、且工作流未变动时，才能省略额外验证。
+          $PSNativeCommandUseErrorActionPreference = $false
+          $parents = (git show -s --format=%P HEAD) -split ' '
+          $verify = $true
+          if ($LASTEXITCODE -eq 0 -and $parents.Count -eq 2 -and $parents[1] -ceq $env:EXPECTED_HEAD_SHA) {
+            git diff --quiet --no-renames 'HEAD^1' HEAD -- .github/workflows/ci.yml
+            $verify = $LASTEXITCODE -ne 0
+          }
+          if ($verify) {
             go test ./... -count=1
             if ($LASTEXITCODE -ne 0) { throw "Windows tests failed" }
-          } else {
-            Write-Host 'Windows CI unchanged. Running the standard race and concurrency gates below.'
           }
 
       - name: Run race and concurrency gates
@@ -90,7 +94,25 @@ jobs:
           $gccBin = Split-Path -Parent (Get-Command gcc -ErrorAction Stop).Source
           $env:PATH = "$gccBin;$env:PATH"
           $env:CGO_ENABLED = '1'
-          ./scripts/verify-windows-gates.ps1
+          $passed = 'race', 'repeat' | ForEach-Object -ThrottleLimit 2 -Parallel {
+            $name = $_
+            $options = if ($name -eq 'race') {
+              'test', '-race', './...', '-count=1'
+            } else {
+              'test', './internal/protocol', './internal/lock', './internal/state', './internal/process', '-count=100'
+            }
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            Write-Host "[$name] go $($options -join ' ')"
+            & go @options 2>&1 | ForEach-Object { Write-Host "[$name] $_" }
+            $code = $LASTEXITCODE
+            Write-Host "[$name] exit=$code elapsed=$([math]::Round($timer.Elapsed.TotalSeconds, 2))s"
+            if ($code -eq 0) { $name }
+          }
+          if ('race' -notin $passed -or 'repeat' -notin $passed) {
+            throw 'Both Windows gates must pass'
+          }
 
       - name: Smoke test and check diff
         env:
