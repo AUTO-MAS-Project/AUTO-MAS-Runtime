@@ -66,14 +66,21 @@ func TestServer_ClientCacheHeaders(t *testing.T) {
 	}
 }
 
-// TestServer_ClientCacheRevalidation 锁定重启后的条件请求：第一次不访问上游，同一会话内再次整份请求照常回整份。
+// TestServer_ClientCacheRevalidation 锁定重启后的条件请求：每个制品第一次不访问上游，同一会话内再次整份请求照常回整份。
 func TestServer_ClientCacheRevalidation(t *testing.T) {
 	mirror := newFakeMirror(t, true)
+	const otherWheel = "ab/cd/0123/y-1.0-py3-none-any.whl"
 	content := testContent(4096, 1)
 	mirror.put("packages/"+cachedWheel, content)
+	mirror.put("packages/"+otherWheel, testContent(4096, 2))
 	path := "/packages/" + cachedWheel
-	first, _ := cacheFixture(t, mirror).get(t, path)
+	installed := cacheFixture(t, mirror)
+	first, _ := installed.get(t, path)
+	other, _ := installed.get(t, "/packages/"+otherWheel)
 	conditional := map[string]string{"If-None-Match": first.Header.Get("ETag")}
+	if first.Header.Get("ETag") == other.Header.Get("ETag") {
+		t.Fatalf("two artifacts share ETag %q", first.Header.Get("ETag"))
+	}
 	before := mirror.countAll()
 
 	restarted := cacheFixture(t, mirror)
@@ -85,6 +92,14 @@ func TestServer_ClientCacheRevalidation(t *testing.T) {
 		if got := response.Header.Get("ETag"); got != conditional["If-None-Match"] {
 			t.Fatalf("304 ETag = %q, want %q", got, conditional["If-None-Match"])
 		}
+	}
+	ranged := map[string]string{"If-None-Match": conditional["If-None-Match"], "Range": "bytes=0-9"}
+	if response, _ := restarted.do(t, http.MethodGet, path, ranged); response.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional range GET = %d, want 304", response.StatusCode)
+	}
+	response, _ := restarted.do(t, http.MethodGet, "/packages/"+otherWheel, map[string]string{"If-None-Match": other.Header.Get("ETag")})
+	if response.StatusCode != http.StatusNotModified {
+		t.Fatalf("first conditional GET of another artifact = %d, want 304", response.StatusCode)
 	}
 	if got := mirror.countAll(); got != before {
 		t.Fatalf("upstream requests after revalidation = %d, want %d", got, before)

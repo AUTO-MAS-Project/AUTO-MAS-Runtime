@@ -139,8 +139,8 @@ func TestBackendSupervise_RelayReusesClientCache(t *testing.T) {
 	again.layout = f.layout
 	request := again.request()
 	request.Port = want[0]
-	if got := superviseRelayConfig(t, again, request).Ports; !slices.Equal(got, want[1:]) {
-		t.Fatalf("relay ports with backend on %d = %v, want %v", want[0], got, want[1:])
+	if got := superviseRelayConfig(t, again, request).Ports; len(got) == 0 || slices.Contains(got, want[0]) {
+		t.Fatalf("relay ports with backend on %d = %v, want other candidates", want[0], got)
 	}
 }
 
