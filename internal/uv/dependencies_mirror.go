@@ -451,13 +451,24 @@ func (r DependenciesRequest) syncArguments(project, index string) []string {
 	args := []string{"sync", "--project", project, "--python", r.PythonVersion, "--frozen", "--no-install-workspace", "--no-python-downloads"}
 	args = append(args, "--no-default-groups")
 	if index != "" {
-		args = append(args, "--default-index", index)
+		args = append(args, indexArguments(index)...)
 	}
 	return args
 }
 
-func mirrorSyncArguments(projectDir, pythonVersion, defaultIndex string) []string {
-	return []string{
+// indexArguments 返回改写锁同步时的索引参数，源码包的构建依赖由它解析。
+//
+// uv 只在命令行给出的索引里查找已缓存的包，所以经中继时默认索引必须与锁内保留的 registry 逐字相同。
+// 中继作为附加索引排在默认索引之前，且失败时只回 502，uv 不会越过它去访问官方源。
+func indexArguments(index string) []string {
+	if mirror.IsLoopbackBase(index) {
+		return []string{"--index", index, "--default-index", officialIndexPrefix}
+	}
+	return []string{"--default-index", index}
+}
+
+func mirrorSyncArguments(projectDir, pythonVersion, index string) []string {
+	args := []string{
 		"sync",
 		"--project",
 		projectDir,
@@ -466,9 +477,8 @@ func mirrorSyncArguments(projectDir, pythonVersion, defaultIndex string) []strin
 		"--frozen",
 		"--no-default-groups",
 		"--no-install-workspace",
-		"--default-index",
-		defaultIndex,
 	}
+	return append(args, indexArguments(index)...)
 }
 
 func lockedSyncArguments(projectDir, pythonVersion string) []string {

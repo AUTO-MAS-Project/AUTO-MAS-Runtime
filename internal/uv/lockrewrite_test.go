@@ -103,6 +103,29 @@ func TestRewriteLockfile_ReplacesOnlyTheTwoExactPrefixes(t *testing.T) {
 	}
 }
 
+// TestRewriteLockfile_LoopbackKeepsRegistry 锁定增补 2 C17 第 2 条：中继端口每次不同，
+// 索引一旦跟着改写，uv 就会换一个缓存目录并把依赖重新下载一遍。
+func TestRewriteLockfile_LoopbackKeepsRegistry(t *testing.T) {
+	rewrite, err := mirror.NewLoopbackRewrite("http://127.0.0.1:39170")
+	if err != nil {
+		t.Fatalf("mirror.NewLoopbackRewrite() error = %v", err)
+	}
+	result := rewriteLockfile(lockFixture, rewrite)
+
+	if result.Indexes != 0 || result.Artifacts != lockFixtureArtifacts {
+		t.Fatalf("counts = %d indexes/%d artifacts, want 0/%d", result.Indexes, result.Artifacts, lockFixtureArtifacts)
+	}
+	if got := strings.Count(result.Lock, `registry = "https://pypi.org/simple"`); got != lockFixtureIndexes {
+		t.Errorf("official registry entries = %d, want %d", got, lockFixtureIndexes)
+	}
+	if got := strings.Count(result.Lock, "http://127.0.0.1:39170/packages/"); got != lockFixtureArtifacts {
+		t.Errorf("relay artifact URLs = %d, want %d", got, lockFixtureArtifacts)
+	}
+	if strings.Contains(result.Lock, officialArtifactPrefix) {
+		t.Error("rewritten lock still downloads artifacts directly")
+	}
+}
+
 func TestRewriteLockfile_KeepsHashesByteForByte(t *testing.T) {
 	rewrite := testRewrite(
 		t,

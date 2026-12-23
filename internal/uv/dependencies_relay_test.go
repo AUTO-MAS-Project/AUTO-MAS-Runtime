@@ -124,16 +124,18 @@ func TestDependencies_SyncUsesRelayAndSingleAttempt(t *testing.T) {
 		t.Fatalf("runner calls = %d, want lock check + one relay sync", got)
 	}
 	sync := fixture.runner.calls[1]
-	wantArgs := mirrorSyncArgsFor(staging, "http://127.0.0.1:39170/simple")
+	wantArgs := relaySyncArgsFor(staging, "http://127.0.0.1:39170/simple")
 	if !reflect.DeepEqual(sync.args, wantArgs) {
 		t.Fatalf("sync args = %#v, want %#v", sync.args, wantArgs)
 	}
 	if got := sync.options.Environment[uvHTTPTimeoutEnv]; got != relayUVHTTPTimeoutSeconds {
 		t.Fatalf("UV_HTTP_TIMEOUT = %q, want %s", got, relayUVHTTPTimeoutSeconds)
 	}
-	if !containsAll(observedLock, "http://127.0.0.1:39170/simple", "http://127.0.0.1:39170/packages/38/fc/") ||
+	// 索引留在官方地址，uv 才能在中继换端口后找到之前的缓存；制品仍全部从中继下载。
+	if !containsAll(observedLock, `registry = "https://pypi.org/simple"`, "http://127.0.0.1:39170/packages/38/fc/") ||
+		strings.Contains(observedLock, "http://127.0.0.1:39170/simple") ||
 		strings.Contains(observedLock, "files.pythonhosted.org") {
-		t.Fatalf("staging lock not rewritten to the relay: %q", observedLock)
+		t.Fatalf("staging lock = %q, want official registry with relay artifacts", observedLock)
 	}
 	if len(session.config.Items) != 1 || session.config.Items[0].Path != "38/fc/certifi-2025.1.31-py3-none-any.whl" ||
 		session.config.Items[0].Size != 166393 || session.config.Items[0].SHA256 != "ca78db4565a652026a4db2bcdf68f2fb589ea80d0be70e03929ed730746b84fe" {
@@ -459,6 +461,9 @@ func TestDependencies_FrozenManagedMirrorCandidateUsesRelay(t *testing.T) {
 			t.Fatal(err)
 		}
 		args := strings.Join(fixture.runner.calls[0].args, " ")
+		if !strings.HasSuffix(args, "--index "+session.baseURL+"/simple --default-index https://pypi.org/simple") {
+			t.Fatalf("mirror=%s args = %q, want relay index with official cache identity", base, args)
+		}
 		if !strings.Contains(args, "--frozen") || !strings.Contains(args, "--no-default-groups") ||
 			!strings.Contains(staged, session.baseURL+"/packages/") || strings.Contains(staged, "files.pythonhosted.org") {
 			t.Fatalf("mirror=%s invalid staged download: %s", base, args)

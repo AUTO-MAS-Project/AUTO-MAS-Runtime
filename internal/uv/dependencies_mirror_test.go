@@ -158,6 +158,15 @@ func mirrorSyncArgsFor(projectDir, defaultIndex string) []string {
 	}
 }
 
+// relaySyncArgsFor 是经中继同步的参数：中继只作附加索引，缓存身份固定为官方索引。
+func relaySyncArgsFor(projectDir, relayIndex string) []string {
+	return []string{
+		"sync", "--project", projectDir, "--python", "3.12.10",
+		"--frozen", "--no-default-groups", "--no-install-workspace",
+		"--index", relayIndex, "--default-index", "https://pypi.org/simple",
+	}
+}
+
 func lockedSyncArgsFor(projectDir string) []string {
 	return []string{
 		"sync", "--project", projectDir, "--python", "3.12.10",

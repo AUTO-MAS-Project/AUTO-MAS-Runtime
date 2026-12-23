@@ -50,7 +50,8 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newMirrorSyncFixture(t)
 			files := buildDependencyArtifacts(t)
-			var backendIndexes, helperIndexes, backendArtifacts, helperArtifacts, rejected atomic.Int32
+			var backendIndexes, helperIndexes, backendArtifacts, helperArtifacts, lockedArtifacts, rejected atomic.Int32
+			var indexOutage atomic.Bool
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rejected.Add(1)
 				http.Error(w, "external access blocked", http.StatusForbidden)
@@ -69,7 +70,7 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 					return
 				}
 				if parts[1] == "simple" {
-					if parts[0] == "first" {
+					if parts[0] == "first" || indexOutage.Load() {
 						http.Error(w, "build dependency index unavailable", http.StatusNotFound)
 						return
 					}
@@ -102,6 +103,8 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 						backendArtifacts.Add(1)
 					case "runtime_test_wheel-1.0-py3-none-any.whl":
 						helperArtifacts.Add(1)
+					case "runtime_test_sdist-1.0.tar.gz", "runtime_test_plain-1.0-py3-none-any.whl":
+						lockedArtifacts.Add(1)
 					}
 				}
 				w.Header().Set("Content-Length", itoa(len(content)))
@@ -118,8 +121,8 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Setenv("SSL_CERT_FILE", certFile)
-			project := "[project]\nname = \"auto-mas\"\nversion = \"0.0.1\"\nrequires-python = \"==3.12.*\"\ndependencies = [\"runtime-test-sdist==1.0\"]\n"
-			sdist := files["runtime_test_sdist-1.0.tar.gz"]
+			project := "[project]\nname = \"auto-mas\"\nversion = \"0.0.1\"\nrequires-python = \"==3.12.*\"\ndependencies = [\"runtime-test-plain==1.0\", \"runtime-test-sdist==1.0\"]\n"
+			sdist, plain := files["runtime_test_sdist-1.0.tar.gz"], files["runtime_test_plain-1.0-py3-none-any.whl"]
 			lock := fmt.Sprintf(`version = 1
 revision = 3
 requires-python = "==3.12.*"
@@ -127,15 +130,23 @@ requires-python = "==3.12.*"
 name = "auto-mas"
 version = "0.0.1"
 source = { virtual = "." }
-dependencies = [{ name = "runtime-test-sdist" }]
+dependencies = [{ name = "runtime-test-plain" }, { name = "runtime-test-sdist" }]
 [package.metadata]
-requires-dist = [{ name = "runtime-test-sdist", specifier = "==1.0" }]
+requires-dist = [
+    { name = "runtime-test-plain", specifier = "==1.0" },
+    { name = "runtime-test-sdist", specifier = "==1.0" },
+]
+[[package]]
+name = "runtime-test-plain"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/runtime_test_plain-1.0-py3-none-any.whl", hash = "sha256:%x", size = %d }]
 [[package]]
 name = "runtime-test-sdist"
 version = "1.0"
 source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.tar.gz", hash = "sha256:%x", size = %d }
-`, sha256.Sum256(sdist), len(sdist))
+`, sha256.Sum256(plain), len(plain), sha256.Sum256(sdist), len(sdist))
 			for path, text := range map[string]string{fixture.layout.PyProjectFile(): project, fixture.layout.UVLockFile(): lock} {
 				if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 					t.Fatal(err)
@@ -189,6 +200,40 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 			installed := filepath.Join(fixture.layout.VenvDir(), "Lib", "site-packages", "runtime_test_sdist.py")
 			if _, err := os.Stat(installed); err != nil {
 				t.Errorf("built package Stat() error = %v", err)
+			}
+			if test.relay {
+				// 每次同步都起一个新端口的中继。换端口重建环境不得重下已缓存的制品，离线也能重建。
+				downloaded := lockedArtifacts.Load()
+				if downloaded != 2 {
+					t.Fatalf("locked artifact downloads = %d, want wheel and sdist once", downloaded)
+				}
+				for _, policy := range []mirror.PolicySpec{{MirrorOnly: true}, {Offline: true}} {
+					if err := os.RemoveAll(fixture.layout.VenvDir()); err != nil {
+						t.Fatal(err)
+					}
+					again := fixture.request(t, policy)
+					again.PythonVersion = request.PythonVersion
+					if _, err := service.Sync(ctx, again); err != nil {
+						t.Fatalf("rebuild with %+v error = %v, uv stderr = %s", policy, err, realRunner.last.Stderr)
+					}
+					if _, err := os.Stat(installed); err != nil {
+						t.Errorf("rebuilt package Stat() error = %v", err)
+					}
+					if got := lockedArtifacts.Load(); got != downloaded {
+						t.Errorf("rebuild with %+v downloaded %d cached artifacts again", policy, got-downloaded)
+					}
+				}
+				// 构建依赖的索引全部不可用时必须失败，不得越过中继去访问官方源。
+				indexOutage.Store(true)
+				if err := errors.Join(os.RemoveAll(fixture.layout.VenvDir()), os.RemoveAll(fixture.layout.UVCacheDir())); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := service.Sync(ctx, request); err == nil {
+					t.Error("Sync() error = nil with every build index unavailable")
+				}
+				if got := rejected.Load(); got != 0 {
+					t.Errorf("external requests = %d with every relay index unavailable, want 0", got)
+				}
 			}
 			for path, want := range map[string]string{fixture.layout.PyProjectFile(): project, fixture.layout.UVLockFile(): lock} {
 				if got, err := os.ReadFile(path); err != nil || string(got) != want {
@@ -286,7 +331,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     return name
 `
 	files := map[string][]byte{}
-	for module, source := range map[string]string{"runtime_test_backend": backend, "runtime_test_wheel": "fixture = True\n"} {
+	for module, source := range map[string]string{"runtime_test_backend": backend, "runtime_test_wheel": "fixture = True\n", "runtime_test_plain": "plain = True\n"} {
 		var buffer bytes.Buffer
 		writer := zip.NewWriter(&buffer)
 		for path, text := range map[string]string{
