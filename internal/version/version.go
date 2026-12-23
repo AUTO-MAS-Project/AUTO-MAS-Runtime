@@ -18,7 +18,7 @@ var (
 
 // UserAgent 返回 Runtime 发往下载源的 HTTP 请求标识。
 //
-// 清华与中科大的镜像拒绝 Go 默认标识，不带它时这两个源恒为不可用。
+// 2026-12-23 实测清华的制品路径、中科大的索引与制品路径对 Go 默认标识返回 403。
 func UserAgent() string {
 	return "AUTO-MAS-Runtime/" + Version
 }

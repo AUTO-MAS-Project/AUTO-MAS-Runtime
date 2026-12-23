@@ -25,6 +25,13 @@ func TestVersion_DefaultPlaceholders(t *testing.T) {
 	}
 }
 
+func TestUserAgent_IdentifiesRuntime(t *testing.T) {
+	t.Parallel()
+	if got, want := UserAgent(), "AUTO-MAS-Runtime/dev"; got != want {
+		t.Errorf("UserAgent() = %q, want %q", got, want)
+	}
+}
+
 func TestVersion_InfoIncludesProtocolAndGoVersion(t *testing.T) {
 	t.Parallel()
 	info, err := Load(context.Background())
