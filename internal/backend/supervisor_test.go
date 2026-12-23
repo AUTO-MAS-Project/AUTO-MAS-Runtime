@@ -952,11 +952,12 @@ func (e *fakeEmitter) EmitState(event protocol.StateEvent) error {
 	if event.Status == protocol.StateRunning {
 		release = e.runningRelease
 	}
-	e.mu.Unlock()
+	// 通知 running 的同时确定本次输出结果。显式暂停时才解锁等待测试放行。
 	if release != nil {
+		e.mu.Unlock()
 		<-release
+		e.mu.Lock()
 	}
-	e.mu.Lock()
 	err := e.stateErr
 	e.mu.Unlock()
 	return err
