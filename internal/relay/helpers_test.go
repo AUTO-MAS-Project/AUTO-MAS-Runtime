@@ -49,6 +49,7 @@ type recordedRequest struct {
 	path      string
 	rangeSpec string
 	accept    string
+	userAgent string
 }
 
 // fakeMirror 是支持 Range、可注入故障的 TLS 假镜像。
@@ -115,6 +116,7 @@ func (m *fakeMirror) handle(writer http.ResponseWriter, request *http.Request) {
 		path:      path,
 		rangeSpec: request.Header.Get("Range"),
 		accept:    request.Header.Get("Accept"),
+		userAgent: request.UserAgent(),
 	})
 	behavior := m.behaviors[path]
 	data, exists := m.files[path]

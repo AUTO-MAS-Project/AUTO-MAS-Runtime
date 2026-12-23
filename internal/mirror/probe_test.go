@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
 
 const probeTestWindow int64 = 64 * 1024
@@ -85,6 +87,9 @@ func probeServer(t *testing.T, cfg probeServerConfig) *httptest.Server {
 	) {
 		if got := request.Header.Get("Accept-Encoding"); got != "identity" {
 			t.Errorf("Accept-Encoding = %q, want identity", got)
+		}
+		if got, want := request.UserAgent(), version.UserAgent(); got != want {
+			t.Errorf("User-Agent = %q, want %q", got, want)
 		}
 		if cfg.gate != nil {
 			select {

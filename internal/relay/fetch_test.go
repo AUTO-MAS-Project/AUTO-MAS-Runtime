@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
 
 const wheelPath = "packages/ab/cd/0123/demo-1.0-py3-none-any.whl"
@@ -87,6 +89,35 @@ func packagesConfig(items []Item, mirrors ...*fakeMirror) Config {
 }
 
 func relayPath(mirrorPath string) string { return "/" + mirrorPath }
+
+// TestFetch_UpstreamRequestsCarryRuntimeUserAgent 锁定增补 2 C17 第 4 条：部分镜像拒绝 Go 默认标识，
+// 三条路由的探测与下载请求都必须带 Runtime 自己的标识。
+func TestFetch_UpstreamRequestsCarryRuntimeUserAgent(t *testing.T) {
+	const pythonPath = "python/20260807/cpython.tar.gz"
+	upstream := newFakeMirror(t, false)
+	upstream.put(wheelPath, testContent(1_000, 1))
+	upstream.put(pythonPath, testContent(1_000, 2))
+	upstream.put(simplePath, simpleHTML(upstream.url()+"/packages/"))
+	fixture := startFixture(t, fixtureOptions{cfg: Config{Upstreams: map[Route][]Upstream{
+		RoutePackages: {packagesUpstream(upstream, "a")},
+		RouteSimple:   {simpleUpstream(upstream, "a")},
+		RoutePython:   {pythonUpstream(upstream, "a")},
+	}}}, upstream)
+
+	for _, path := range []string{wheelPath, pythonPath, simplePath} {
+		if response, _ := fixture.get(t, relayPath(path)); response.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, response.StatusCode)
+		}
+		if upstream.count(path) == 0 {
+			t.Errorf("upstream requests for %s = 0, want at least 1", path)
+		}
+	}
+	for _, request := range upstream.recorded() {
+		if want := version.UserAgent(); request.userAgent != want {
+			t.Errorf("%s %s User-Agent = %q, want %q", request.method, request.path, request.userAgent, want)
+		}
+	}
+}
 
 func TestFetch_SingleStreamFallsBackOnError(t *testing.T) {
 	content := testContent(200_000, 1)

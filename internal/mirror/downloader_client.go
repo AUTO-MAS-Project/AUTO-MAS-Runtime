@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
 
 const (
@@ -98,6 +100,7 @@ func (d *Downloader) doRequest(
 		return nil, newDownloadFailure(FailureInvalidRequest, 0, err)
 	}
 	request.Header.Set("Accept-Encoding", "identity")
+	request.Header.Set("User-Agent", version.UserAgent())
 
 	connectTimer := d.timers(d.connectTimeout)
 	results := make(chan doResult, 1)
