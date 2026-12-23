@@ -605,18 +605,58 @@ func TestRetainedPreviousOnlyRemovedOnSuccessfulRepair(t *testing.T) {
 	f.success(t, "settle")
 }
 
-func TestRetainCleanMigrationDoesNotReplaceData(t *testing.T) {
+func TestRetainCleanMigrationRestoresEntireSnapshot(t *testing.T) {
 	f := setup(t)
 	f.m.Kind = "full_upgrade"
 	f.success(t, "swap")
 	f.m.Stage = "rolling_back"
-	before, err := os.Stat(filepath.Join(f.data, "data", "file"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	result := f.success(t, "recover")
-	after, err := os.Stat(filepath.Join(f.data, "data", "file"))
-	if err != nil || !os.SameFile(before, after) || result["dataRestored"] != false {
-		t.Fatal(result, err)
+	if result["dataRestored"] != true || result["recoveryResult"] != "retained_new_sdk_restored_data" {
+		t.Fatal(result)
 	}
+	for _, dir := range []string{"config", "data", "history"} {
+		checkText(t, filepath.Join(f.data, dir, "file"), dir)
+	}
+}
+
+func TestRecoverInterruptedLifecycleBeforeSwap(t *testing.T) {
+	f := setup(t)
+	f.m.Backup.Executor = "python_online"
+	f.m.Backup.Lifecycle = true
+	f.m.Backup.VerifiedAtStop = "pending"
+	f.m.Status = "needs_repair"
+	f.m.Stage = "handoff_pending"
+	if _, err := f.run(t, "discard-candidate"); err == nil {
+		t.Fatal("discard after lifecycle decision")
+	}
+	f.m.Status = "in_progress"
+	f.m.Stage = "swapping"
+	put(t, filepath.Join(f.data, "config", "file"), "partial uninstall")
+	if _, err := f.run(t, "swap"); err == nil {
+		t.Fatal("swap without final receipt")
+	}
+	f.m.Stage = "rolling_back"
+	result := f.success(t, "recover")
+	if result["recoveryResult"] != "restored_previous" || result["dataRestored"] != true {
+		t.Fatal(result)
+	}
+	checkText(t, filepath.Join(f.data, "config", "file"), "config")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+}
+
+func TestRollbackYankQueryIncompleteOnlyRestoresData(t *testing.T) {
+	f := setup(t)
+	f.success(t, "swap")
+	f.m.Stage = "rolling_back"
+	f.m.FailureEvidence.T02YanksStatus = "incomplete"
+	put(t, filepath.Join(f.data, "config", "file"), "dirty")
+	result := f.success(t, "recover")
+	if result["recoveryResult"] != "retained_current" || result["dataRestored"] != true {
+		t.Fatal(result)
+	}
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+	checkText(t, filepath.Join(f.data, "config", "file"), "config")
+	f.m.FailureEvidence.T02YanksStatus = "ok"
+	f.success(t, "recover")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
 }

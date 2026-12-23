@@ -289,7 +289,7 @@ func TestCandidateCommands_UnsolvableMapsExitCodeAndNonRetryable(t *testing.T) {
 			return uv.CandidateSolveResult{}, &commandError{
 				code:    protocol.CodeDependencyUnsolvable,
 				stage:   protocol.StageCandidateSolve,
-				message: "全部包索引源均已查清，当前依赖组合无可行解",
+				message: "当前插件及依赖的版本要求无法同时满足",
 				details: map[string]any{"outcome": "unsolvable"},
 				cause:   errors.New("unsolvable"),
 			}

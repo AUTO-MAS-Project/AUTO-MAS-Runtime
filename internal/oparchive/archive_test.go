@@ -5,7 +5,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
@@ -221,6 +224,24 @@ func TestInstall_SecondDirectoryFailureIsRetryable(t *testing.T) {
 	}
 }
 
+// 普通 Windows 账号可能没有创建符号链接的权限，此时用目录联接验证替换后的路径不会被清理。
+func replaceWithDirectoryLink(t *testing.T, target, link string) {
+	t.Helper()
+	const privilegeNotHeld = syscall.Errno(1314) // Windows ERROR_PRIVILEGE_NOT_HELD
+	if err := os.Symlink(target, link); err == nil {
+		return
+	} else if runtime.GOOS != "windows" || !errors.Is(err, privilegeNotHeld) {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), "pwsh", "-NoProfile", "-NonInteractive", "-Command",
+		`New-Item -ItemType Junction -Path $env:MAS_TEST_LINK -Target $env:MAS_TEST_TARGET -ErrorAction Stop | Out-Null`)
+	cmd.Env = append(os.Environ(), "MAS_TEST_LINK="+link, "MAS_TEST_TARGET="+target)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create junction: %v: %s", err, out)
+	}
+}
+
 func TestRestoreCleanup_RejectsReplacedDirectories(t *testing.T) {
 	for _, prefix := range []string{".operation-restore-", ".operation-displaced-"} {
 		for _, kind := range []string{"directory", "symlink"} {
@@ -237,9 +258,7 @@ func TestRestoreCleanup_RejectsReplacedDirectories(t *testing.T) {
 					t.Fatal(err)
 				}
 				if kind == "symlink" {
-					if err := os.Symlink(dir+"-moved", dir); err != nil {
-						t.Fatal(err)
-					}
+					replaceWithDirectoryLink(t, dir+"-moved", dir)
 				} else {
 					writeFile(t, dir, "replacement", "preserve")
 				}
@@ -268,5 +287,44 @@ func TestQuiescentBackup_RejectsOrphanedWAL(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, archiveName(operationID))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("published path: %v", err)
+	}
+}
+
+func TestLifecycleBackupRetainsPreChangePoint(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "config/entry.yaml", "before")
+	before, err := Backup(t.Context(), root, operationID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before.Executor = "python_online"
+	before.VerifiedAtStop = "pending"
+	before.Lifecycle = true
+	writeFile(t, root, "config/entry.yaml", "after")
+	if _, err = Backup(t.Context(), root, operationID, &before); err == nil {
+		t.Fatal("accepted absent final evidence")
+	}
+	before.PostDigest, err = scan(t.Context(), root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked, err := Backup(t.Context(), root, operationID, &before)
+	if err != nil || checked.ArchiveSHA256 != before.ArchiveSHA256 || checked.VerifiedAtStop != "reused" {
+		t.Fatalf("overwritten backup: %+v %v", checked, err)
+	}
+	if err = VerifyAtStop(t.Context(), root, operationID, checked); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, root, "config/entry.yaml", "unexpected")
+	if err = VerifyAtStop(t.Context(), root, operationID, checked); !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("late write: %v", err)
+	}
+	var audit restoreAudit
+	if err = Restore(t.Context(), restoreLayout(t, t.TempDir()), root, operationID, checked, &audit); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "config", "entry.yaml"))
+	if err != nil || string(got) != "before" {
+		t.Fatalf("restored %q, %v", got, err)
 	}
 }

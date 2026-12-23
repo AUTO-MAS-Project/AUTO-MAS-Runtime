@@ -29,6 +29,8 @@ var directories = []string{"config", "data", "history"}
 var sha256Tag = regexp.MustCompile("^sha256:[0-9a-f]{64}$")
 
 type Record struct {
+	Lifecycle                       bool     `json:"lifecycle,omitempty"`
+	PostDigest                      string   `json:"postDigest,omitempty"`
 	Executor                        string   `json:"executor"`
 	BackupID                        string   `json:"backupId"`
 	ArchivePath                     string   `json:"archivePath"`
@@ -322,6 +324,9 @@ func checkRecord(id string, r Record) error {
 	if r.BackupID != id || r.ArchivePath != archiveName(id) || !sha256Tag.MatchString(r.ArchiveSHA256) || !slices.Equal(r.Directories, directories) {
 		return errors.New("backup does not identify the operation archive")
 	}
+	if r.Lifecycle && (r.Executor != "python_online" || r.VerifiedAtStop == "rebacked_up" || !r.RestoreRequiredBeforeConfigLoad || (r.VerifiedAtStop != "pending" && !sha256Tag.MatchString(r.PostDigest))) || !r.Lifecycle && r.PostDigest != "" {
+		return errors.New("invalid lifecycle archive checkpoint")
+	}
 	switch r.Executor {
 	case "python_online":
 		if !slices.Contains([]string{"pending", "reused", "rebacked_up"}, r.VerifiedAtStop) {
@@ -374,6 +379,9 @@ func VerifyAtStop(ctx context.Context, root, id string, r Record) error {
 	if err != nil {
 		return err
 	}
+	if r.Lifecycle {
+		watermark = r.PostDigest
+	}
 	if current != watermark {
 		return ErrSourceChanged
 	}
@@ -398,6 +406,14 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 			return Record{}, errors.New("invalid online executor")
 		}
 		result = *online
+		// 执行后的变更只能与旧端最后刷盘的清单比较，禁止重备覆盖原归档。
+		if result.Lifecycle {
+			result.VerifiedAtStop = "reused"
+			if err := VerifyAtStop(ctx, root, id, result); err != nil {
+				return Record{}, err
+			}
+			return result, nil
+		}
 		_, watermark, err := inspect(dest, online.ArchiveSHA256, "")
 		if err == nil && watermark != "" {
 			current, err := scan(ctx, root, nil)

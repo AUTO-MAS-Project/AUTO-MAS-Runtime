@@ -316,10 +316,17 @@ func verifyLockForInput(lockBytes []byte, input SolverInput, target resolvedTarg
 		}
 	}
 
+	removed := make(map[string]bool, len(input.ExcludedPackages))
+	for _, pkg := range input.ExcludedPackages {
+		removed[normalizePackageName(pkg)] = true
+	}
 	reachedCanonical := make(map[string]struct{}, len(reachedList))
 	wheels := make([]LockedWheelRecord, 0, len(reachedList))
 	for _, entry := range reachedList {
 		canon := normalizePackageName(entry.Name)
+		if removed[canon] {
+			return nil, fmt.Errorf("lockfile contains excluded package %s", canon)
+		}
 		reachedCanonical[canon] = struct{}{}
 		if blocked, ok := excluded[canon]; ok {
 			if _, hit := blocked[strings.TrimSpace(entry.Version)]; hit {

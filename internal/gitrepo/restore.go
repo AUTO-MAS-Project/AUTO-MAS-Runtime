@@ -368,7 +368,11 @@ func VerifyTrackedCheckout(ctx context.Context, layout *config.Layout, dir, comm
 		if !filepath.IsLocal(filepath.FromSlash(file.Name)) {
 			return errors.New("invalid tracked source path")
 		}
-		match, err := trackedSourceMatches(ctx, readFile, file, filepath.Join(dir, filepath.FromSlash(file.Name)))
+		read := readFile
+		if runtime.GOOS == "windows" && isCheckoutScript(file.Name) {
+			read = scriptCheckoutReader(tree, file, readFile)
+		}
+		match, err := trackedSourceMatches(ctx, read, file, filepath.Join(dir, filepath.FromSlash(file.Name)))
 		if err != nil {
 			return err
 		}
