@@ -159,9 +159,7 @@ func (s *DependenciesService) syncWithRelay(
 		// 重新下载后仍对不上就与缓存无关（文件被别的程序改动，或包自带的 RECORD 不对），只留痕不判失败。
 		if runErr == nil && uvResult.ExitCode == 0 {
 			if damaged := damagedFiles(ctx, request); len(damaged) > 0 {
-				relayLogf(request.RelayLog, "warning", "reinstalled environment still differs from RECORD", map[string]any{
-					"damagedCount": len(damaged), "damagedFiles": damaged[:min(len(damaged), maxLoggedDamagedFiles)],
-				})
+				logDamagedFiles(request, "reinstalled environment still differs from RECORD", damaged)
 			}
 		}
 	}
@@ -234,6 +232,13 @@ func damagedFiles(ctx context.Context, request DependenciesRequest) []string {
 		return nil
 	}
 	return mismatches
+}
+
+// logDamagedFiles 写一条列出损坏条目的警告诊断。
+func logDamagedFiles(request DependenciesRequest, message string, damaged []string) {
+	relayLogf(request.RelayLog, "warning", message, map[string]any{
+		"damagedCount": len(damaged), "damagedFiles": damaged[:min(len(damaged), maxLoggedDamagedFiles)],
+	})
 }
 
 func hasRelayTransferFailure(summary relay.Summary) bool {

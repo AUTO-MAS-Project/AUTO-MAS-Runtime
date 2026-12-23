@@ -278,21 +278,26 @@ func TestDependencies_RelayRefreshesDamagedCache(t *testing.T) {
 }
 
 // TestDependencies_OfflineRejectsDamagedCache 锁定离线从零装出的环境也要核对：缓存已坏时删掉环境并报错，
-// 不把它标成就绪；沿用现有环境的同步不核对，也不删。
+// 不把它标成就绪；uv 装到一半报错（元数据坏）时同样删掉，否则之后的同步会沿用半个环境。
+// 沿用现有环境的同步不核对，也不删。
 func TestDependencies_OfflineRejectsDamagedCache(t *testing.T) {
 	for _, test := range []struct {
-		name     string
-		content  string
-		existing bool
-		wantErr  bool
+		name      string
+		content   string
+		existing  bool
+		responses []fakeRunnerResponse
+		wantKind  string
 	}{
 		{name: "intact", content: "value = 1\n"},
-		{name: "damaged", content: "broken", wantErr: true},
+		{name: "damaged", content: "broken", wantKind: "offline_cache_damaged"},
+		{name: "uv fails halfway", content: "value = 1\n", wantKind: "offline_cache_miss",
+			responses: []fakeRunnerResponse{{}, {result: UVResult{ExitCode: 2}, err: errors.New("uv sync failed")}}},
 		{name: "existing environment is not checked", content: "broken", existing: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newMirrorSyncFixture(t)
 			fixture.service.remover = managedTreeRemover{layout: fixture.layout}
+			fixture.runner.responses = test.responses
 			venv := fixture.layout.VenvDir()
 			sitePackages := sitePackagesDir(venv, PythonVersion{Major: 3, Minor: 12})
 			existing := venv
@@ -319,8 +324,16 @@ func TestDependencies_OfflineRejectsDamagedCache(t *testing.T) {
 					}
 				}
 			}
-			_, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{Offline: true}))
-			if !test.wantErr {
+			var logged []string
+			request := fixture.request(t, mirror.PolicySpec{Offline: true})
+			request.RelayLog = func(_, _ string, fields map[string]any) {
+				logged, _ = fields["damagedFiles"].([]string)
+			}
+			_, err := fixture.service.Sync(t.Context(), request)
+			if named := len(logged) == 1 && strings.Contains(logged[0], "demo.py"); named != (test.wantKind == "offline_cache_damaged") {
+				t.Errorf("logged damaged files = %q", logged)
+			}
+			if test.wantKind == "" {
 				if err != nil {
 					t.Fatalf("Sync() error = %v", err)
 				}
@@ -328,8 +341,8 @@ func TestDependencies_OfflineRejectsDamagedCache(t *testing.T) {
 			}
 			var structured *Error
 			if !errors.As(err, &structured) || structured.Code() != protocol.CodeNetworkUnavailable ||
-				structured.Details()["failureKind"] != "offline_cache_damaged" {
-				t.Fatalf("Sync() error = %v, want NETWORK_UNAVAILABLE with offline_cache_damaged", err)
+				structured.Details()["failureKind"] != test.wantKind {
+				t.Fatalf("Sync() error = %v, want NETWORK_UNAVAILABLE with %s", err, test.wantKind)
 			}
 			if _, err := os.Lstat(venv); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("damaged environment still present: %v", err)

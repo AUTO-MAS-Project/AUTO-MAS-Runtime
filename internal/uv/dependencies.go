@@ -230,6 +230,12 @@ func (s *DependenciesService) syncOffline(
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return DependenciesResult{}, err
 		}
+		// 缓存里的元数据写坏时 uv 装到一半才报错；留着半个环境，联网后的同步会沿用它而一直失败。
+		if empty && !environmentEmpty(request) {
+			if err := s.removeEnvironment(ctx, request, "remove partial offline environment"); err != nil {
+				return DependenciesResult{}, err
+			}
+		}
 		return DependenciesResult{}, newError(
 			protocol.CodeNetworkUnavailable,
 			protocol.StageDependenciesSync,
@@ -243,6 +249,7 @@ func (s *DependenciesService) syncOffline(
 	}
 	if empty {
 		if damaged := damagedFiles(ctx, request); len(damaged) > 0 {
+			logDamagedFiles(request, "offline environment differs from RECORD, removing it", damaged)
 			// 离线换不回正确内容。先删再报错：留着坏环境，下次同步会当成现有环境沿用而不再核对。
 			if err := s.removeEnvironment(ctx, request, "remove damaged offline environment"); err != nil {
 				return DependenciesResult{}, err
