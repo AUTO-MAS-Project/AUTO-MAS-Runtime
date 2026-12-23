@@ -21,6 +21,9 @@ import (
 // relaySourceKey 是中继路径在 MirrorAttempt / details 里的源标识；真实来源由 relay.Summary.BySource 给出。
 const relaySourceKey = "relay"
 
+// maxLoggedDamagedFiles 限制一条诊断里列出的损坏条目数，总数另记。
+const maxLoggedDamagedFiles = 20
+
 // relaySession 是依赖同步与 Python 安装消费的最小中继能力；生产实现是 *relay.Server。
 type relaySession interface {
 	BaseURL() string
@@ -153,6 +156,14 @@ func (s *DependenciesService) syncWithRelay(
 		}
 		relayRequest.refresh = true
 		uvResult, runErr = s.runStagedSyncWithEnvironment(ctx, relayRequest, rewrite, lock, projectFile, environment)
+		// 重新下载后仍对不上就与缓存无关（文件被别的程序改动，或包自带的 RECORD 不对），只留痕不判失败。
+		if runErr == nil && uvResult.ExitCode == 0 {
+			if damaged := damagedFiles(ctx, request); len(damaged) > 0 {
+				relayLogf(request.RelayLog, "warning", "reinstalled environment still differs from RECORD", map[string]any{
+					"damagedCount": len(damaged), "damagedFiles": damaged[:min(len(damaged), maxLoggedDamagedFiles)],
+				})
+			}
+		}
 	}
 	summary := session.Summary()
 	if runErr == nil && uvResult.ExitCode == 0 {
@@ -209,12 +220,20 @@ func cacheSuspect(ctx context.Context, request DependenciesRequest, result UVRes
 	if runErr != nil || result.ExitCode != 0 {
 		return result.ExitCode > 0 && len(summary.Failures) == 0
 	}
+	return len(damagedFiles(ctx, request)) > 0
+}
+
+// damagedFiles 按 RECORD 核对从零装出的环境，返回对不上的条目；环境为空或核对不了时返回空。
+func damagedFiles(ctx context.Context, request DependenciesRequest) []string {
 	if environmentEmpty(request) {
-		return false
+		return nil
 	}
 	target := resolvedTarget{pyVer: parsePythonVersionLoose(request.PythonVersion)}
 	_, _, mismatches, err := verifyInstalledEnvironment(ctx, request.ProjectEnvDir, SolverInput{}, target, markerEnvironment{}, nil, true, nil)
-	return err == nil && ctx.Err() == nil && len(mismatches) > 0
+	if err != nil || ctx.Err() != nil {
+		return nil
+	}
+	return mismatches
 }
 
 func hasRelayTransferFailure(summary relay.Summary) bool {

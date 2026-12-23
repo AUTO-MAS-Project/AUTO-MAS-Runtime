@@ -178,6 +178,7 @@ func TestDependencies_RelayRefreshesDamagedCache(t *testing.T) {
 		name        string
 		existing    bool
 		damaged     bool
+		stillBad    bool
 		responses   []fakeRunnerResponse
 		failures    []relay.FileFailure
 		wantRefresh bool
@@ -185,6 +186,7 @@ func TestDependencies_RelayRefreshesDamagedCache(t *testing.T) {
 	}{
 		{name: "fresh and intact"},
 		{name: "fresh and damaged", damaged: true, wantRefresh: true},
+		{name: "still damaged after refresh", damaged: true, stillBad: true, wantRefresh: true},
 		{name: "existing environment is not checked", existing: true, damaged: true},
 		{name: "uv rejects the cached package", responses: []fakeRunnerResponse{{}, failed, {}}, wantRefresh: true},
 		{name: "network failure is not retried", responses: []fakeRunnerResponse{{}, failed}, wantErr: true,
@@ -226,6 +228,9 @@ func TestDependencies_RelayRefreshesDamagedCache(t *testing.T) {
 					if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
 						t.Errorf("suspect environment still present before refresh: %v", err)
 					}
+					if test.stillBad {
+						files["demo.py"] = "broken"
+					}
 				} else {
 					files["leftover.py"] = ""
 					if test.damaged {
@@ -239,8 +244,19 @@ func TestDependencies_RelayRefreshesDamagedCache(t *testing.T) {
 					}
 				}
 			}
-			if _, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{})); (err != nil) != test.wantErr {
+			// 重装后仍对不上不判失败（可能是包自带的 RECORD 就不对），但要在日志里点名文件。
+			var stillBad []string
+			request := fixture.request(t, mirror.PolicySpec{})
+			request.RelayLog = func(_, _ string, fields map[string]any) {
+				if files, ok := fields["damagedFiles"].([]string); ok {
+					stillBad = files
+				}
+			}
+			if _, err := fixture.service.Sync(t.Context(), request); (err != nil) != test.wantErr {
 				t.Fatalf("Sync() error = %v, want error = %v", err, test.wantErr)
+			}
+			if named := len(stillBad) == 1 && strings.Contains(stillBad[0], "demo.py"); named != test.stillBad {
+				t.Errorf("logged damaged files = %q, want demo.py named = %v", stillBad, test.stillBad)
 			}
 			var syncs [][]string
 			for _, call := range fixture.runner.calls {
@@ -260,6 +276,68 @@ func TestDependencies_RelayRefreshesDamagedCache(t *testing.T) {
 		})
 	}
 }
+
+// TestDependencies_OfflineRejectsDamagedCache 锁定离线从零装出的环境也要核对：缓存已坏时删掉环境并报错，
+// 不把它标成就绪；沿用现有环境的同步不核对，也不删。
+func TestDependencies_OfflineRejectsDamagedCache(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		content  string
+		existing bool
+		wantErr  bool
+	}{
+		{name: "intact", content: "value = 1\n"},
+		{name: "damaged", content: "broken", wantErr: true},
+		{name: "existing environment is not checked", content: "broken", existing: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newMirrorSyncFixture(t)
+			fixture.service.remover = managedTreeRemover{layout: fixture.layout}
+			venv := fixture.layout.VenvDir()
+			sitePackages := sitePackagesDir(venv, PythonVersion{Major: 3, Minor: 12})
+			existing := venv
+			if test.existing {
+				existing = filepath.Join(sitePackages, "installed-1.0.dist-info")
+			}
+			if err := errors.Join(os.RemoveAll(venv), os.MkdirAll(existing, 0o700)); err != nil {
+				t.Fatal(err)
+			}
+			fixture.runner.onRun = func(args []string, _ RunOptions) {
+				if args[0] != "sync" {
+					return
+				}
+				digest := sha256.Sum256([]byte("value = 1\n"))
+				for name, text := range map[string]string{
+					"demo.py":                     test.content,
+					"demo-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n",
+					"demo-1.0.dist-info/RECORD": fmt.Sprintf("demo.py,sha256=%s,10\ndemo-1.0.dist-info/RECORD,,\n",
+						base64.RawURLEncoding.EncodeToString(digest[:])),
+				} {
+					path := filepath.Join(sitePackages, filepath.FromSlash(name))
+					if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte(text), 0o600)); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			_, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{Offline: true}))
+			if !test.wantErr {
+				if err != nil {
+					t.Fatalf("Sync() error = %v", err)
+				}
+				return
+			}
+			var structured *Error
+			if !errors.As(err, &structured) || structured.Code() != protocol.CodeNetworkUnavailable ||
+				structured.Details()["failureKind"] != "offline_cache_damaged" {
+				t.Fatalf("Sync() error = %v, want NETWORK_UNAVAILABLE with offline_cache_damaged", err)
+			}
+			if _, err := os.Lstat(venv); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("damaged environment still present: %v", err)
+			}
+		})
+	}
+}
+
 func TestDependencies_RelayLimitsConcurrentDownloads(t *testing.T) {
 	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39172"}
 	fixture := newRelayFixture(t, &fakeRelayFactory{session: session})

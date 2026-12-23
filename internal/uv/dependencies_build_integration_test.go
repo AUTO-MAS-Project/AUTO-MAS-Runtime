@@ -267,6 +267,14 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 				}
 				artifactOutage.Store(false)
 				rebuild(2)
+				// 离线时换不回正确内容：要报错而不是把坏环境标成就绪，联网后的普通同步再恢复。
+				damage(plainFile)
+				offline := fixture.request(t, mirror.PolicySpec{Offline: true})
+				offline.PythonVersion = request.PythonVersion
+				if _, err := service.Sync(ctx, offline); err == nil {
+					t.Error("offline Sync() error = nil with a damaged cache")
+				}
+				rebuild(2)
 				// 构建依赖的索引全部不可用时必须失败，不得越过中继去访问官方源。
 				indexOutage.Store(true)
 				if err := errors.Join(os.RemoveAll(fixture.layout.VenvDir()), os.RemoveAll(fixture.layout.UVCacheDir())); err != nil {

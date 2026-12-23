@@ -220,6 +220,7 @@ func (s *DependenciesService) syncOffline(
 	ctx context.Context,
 	request DependenciesRequest,
 ) (DependenciesResult, error) {
+	empty := environmentEmpty(request)
 	result, err := s.runner.Run(
 		ctx,
 		request.syncArguments(request.ProjectDir, ""),
@@ -239,6 +240,26 @@ func (s *DependenciesService) syncOffline(
 			}),
 			nonNilRunError(err),
 		)
+	}
+	if empty {
+		if damaged := damagedFiles(ctx, request); len(damaged) > 0 {
+			// 离线换不回正确内容。先删再报错：留着坏环境，下次同步会当成现有环境沿用而不再核对。
+			if err := s.removeEnvironment(ctx, request, "remove damaged offline environment"); err != nil {
+				return DependenciesResult{}, err
+			}
+			return DependenciesResult{}, newError(
+				protocol.CodeNetworkUnavailable,
+				protocol.StageDependenciesSync,
+				"离线缓存已损坏，需要联网重新下载依赖",
+				map[string]any{
+					"failureKind":  "offline_cache_damaged",
+					"sourceKind":   mirror.KindPackageIndex.String(),
+					"attemptCount": 1,
+					"damagedCount": len(damaged),
+				},
+				errors.New("offline environment differs from RECORD"),
+			)
+		}
 	}
 	return DependenciesResult{
 		LockfileChecked: true,
