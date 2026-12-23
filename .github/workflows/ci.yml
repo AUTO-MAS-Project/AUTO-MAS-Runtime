@@ -36,6 +36,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -70,15 +71,26 @@ jobs:
           go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
           if ($LASTEXITCODE -ne 0) { throw "vulnerability check failed" }
 
+      - name: Verify changes to Windows CI in normal mode
+        if: github.event_name == 'pull_request'
+        run: |
+          # 仅验证编排自身的变更。普通代码 PR 保持 #62 的去重行为。
+          $changed = @(git diff --no-renames --name-only 'HEAD^1' HEAD -- '.github/workflows/ci.yml' 'scripts/*-windows-gates.ps1')
+          if ($LASTEXITCODE -ne 0 -or $changed.Count -gt 0) {
+            pwsh -NoLogo -NoProfile -NonInteractive -File scripts/test-windows-gates.ps1
+            if ($LASTEXITCODE -ne 0) { throw "Windows gate checks failed" }
+            go test ./... -count=1
+            if ($LASTEXITCODE -ne 0) { throw "Windows tests failed" }
+          } else {
+            Write-Host 'Windows CI unchanged. Running the standard race and concurrency gates below.'
+          }
+
       - name: Run race and concurrency gates
         run: |
           $gccBin = Split-Path -Parent (Get-Command gcc -ErrorAction Stop).Source
           $env:PATH = "$gccBin;$env:PATH"
           $env:CGO_ENABLED = '1'
-          go test -race ./... -count=1
-          if ($LASTEXITCODE -ne 0) { throw "race tests failed" }
-          go test ./internal/protocol ./internal/lock ./internal/state ./internal/process -count=100
-          if ($LASTEXITCODE -ne 0) { throw "repeated tests failed" }
+          ./scripts/verify-windows-gates.ps1
 
       - name: Smoke test and check diff
         env:
