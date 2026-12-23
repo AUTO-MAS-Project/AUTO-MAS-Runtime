@@ -184,10 +184,11 @@ if ($unformatted) { $unformatted; throw "gofmt found unformatted files" }
 
 ### 5.4 CI
 
-`.github/workflows/ci.yml`：push / PR 触发，`windows-latest` + `pwsh`，
-步骤 = checkout → setup-go（固定 Go 1.26.12）→ gofmt 检查 → `go vet` → `go build` → `go test` → 固定版本 `govulncheck`。
-本地基础验证门与 CI 保持一致；race detector 是并发相关改动的本地追加门，当前 CI 未覆盖，
-不得把本机 race 结果表述成 CI 证据。
+`.github/workflows/ci.yml` 在主干推送、PR 和手动运行时校验 Windows、Linux 和 macOS。
+Windows 使用 Go 1.26.12，在格式、静态检查、构建和 `govulncheck` 后，同机并行执行
+`go test -race ./... -count=1` 和 protocol、lock、state、process 四包的百轮测试。
+两项都通过后才能进入冒烟检查。修改本工作流或无法确认合并差异的 PR 额外执行完整的普通模式测试。
+本机仍需执行 5.2 的普通测试，并区分本机和远端验证证据。
 
 ---
 
