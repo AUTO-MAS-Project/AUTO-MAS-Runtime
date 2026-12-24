@@ -161,17 +161,7 @@ func (s *DependenciesService) Check(
 		}
 		return DependenciesResult{}, dependencyCheckError(interpreterResult, err)
 	}
-	result, err := s.runner.Run(ctx, []string{
-		"sync",
-		"--project",
-		request.ProjectDir,
-		"--python",
-		request.PythonVersion,
-		"--check",
-		"--locked",
-		"--no-default-groups",
-		"--no-install-workspace",
-	}, withOfflineUV(s.runOptions(request, protocol.StageDependenciesCheck)))
+	result, err := s.checkInstalled(ctx, request, protocol.StageDependenciesCheck)
 	if err != nil || result.ExitCode != 0 {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return DependenciesResult{}, err
@@ -184,6 +174,21 @@ func (s *DependenciesService) Check(
 		return DependenciesResult{}, installMarkError(err)
 	}
 	return DependenciesResult{LockfileChecked: true, Synchronized: !unverified}, nil
+}
+
+// checkInstalled 让 uv 只读比较环境里的包与锁；退出码非 0 表示同步会改动环境。
+func (s *DependenciesService) checkInstalled(ctx context.Context, request DependenciesRequest, stage protocol.Stage) (UVResult, error) {
+	return s.runner.Run(ctx, []string{
+		"sync",
+		"--project",
+		request.ProjectDir,
+		"--python",
+		request.PythonVersion,
+		"--check",
+		"--locked",
+		"--no-default-groups",
+		"--no-install-workspace",
+	}, withOfflineUV(s.runOptions(request, stage)))
 }
 
 // Sync 在只读锁文件检查通过后执行锁定依赖同步。

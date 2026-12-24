@@ -159,6 +159,10 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 				"    { name = \"runtime-test-plain\", specifier = \"==1.0\" },\n", "", 1)
 			plainStart, sdistStart := strings.Index(trimmedLock, "[[package]]\nname = \"runtime-test-plain\""), strings.Index(trimmedLock, "[[package]]\nname = \"runtime-test-sdist\"")
 			trimmedLock = trimmedLock[:plainStart] + trimmedLock[sdistStart:]
+			// 锁里仍列着 plain 的同一版本，但当前平台不再安装它。
+			excludedProject := strings.Replace(project, `"runtime-test-plain==1.0"`, `"runtime-test-plain==1.0 ; sys_platform == 'never'"`, 1)
+			excludedLock := strings.NewReplacer(`{ name = "runtime-test-plain" }`, `{ name = "runtime-test-plain", marker = "sys_platform == 'never'" }`,
+				`{ name = "runtime-test-plain", specifier`, `{ name = "runtime-test-plain", marker = "sys_platform == 'never'", specifier`).Replace(lock)
 			runner, err := NewRunner(RunnerConfig{
 				Executable: uvExe, ProjectDir: fixture.layout.RepoDir(), PythonInstallDir: pythonDir,
 				ProjectEnvDir: fixture.layout.VenvDir(), CacheDir: fixture.layout.UVCacheDir(),
@@ -390,7 +394,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 				if _, err := os.Stat(plainFile); err != nil {
 					t.Errorf("offline sync with %s and no mark: %v", name, err)
 				}
-				writeProject(t, fixture.layout, trimmedProject, trimmedLock)
+				writeProject(t, fixture.layout, excludedProject, excludedLock)
 				if _, err := service.Sync(ctx, request); err != nil {
 					t.Errorf("uninstall with %s and no mark error = %v, uv stderr = %s", name, err, realRunner.last.Stderr)
 				}

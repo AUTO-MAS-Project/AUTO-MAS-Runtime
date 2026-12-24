@@ -15,8 +15,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/BurntSushi/toml"
-
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
@@ -107,7 +105,7 @@ func (s *DependenciesService) beginInstall(ctx context.Context, request Dependen
 	if err != nil {
 		return nil, nil, installMarkError(err)
 	}
-	blocked, err := s.uninstallBlocked(request, current.Installed)
+	blocked, err := s.uninstallBlocked(ctx, request, current.Installed)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -247,28 +245,17 @@ func distributionNames(dirs []string) []string {
 	return names
 }
 
-// uninstallBlocked 报告这次同步要卸载或替换的包里有没有 uv 卸载不了的。
-// 锁里仍是同一版本的包 uv 不会去动，RECORD 坏了也不必为它重建环境：离线时可能装不回来。
-func (s *DependenciesService) uninstallBlocked(request DependenciesRequest, installed map[string]string) (bool, error) {
-	stuck := slices.DeleteFunc(slices.Collect(maps.Keys(installed)), request.removable)
-	if len(stuck) == 0 {
+// uninstallBlocked 报告有没有 uv 卸载不了的包，而这次同步又会改动环境。
+// 环境本来就与锁一致时 uv 不会去动那些包，不必为它们重建环境：离线时可能装不回来。
+func (s *DependenciesService) uninstallBlocked(ctx context.Context, request DependenciesRequest, installed map[string]string) (bool, error) {
+	if !slices.ContainsFunc(slices.Collect(maps.Keys(installed)), func(dir string) bool { return !request.removable(dir) }) {
 		return false, nil
 	}
-	text, _, err := s.readSyncInputs(request)
-	if err != nil {
-		return false, err
+	result, err := s.checkInstalled(ctx, request, protocol.StageDependenciesSync)
+	if result.ExitCode > 0 && ctx.Err() == nil {
+		return true, nil
 	}
-	var lock lockDocument
-	if _, err := toml.Decode(text, &lock); err != nil {
-		return false, newError(protocol.CodeLockfileInvalid, protocol.StageDependenciesSync, "项目锁文件格式损坏", map[string]any{"failureKind": "lockfile_syntax"}, err)
-	}
-	return slices.ContainsFunc(stuck, func(dir string) bool {
-		_, version, _ := strings.Cut(dir[:len(dir)-len(".dist-info")], "-")
-		name := distributionNames([]string{dir})[0]
-		return !slices.ContainsFunc(lock.Packages, func(locked lockPackage) bool {
-			return normalizePackageName(locked.Name) == name && locked.Version == version
-		})
-	}), nil
+	return false, err
 }
 
 // removable 报告 uv 能否照 RECORD 卸载这个包：文件存在且非空，UTF-8、每行三列、大小为空或非负整数。
