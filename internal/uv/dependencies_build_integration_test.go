@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -203,7 +204,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 				t.Errorf("requests backend index/artifact=%d/%d helper=%d/%d external=%d, want both build dependencies and no external requests",
 					backendIndexes.Load(), backendArtifacts.Load(), helperIndexes.Load(), helperArtifacts.Load(), rejected.Load())
 			}
-			installed := filepath.Join(fixture.layout.VenvDir(), "Lib", "site-packages", "runtime_test_sdist.py")
+			installed := filepath.Join(sitePackagesDir(fixture.layout.VenvDir(), PythonVersion{Major: 3, Minor: 12}), "runtime_test_sdist.py")
 			if _, err := os.Stat(installed); err != nil {
 				t.Errorf("built package Stat() error = %v", err)
 			}
@@ -268,6 +269,10 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 					removeVenv()
 					sync("rebuild from damaged "+filepath.Base(name), 1)
 				}
+				// 空的 RECORD 不会让 uv 失败，它只补上自己写的几行，之后就不知道该卸载哪些文件。
+				truncateCachedFile(t, fixture.layout.UVCacheDir(), recordFile)
+				removeVenv()
+				sync("rebuild from empty RECORD", 1)
 
 				// 环境里还有别的包时增量装回：同样要核对新装的包。
 				for _, name := range []string{"runtime_test_plain.py", metadataFile, recordFile} {
@@ -324,23 +329,76 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 			}
 			sync("sync after cancelled verification", 1)
 
-			// 装完没核对就断电，uv 刚写进环境的 RECORD 是零字节：uv 读不懂它就无法重装或卸载这个包。
-			breakRecord := func() {
+			// 安装中途停下后包记录不可信：RECORD 写坏、截断、为空或丢失，或 dist-info 已删而模块还在。
+			// uv 会照着清理并退出 0，留下旧文件；这里要求同步与卸载之后环境都与锁一致。
+			installedRecord := filepath.Join(filepath.Dir(installed), recordFile)
+			wantDownloads := int32(0)
+			if !test.relay {
+				wantDownloads = 1 // 直连镜像时绕开缓存重装，缓存里的坏文件还在。
+			}
+			assertUninstalled := func(label string) {
 				t.Helper()
-				installedRecord := filepath.Join(filepath.Dir(installed), recordFile)
-				if err := errors.Join(os.WriteFile(installedRecord, make([]byte, 300), 0o600), os.WriteFile(fixture.layout.DependencyCheckFile(), []byte("interrupted"), 0o600)); err != nil {
-					t.Fatal(err)
+				for _, path := range []string{plainFile, filepath.Dir(installedRecord)} {
+					if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("%s: Stat(%q) error = %v, want not exist", label, path, err)
+					}
+				}
+				if check, err := service.Check(ctx, request); err != nil || !check.Synchronized {
+					t.Errorf("%s: Check() = %+v, %v, want synchronized", label, check, err)
 				}
 			}
-			breakRecord()
-			sync("sync with unreadable installed RECORD", 1)
-			breakRecord()
-			writeProject(t, fixture.layout, trimmedProject, trimmedLock)
-			if _, err := service.Sync(ctx, request); err != nil {
-				t.Errorf("uninstall with unreadable RECORD error = %v, uv stderr = %s", err, realRunner.last.Stderr)
+			for name, breakRecord := range map[string]func() error{
+				"zeroed RECORD":  func() error { return os.WriteFile(installedRecord, make([]byte, 300), 0o600) },
+				"empty RECORD":   func() error { return os.WriteFile(installedRecord, nil, 0o600) },
+				"missing RECORD": func() error { return os.Remove(installedRecord) },
+				"truncated RECORD": func() error {
+					content, err := os.ReadFile(installedRecord)
+					before, _, _ := strings.Cut(string(content), "runtime_test_plain.py,")
+					return errors.Join(err, os.WriteFile(installedRecord, []byte(before), 0o600))
+				},
+				"missing dist-info": func() error { return os.RemoveAll(filepath.Dir(installedRecord)) },
+			} {
+				interrupt := func() {
+					t.Helper()
+					if err := errors.Join(breakRecord(), os.WriteFile(fixture.layout.DependencyCheckFile(), []byte(`{"installed":{}}`), 0o600)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				interrupt()
+				sync("sync after "+name, wantDownloads)
+				interrupt()
+				writeProject(t, fixture.layout, trimmedProject, trimmedLock)
+				if _, err := service.Sync(ctx, request); err != nil {
+					t.Errorf("uninstall after %s error = %v, uv stderr = %s", name, err, realRunner.last.Stderr)
+				}
+				assertUninstalled("uninstall after " + name)
+				writeProject(t, fixture.layout, project, lock)
+				sync("reinstall after "+name, wantDownloads)
 			}
-			writeProject(t, fixture.layout, project, lock)
 
+			// 卸载时文件被占用：uv 已删掉 dist-info 才失败，再跑一次它会当作已经卸载。松开后必须清干净。
+			if runtime.GOOS == "windows" {
+				inUse, err := os.Open(plainFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeProject(t, fixture.layout, trimmedProject, trimmedLock)
+				if _, err := service.Sync(ctx, request); err == nil {
+					t.Error("Sync() error = nil while a removed package is in use")
+				}
+				if check, err := service.Check(ctx, request); err == nil && check.Synchronized {
+					t.Error("Check() reports synchronized with a half removed package")
+				}
+				if err := inUse.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := service.Sync(ctx, request); err != nil {
+					t.Errorf("Sync() after release error = %v, uv stderr = %s", err, realRunner.last.Stderr)
+				}
+				assertUninstalled("uninstall after release")
+				writeProject(t, fixture.layout, project, lock)
+				sync("reinstall after release", wantDownloads)
+			}
 			if test.relay { // 构建依赖的索引全部不可用时必须失败，不得越过中继去访问官方源。
 				indexOutage.Store(true)
 				if err := errors.Join(os.RemoveAll(fixture.layout.VenvDir()), os.RemoveAll(fixture.layout.UVCacheDir())); err != nil {
@@ -418,6 +476,17 @@ func writeProject(t *testing.T, layout *config.Layout, project, lock string) {
 // damageCachedFile 原地把缓存里解包好的文件写成等长的零字节；与它硬链接的环境文件一起变坏。
 func damageCachedFile(t *testing.T, cacheDir, name string) {
 	t.Helper()
+	overwriteCachedFile(t, cacheDir, name, true)
+}
+
+// truncateCachedFile 原地把缓存里解包好的文件清空。
+func truncateCachedFile(t *testing.T, cacheDir, name string) {
+	t.Helper()
+	overwriteCachedFile(t, cacheDir, name, false)
+}
+
+func overwriteCachedFile(t *testing.T, cacheDir, name string, keepSize bool) {
+	t.Helper()
 	damaged := 0
 	err := filepath.WalkDir(cacheDir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil || entry.IsDir() || !strings.HasSuffix(path, string(os.PathSeparator)+name) {
@@ -428,7 +497,11 @@ func damageCachedFile(t *testing.T, cacheDir, name string) {
 			return err
 		}
 		damaged++
-		return os.WriteFile(path, make([]byte, info.Size()), 0o600)
+		size := info.Size()
+		if !keepSize {
+			size = 0
+		}
+		return os.WriteFile(path, make([]byte, size), 0o600)
 	})
 	if err != nil || damaged == 0 {
 		t.Fatalf("damage cached %s: files = %d, error = %v", name, damaged, err)

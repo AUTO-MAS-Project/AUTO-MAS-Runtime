@@ -79,7 +79,7 @@ func newRelayFixture(t *testing.T, factory *fakeRelayFactory) *mirrorSyncFixture
 	service, err := NewDependenciesService(
 		fixture.layout,
 		fixture.runner,
-		&fakeTreeRemover{},
+		managedTreeRemover{layout: fixture.layout},
 		WithDependenciesStagingRemover(managedTreeRemover{layout: fixture.layout}),
 		WithDependenciesRelay(factory.start),
 	)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -12,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
@@ -23,41 +23,39 @@ import (
 // maxLoggedDamagedFiles 限制一条诊断里列出的损坏条目数，总数另记。
 const maxLoggedDamagedFiles = 20
 
-// syncLocked 安装锁定依赖，并按 RECORD 核对这次装进来的发行包（增补 2 C17 第 2 条）。
+// syncLocked 安装锁定依赖，成功返回时环境与锁一致，这次装入的文件与 RECORD 相符（增补 2 C17 第 2 条）。
 //
-// uv 把缓存里的文件硬链接进环境，环境里的文件写坏（断电、原地改写）会连缓存一起写坏，
-// 而 uv 复用缓存时不再校验内容，会把坏文件原样装回来，重试多少次都一样。
+// uv 只按 dist-info 与 RECORD 认包和清理旧文件。安装中途停下后它们不再可信，照着继续会漏掉旧文件却退出 0，
+// 因此动过一半的环境一律从头重建，不去猜哪些记录还能用。
+// uv 又把缓存里的文件硬链接进环境，写坏的文件会连缓存一起坏、之后原样装回来，因此装完还要核对内容。
 func (s *DependenciesService) syncLocked(ctx context.Context, request DependenciesRequest) (DependenciesResult, error) {
 	if request.callerVerifies {
 		return s.install(ctx, request)
 	}
-	before, err := installedDistributions(request)
+	before, verified, err := s.beginInstall(ctx, request)
 	if err != nil {
-		return DependenciesResult{}, unreadableEnvironmentError(err)
-	}
-	// 候选环境每次从零建、失败即删，只有现役环境会带着没核对完的安装活到下一次操作。
-	live := sameManagedPath(request.ProjectEnvDir, s.layout.VenvDir())
-	if live {
-		pending, err := s.markUnverified(ctx, request.OperationID)
-		if err != nil {
-			return DependenciesResult{}, verificationMarkError(err)
-		}
-		if pending {
-			before = nil
-			if err := dropUnreadableRecords(request); err != nil {
-				return DependenciesResult{}, unreadableEnvironmentError(err)
-			}
-		}
+		return DependenciesResult{}, err
 	}
 	result, err := s.install(ctx, request)
 	if err != nil {
 		return DependenciesResult{}, err
 	}
-	packages, details, err := damagedDistributions(ctx, request, before)
+	installed, err := installedDistributions(request)
 	if err != nil {
 		return DependenciesResult{}, unreadableEnvironmentError(err)
 	}
-	if len(packages) > 0 {
+	if result.retried && removedAny(before, installed) {
+		// 失败的那次可能只卸载了一半，后来成功的那次看不出来。
+		verified = nil
+		if result, err = s.rebuildAndInstall(ctx, request, result); err != nil {
+			return DependenciesResult{}, err
+		}
+	}
+	damaged, details, err := damagedDistributions(ctx, request, verified)
+	if err != nil {
+		return DependenciesResult{}, unreadableEnvironmentError(err)
+	}
+	if len(damaged) > 0 {
 		logDamagedFiles(request, "installed packages differ from RECORD", details)
 		if request.MirrorPolicy.Offline() {
 			return DependenciesResult{}, newError(
@@ -73,11 +71,15 @@ func (s *DependenciesService) syncLocked(ctx context.Context, request Dependenci
 				errors.New("installed packages differ from RECORD"),
 			)
 		}
-		request.reinstall = packages
-		if result, err = s.install(ctx, request); err != nil {
+		request.reinstall = distributionNames(damaged)
+		reinstall := s.installAgain
+		if slices.ContainsFunc(damaged, func(dir string) bool { return !recordParses(filepath.Join(request.sitePackages(), dir, "RECORD")) }) {
+			reinstall = s.rebuildAndInstall
+		}
+		if result, err = reinstall(ctx, request, result); err != nil {
 			return DependenciesResult{}, err
 		}
-		_, details, err = damagedDistributions(ctx, request, before)
+		_, details, err = damagedDistributions(ctx, request, verified)
 		if err != nil {
 			return DependenciesResult{}, unreadableEnvironmentError(err)
 		}
@@ -86,24 +88,81 @@ func (s *DependenciesService) syncLocked(ctx context.Context, request Dependenci
 			logDamagedFiles(request, "reinstalled packages still differ from RECORD", details)
 		}
 	}
-	if live {
-		if err := s.clearUnverified(ctx); err != nil {
-			return DependenciesResult{}, verificationMarkError(err)
-		}
+	if err := s.clearInstallMark(ctx); err != nil {
+		return DependenciesResult{}, installMarkError(err)
 	}
 	return result, nil
 }
 
-// installedDistributions 返回环境里各发行包的 dist-info 目录名与修改时间；环境不存在时为空。
-func installedDistributions(request DependenciesRequest) (map[string]time.Time, error) {
-	entries, err := os.ReadDir(sitePackagesDir(request.ProjectEnvDir, parsePythonVersionLoose(request.PythonVersion)))
+// beginInstall 在安装前落下标记，返回环境里现有的发行包，以及其中不必再核对内容的那些。
+//
+// 标记还在说明上次没做完。环境与标记里记下的一样，说明那次还没动到它，沿用并核对全部内容；
+// 否则删掉环境重建。标记里没有包时也重建：删到一半的环境可能只剩认不出归属的旧文件。
+func (s *DependenciesService) beginInstall(ctx context.Context, request DependenciesRequest) (installed, verified map[string]int64, err error) {
+	current, err := inspectEnvironment(request)
+	if err != nil {
+		return nil, nil, unreadableEnvironmentError(err)
+	}
+	mark, pending, err := s.readInstallMark(ctx)
+	if err != nil {
+		return nil, nil, installMarkError(err)
+	}
+	if !pending {
+		if err := s.writeInstallMark(ctx, current); err != nil {
+			return nil, nil, installMarkError(err)
+		}
+		return current.Installed, current.Installed, nil
+	}
+	if len(mark.Installed) > 0 && mark.SitePackages == current.SitePackages && maps.Equal(mark.Installed, current.Installed) {
+		return current.Installed, nil, nil
+	}
+	relayLogf(request.RelayLog, "warning", "previous dependency sync did not finish, rebuilding environment", nil)
+	_, err = s.Rebuild(ctx, request)
+	return nil, nil, err
+}
+
+// installAgain 再装一次，下载摘要与 previous 合并，仍代表整次同步。
+func (s *DependenciesService) installAgain(ctx context.Context, request DependenciesRequest, previous DependenciesResult) (DependenciesResult, error) {
+	result, err := s.install(ctx, request)
+	if err != nil {
+		return DependenciesResult{}, err
+	}
+	if previous.Relay != nil && result.Relay != nil {
+		merged := previous.Relay.Merge(*result.Relay)
+		result.Relay, result.Source = &merged, dominantSource(merged)
+	}
+	return result, nil
+}
+
+// rebuildAndInstall 删掉受管环境后再装一次；没有坏的包直接取自缓存。
+func (s *DependenciesService) rebuildAndInstall(ctx context.Context, request DependenciesRequest, previous DependenciesResult) (DependenciesResult, error) {
+	if _, err := s.Rebuild(ctx, request); err != nil {
+		return DependenciesResult{}, err
+	}
+	return s.installAgain(ctx, request, previous)
+}
+
+// removedAny 报告 before 里是否有发行包被卸载或替换。
+func removedAny(before, installed map[string]int64) bool {
+	for dir, modified := range before {
+		if now, ok := installed[dir]; !ok || now != modified {
+			return true
+		}
+	}
+	return false
+}
+
+// installedDistributions 返回环境里各发行包的 dist-info 目录名与修改时间（纳秒）；环境不存在时为空。
+// uv 每次安装都新建 dist-info 目录，同版本重装也能由修改时间认出。
+func installedDistributions(request DependenciesRequest) (map[string]int64, error) {
+	entries, err := os.ReadDir(request.sitePackages())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	installed := make(map[string]time.Time)
+	installed := make(map[string]int64)
 	for _, entry := range entries {
 		if !strings.HasSuffix(strings.ToLower(entry.Name()), ".dist-info") {
 			continue
@@ -112,32 +171,29 @@ func installedDistributions(request DependenciesRequest) (map[string]time.Time, 
 		if err != nil {
 			return nil, err
 		}
-		installed[entry.Name()] = info.ModTime()
+		installed[entry.Name()] = info.ModTime().UnixNano()
 	}
 	return installed, nil
 }
 
-// damagedDistributions 核对 before 之后新装或替换的发行包，返回对不上的包名与逐条原因。
-// before 为空时核对整个环境。uv 每次安装都新建 dist-info 目录，同版本重装也能由修改时间认出。
-func damagedDistributions(ctx context.Context, request DependenciesRequest, before map[string]time.Time) (packages, details []string, err error) {
+// damagedDistributions 核对发行包内容，返回对不上的 dist-info 目录名与逐条原因；verified 里没有变过的跳过。
+func damagedDistributions(ctx context.Context, request DependenciesRequest, verified map[string]int64) (damaged, details []string, err error) {
 	installed, err := installedDistributions(request)
 	if err != nil {
 		return nil, nil, err
 	}
-	sitePackages := sitePackagesDir(request.ProjectEnvDir, parsePythonVersionLoose(request.PythonVersion))
+	sitePackages := request.sitePackages()
 	for _, dir := range slices.Sorted(maps.Keys(installed)) {
-		if modified, ok := before[dir]; ok && modified.Equal(installed[dir]) {
+		if modified, ok := verified[dir]; ok && modified == installed[dir] {
 			continue
 		}
-		name, _, _ := strings.Cut(dir, "-")
-		name = normalizePackageName(name)
 		var problems []string
 		if rows, err := readDistRecord(dir, filepath.Join(sitePackages, dir, "RECORD")); err != nil {
 			problems = []string{err.Error()}
 		} else {
 			var batches []recordBatch
 			for start := 0; start < len(rows); start += 32 {
-				batches = append(batches, recordBatch{name, dir, start, rows[start:min(start+32, len(rows))]})
+				batches = append(batches, recordBatch{dir, dir, start, rows[start:min(start+32, len(rows))]})
 			}
 			_, _, problems = verifyRecords(ctx, request.ProjectEnvDir, sitePackages, batches)
 		}
@@ -146,42 +202,34 @@ func damagedDistributions(ctx context.Context, request DependenciesRequest, befo
 			return nil, nil, err
 		}
 		if len(problems) > 0 {
-			packages = append(packages, name)
+			damaged = append(damaged, dir)
 			details = append(details, problems...)
 		}
 	}
-	return packages, details, nil
+	return damaged, details, nil
 }
 
-// dropUnreadableRecords 删掉环境里解析不了的 RECORD。
-//
-// uv 重装或卸载一个包之前要按它清理旧文件，读不懂就直接失败，环境会一直卡在这里；
-// 没有 RECORD 时 uv 只给警告并照常装回。读不到的文件跳过，随后的核对会指出它。
-func dropUnreadableRecords(request DependenciesRequest) error {
-	installed, err := installedDistributions(request)
-	if err != nil || len(installed) == 0 {
-		return err
+func (r DependenciesRequest) sitePackages() string {
+	return sitePackagesDir(r.ProjectEnvDir, parsePythonVersionLoose(r.PythonVersion))
+}
+
+// distributionNames 把 dist-info 目录名换成规范化包名，供 --reinstall-package 使用。
+func distributionNames(dirs []string) []string {
+	names := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		name, _, _ := strings.Cut(dir, "-")
+		names = append(names, normalizePackageName(name))
 	}
-	root, err := os.OpenRoot(sitePackagesDir(request.ProjectEnvDir, parsePythonVersionLoose(request.PythonVersion)))
+	return names
+}
+
+// recordParses 报告 uv 重装前能否解析 RECORD：UTF-8、每行三列、大小为空或非负整数。
+// 解析不了时 uv 直接失败；缺失、为空或不全时照常覆盖同版本的文件，不必重建环境。
+func recordParses(path string) bool {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return true
 	}
-	defer func() { _ = root.Close() }()
-	for dir := range installed {
-		path := filepath.Join(dir, "RECORD")
-		data, err := root.ReadFile(path)
-		if err != nil || recordReadable(data) {
-			continue
-		}
-		if err := root.Remove(path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// recordReadable 按 uv 的要求判断 RECORD 能否解析：UTF-8、每行三列、大小为空或非负整数。
-func recordReadable(data []byte) bool {
 	reader := csv.NewReader(bytes.NewReader(data))
 	reader.FieldsPerRecord = 3
 	rows, err := reader.ReadAll()
@@ -198,23 +246,58 @@ func logDamagedFiles(request DependenciesRequest, message string, damaged []stri
 	})
 }
 
-// markUnverified 在安装前落下「尚未核对完」的标记，返回上次的标记是否还在。
-//
-// 安装落盘后、核对完成前被中断，环境看起来与正常环境没有区别，只能靠这个标记认出来。
-func (s *DependenciesService) markUnverified(ctx context.Context, operationID string) (pending bool, err error) {
-	err = s.withStateFiles(ctx, func(files *filesystem.StateFiles) error {
-		_, err := files.Read(ctx, filesystem.StateDependencyCheck, filesystem.MaxStateFileBytes)
-		if errors.Is(err, filesystem.ErrStateFileNotFound) {
-			_, err = files.WriteAtomic(ctx, filesystem.StateDependencyCheck, []byte(operationID))
-			return err
-		}
-		pending = err == nil
-		return err
-	})
-	return pending, err
+// installMark 是安装前落下、核对完才清除的标记，记下当时环境的样子。
+type installMark struct {
+	// SitePackages 是 site-packages 目录的修改时间：新装的包可能刚写入模块，还没有 dist-info。
+	SitePackages int64 `json:"sitePackages"`
+	// Installed 是当时已装的发行包，见 installedDistributions。
+	Installed map[string]int64 `json:"installed"`
 }
 
-func (s *DependenciesService) clearUnverified(ctx context.Context) error {
+// inspectEnvironment 记下环境现在的样子；环境里没有发行包时为空。
+func inspectEnvironment(request DependenciesRequest) (installMark, error) {
+	installed, err := installedDistributions(request)
+	if err != nil || len(installed) == 0 {
+		return installMark{}, err
+	}
+	info, err := os.Stat(request.sitePackages())
+	if err != nil {
+		return installMark{}, err
+	}
+	return installMark{SitePackages: info.ModTime().UnixNano(), Installed: installed}, nil
+}
+
+// readInstallMark 读取标记；内容写坏时按不知道当时有哪些包处理，由调用方重建环境。
+func (s *DependenciesService) readInstallMark(ctx context.Context) (mark installMark, pending bool, err error) {
+	err = s.withStateFiles(ctx, func(files *filesystem.StateFiles) error {
+		snapshot, err := files.Read(ctx, filesystem.StateDependencyCheck, filesystem.MaxStateFileBytes)
+		if errors.Is(err, filesystem.ErrStateFileNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		pending = true
+		if json.Unmarshal(snapshot.Bytes(), &mark) != nil {
+			mark = installMark{}
+		}
+		return nil
+	})
+	return mark, pending, err
+}
+
+func (s *DependenciesService) writeInstallMark(ctx context.Context, mark installMark) error {
+	payload, err := json.Marshal(mark)
+	if err != nil {
+		return err
+	}
+	return s.withStateFiles(ctx, func(files *filesystem.StateFiles) error {
+		_, err := files.WriteAtomic(ctx, filesystem.StateDependencyCheck, payload)
+		return err
+	})
+}
+
+func (s *DependenciesService) clearInstallMark(ctx context.Context) error {
 	return s.withStateFiles(ctx, func(files *filesystem.StateFiles) error {
 		mark, err := files.Read(ctx, filesystem.StateDependencyCheck, filesystem.MaxStateFileBytes)
 		if err != nil {
@@ -224,7 +307,6 @@ func (s *DependenciesService) clearUnverified(ctx context.Context) error {
 		return err
 	})
 }
-
 func (s *DependenciesService) withStateFiles(ctx context.Context, use func(*filesystem.StateFiles) error) (returnErr error) {
 	files, err := filesystem.NewStateFiles(ctx, s.layout)
 	if err != nil {
@@ -254,7 +336,7 @@ func unreadableEnvironmentError(cause error) error {
 		map[string]any{"failureKind": "environment_unreadable"}, fmt.Errorf("read installed distributions: %w", cause))
 }
 
-func verificationMarkError(cause error) error {
+func installMarkError(cause error) error {
 	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
 		return cause
 	}

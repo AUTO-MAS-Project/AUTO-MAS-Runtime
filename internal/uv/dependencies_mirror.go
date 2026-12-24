@@ -183,6 +183,7 @@ func (s *DependenciesService) syncWithMirrors(
 			Source:          rotationResult.Source.Key(),
 			AttemptCount:    state.attempts,
 			LockRewritten:   !rotationResult.Source.Official(),
+			retried:         state.attempts > 1,
 		}, nil
 	}
 	return DependenciesResult{}, s.mapRotationFailure(ctx, plan, state, rotationErr)

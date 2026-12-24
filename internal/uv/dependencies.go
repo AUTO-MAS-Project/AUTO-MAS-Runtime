@@ -60,6 +60,8 @@ type DependenciesResult struct {
 	LockRewritten bool
 	// Relay 是经中继同步时的下载摘要；没有走中继时为 nil。
 	Relay *relay.Summary
+	// retried 报告成功之前是否有 uv 安装失败过（刷新缓存重试或换源）。
+	retried bool
 }
 
 // DependenciesService 负责锁文件契约、项目模式同步和 managed venv 重建。
@@ -177,7 +179,7 @@ func (s *DependenciesService) Check(
 	// uv 只看包记录；上次安装没核对完时环境里可能有坏文件，不能算已同步。
 	unverified, err := s.unverified(request)
 	if err != nil {
-		return DependenciesResult{}, verificationMarkError(err)
+		return DependenciesResult{}, installMarkError(err)
 	}
 	return DependenciesResult{LockfileChecked: true, Synchronized: !unverified}, nil
 }
@@ -213,11 +215,6 @@ func (s *DependenciesService) Sync(
 
 // install 执行一次 uv 安装：离线直接用原锁，在线先经中继，中继起不来时逐源轮换。
 func (s *DependenciesService) install(ctx context.Context, request DependenciesRequest) (DependenciesResult, error) {
-	if len(request.reinstall) > 0 {
-		if err := dropUnreadableRecords(request); err != nil {
-			return DependenciesResult{}, unreadableEnvironmentError(err)
-		}
-	}
 	if request.MirrorPolicy.Offline() {
 		return s.syncOffline(ctx, request)
 	}
@@ -350,6 +347,10 @@ func (s *DependenciesService) Rebuild(
 ) (DependenciesResult, error) {
 	if err := s.validateRequest(ctx, &request); err != nil {
 		return DependenciesResult{}, err
+	}
+	// 删到一半失败时环境里可能只剩认不出归属的文件，先落下标记，让下一次同步继续删完再装。
+	if err := s.writeInstallMark(ctx, installMark{}); err != nil {
+		return DependenciesResult{}, installMarkError(err)
 	}
 	result, err := s.remover.RemoveTree(ctx, filesystem.DeleteRequest{
 		Kind:        filesystem.DeleteManagedVenv,

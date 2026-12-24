@@ -437,13 +437,17 @@ func (s *CandidateService) Prepare(
 	}
 	if len(mismatches) > 0 && relayed {
 		// 核验不过时才再找一遍是哪些包的文件坏了：写坏的 uv 缓存重新下载即可恢复，其它原因照旧失败。
-		packages, details, err := damagedDistributions(ctx, syncRequest, nil)
+		damaged, details, err := damagedDistributions(ctx, syncRequest, nil)
 		if err != nil {
 			return CandidatePrepareResult{}, err
 		}
-		if len(packages) > 0 {
+		if len(damaged) > 0 {
 			logDamagedFiles(syncRequest, "installed packages differ from RECORD", details)
-			syncRequest.reinstall = packages
+			// 候选环境从头重建：坏包的 RECORD 也可能写坏，uv 没法按它清理旧文件。
+			if err := s.removeTree(ctx, filesystem.DeleteCandidateVenv, candidateVenvDir, request.OperationID, "remove damaged candidate venv"); err != nil {
+				return CandidatePrepareResult{}, err
+			}
+			syncRequest.reinstall = distributionNames(damaged)
 			if _, err := s.syncFrozen(ctx, syncRequest); err != nil {
 				return CandidatePrepareResult{}, candidateSyncError(err, request.OperationID, plan.selectedSource.Key)
 			}

@@ -1122,6 +1122,12 @@ func readDistRecord(distInfoDirName, recordPath string) ([][]string, error) {
 	if err != nil || len(rows) == 0 {
 		return nil, fmt.Errorf("invalid or empty %s/RECORD", distInfoDirName)
 	}
+	// wheel 自带的 RECORD 写坏成空文件时，uv 仍会补上自己写的几行；没有 METADATA 就不是完整清单。
+	if !slices.ContainsFunc(rows, func(row []string) bool {
+		return strings.EqualFold(filepath.ToSlash(strings.TrimSpace(row[0])), distInfoDirName+"/METADATA")
+	}) {
+		return nil, fmt.Errorf("%s/RECORD does not list its METADATA", distInfoDirName)
+	}
 	return rows, nil
 }
 
