@@ -146,6 +146,8 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 	failed := fakeRunnerResponse{result: UVResult{ExitCode: 2}, err: errors.New("uv sync failed")}
 	untouched := func(current installMark) installMark { return current }
 	firstInstall := func(installMark) installMark { return installMark{} }
+	zeroed := func(record string) error { return os.WriteFile(record, make([]byte, 64), 0o600) }
+	emptied := func(record string) error { return os.WriteFile(record, nil, 0o600) }
 	for _, test := range []struct {
 		name string
 		// mark 由环境现在的样子给出上次留下的标记，nil 表示上次正常结束。
@@ -154,6 +156,8 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 		garbled bool
 		// leftovers 去掉旧包的 dist-info，只剩认不出归属的模块。
 		leftovers bool
+		// breakOld 在留下标记之前写坏旧包的 RECORD。
+		breakOld func(record string) error
 		// newRecord 改写首次装入的包的 RECORD。
 		newRecord *string
 		// relayDown 时逐源轮换。firstFails 让首次安装失败；uninstalls 与 upgrades 分别让失败和成功的那次卸载旧包。
@@ -180,12 +184,20 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 		{name: "unreadable mark", mark: untouched, garbled: true, wantRebuilt: true, wantSyncs: 1},
 		{name: "only leftovers", mark: firstInstall, leftovers: true, wantRebuilt: true, wantSyncs: 1},
 		{name: "environment in use", mark: firstInstall, removeErr: errors.New("file is in use")},
+		{name: "old RECORD zeroed", breakOld: zeroed, wantRebuilt: true, wantSyncs: 1},
+		{name: "old RECORD empty", breakOld: emptied, wantRebuilt: true, wantSyncs: 1},
+		{name: "old RECORD missing", breakOld: os.Remove, wantRebuilt: true, wantSyncs: 1},
+		{name: "old RECORD empty in untouched environment", breakOld: emptied, mark: untouched, wantRebuilt: true, wantSyncs: 1},
+		{name: "old RECORD temporarily unreadable", breakOld: func(record string) error {
+			return errors.Join(os.Remove(record), os.Mkdir(record, 0o700)) // 读目录会报错，但不是文件不存在。
+		}, wantSyncs: 1},
 		{name: "retry after partial uninstall", firstFails: true, uninstalls: true, wantRebuilt: true, wantSyncs: 3},
 		{name: "retry without uninstall", firstFails: true, upgrades: true, wantSyncs: 2},
 		{name: "next mirror after partial uninstall", relayDown: true, firstFails: true, uninstalls: true, wantRebuilt: true, wantSyncs: 3},
 		{name: "next mirror without uninstall", relayDown: true, firstFails: true, upgrades: true, wantSyncs: 2},
 		{name: "new package with unparsable RECORD", newRecord: new(strings.Repeat("\x00", 64)), wantRebuilt: true, wantSyncs: 2},
 		{name: "new package with incomplete RECORD", newRecord: new("demo-1.0.dist-info/INSTALLER,,\n"), wantSyncs: 2},
+		{name: "new package with empty RECORD", newRecord: new(""), wantRebuilt: true, wantSyncs: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			factory := &fakeRelayFactory{session: &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}}
@@ -200,6 +212,11 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 			sitePackages := sitePackagesDir(venv, PythonVersion{Major: 3, Minor: 12})
 			request := fixture.request(t, mirror.PolicySpec{})
 			installTestDistribution(t, venv, "old", false)
+			if test.breakOld != nil {
+				if err := test.breakOld(filepath.Join(sitePackages, old, "RECORD")); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if test.leftovers {
 				if err := os.RemoveAll(filepath.Join(sitePackages, old)); err != nil {
 					t.Fatal(err)

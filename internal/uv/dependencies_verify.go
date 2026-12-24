@@ -70,8 +70,8 @@ func (s *DependenciesService) syncLocked(ctx context.Context, request Dependenci
 		}
 		request.reinstall = distributionNames(damaged)
 		reinstall := s.installAgain
-		if slices.ContainsFunc(damaged, func(dir string) bool { return !recordParses(filepath.Join(request.sitePackages(), dir, "RECORD")) }) {
-			reinstall = s.rebuildAndInstall
+		if slices.ContainsFunc(damaged, func(dir string) bool { return !request.removable(dir) }) {
+			reinstall = s.rebuildAndInstall // uv 清理不了旧文件。
 		}
 		if result, err = reinstall(ctx, request, result); err != nil {
 			return DependenciesResult{}, err
@@ -95,6 +95,7 @@ func (s *DependenciesService) syncLocked(ctx context.Context, request Dependenci
 //
 // 标记还在说明上次没做完。环境与标记里记下的一样，说明那次还没动到它，沿用并核对全部内容；
 // 否则删掉环境重建。标记里没有包时也重建：删到一半的环境可能只剩认不出归属的旧文件。
+// 装完以后断电也会写坏 RECORD，这时可能没有标记，因此沿用之前总要确认原有的包都卸载得掉。
 func (s *DependenciesService) beginInstall(ctx context.Context, request DependenciesRequest) (installed, verified map[string]string, err error) {
 	current, err := inspectEnvironment(request)
 	if err != nil {
@@ -104,19 +105,22 @@ func (s *DependenciesService) beginInstall(ctx context.Context, request Dependen
 	if err != nil {
 		return nil, nil, installMarkError(err)
 	}
-	if !pending {
+	reason := "previous dependency sync did not finish, rebuilding environment"
+	switch {
+	case slices.ContainsFunc(slices.Collect(maps.Keys(current.Installed)), func(dir string) bool { return !request.removable(dir) }):
+		reason = "installed package has no usable RECORD, rebuilding environment"
+	case !pending:
 		if err := s.writeInstallMark(ctx, current); err != nil {
 			return nil, nil, installMarkError(err)
 		}
 		return current.Installed, current.Installed, nil
-	}
-	if len(mark.Installed) > 0 && mark.SitePackages == current.SitePackages && maps.Equal(mark.Installed, current.Installed) {
+	case len(mark.Installed) > 0 && mark.SitePackages == current.SitePackages && maps.Equal(mark.Installed, current.Installed):
 		return current.Installed, nil, nil
 	}
 	if _, err := os.Lstat(request.ProjectEnvDir); errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil
 	}
-	relayLogf(request.RelayLog, "warning", "previous dependency sync did not finish, rebuilding environment", nil)
+	relayLogf(request.RelayLog, "warning", reason, nil)
 	_, err = s.Rebuild(ctx, request)
 	return nil, nil, err
 }
@@ -237,17 +241,18 @@ func distributionNames(dirs []string) []string {
 	return names
 }
 
-// recordParses 报告 uv 重装前能否解析 RECORD：UTF-8、每行三列、大小为空或非负整数。
-// 解析不了时 uv 直接失败；缺失、为空或不全时照常覆盖同版本的文件，不必重建环境。
-func recordParses(path string) bool {
-	data, err := os.ReadFile(path)
+// removable 报告 uv 能否照 RECORD 卸载这个包：文件存在且非空，UTF-8、每行三列、大小为空或非负整数。
+// 解析不了时 uv 直接失败；缺失或为空时 uv 退出 0，却把整个包留在环境里。
+func (r DependenciesRequest) removable(dir string) bool {
+	data, err := os.ReadFile(filepath.Join(r.sitePackages(), dir, "RECORD"))
 	if err != nil {
-		return true
+		// 临时读不到不说明它坏了，不能据此删掉环境。
+		return !errors.Is(err, os.ErrNotExist)
 	}
 	reader := csv.NewReader(bytes.NewReader(data))
 	reader.FieldsPerRecord = 3
 	rows, err := reader.ReadAll()
-	return err == nil && utf8.Valid(data) && !slices.ContainsFunc(rows, func(row []string) bool {
+	return err == nil && len(rows) > 0 && utf8.Valid(data) && !slices.ContainsFunc(rows, func(row []string) bool {
 		_, err := strconv.ParseUint(row[2], 10, 64)
 		return row[2] != "" && err != nil
 	})

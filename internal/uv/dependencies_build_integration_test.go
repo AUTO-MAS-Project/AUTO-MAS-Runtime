@@ -376,6 +376,20 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 				assertUninstalled("uninstall after " + name)
 				writeProject(t, fixture.layout, project, lock)
 				sync("reinstall after "+name, wantDownloads)
+				if !strings.HasSuffix(name, "RECORD") || name == "truncated RECORD" {
+					continue
+				}
+				// 装完很久才断电也会写坏 RECORD，这时没有标记。
+				if err := breakRecord(); err != nil {
+					t.Fatal(err)
+				}
+				writeProject(t, fixture.layout, trimmedProject, trimmedLock)
+				if _, err := service.Sync(ctx, request); err != nil {
+					t.Errorf("uninstall with %s and no mark error = %v, uv stderr = %s", name, err, realRunner.last.Stderr)
+				}
+				assertUninstalled("uninstall with " + name + " and no mark")
+				writeProject(t, fixture.layout, project, lock)
+				sync("reinstall after "+name+" and no mark", wantDownloads)
 			}
 
 			// 卸载时文件被占用：uv 已删掉 dist-info 才失败，再跑一次它会当作已经卸载。松开后必须清干净。
