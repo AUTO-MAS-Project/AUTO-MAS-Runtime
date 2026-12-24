@@ -23,8 +23,12 @@ const maxUVLockFileBytes = 16 << 20
 type DependenciesRequest struct {
 	// 由受管源码或原生锁校验过的启动项目不重算锁，回退官方源和离线时也必须冻结。
 	frozen bool
-	// 缓存疑似写坏时置位，让 uv 重新下载并替换缓存条目。
-	refresh       bool
+	// 调用方随后自己核对整个环境（候选环境），这里不再重复读一遍文件。
+	callerVerifies bool
+	// uv 拒绝缓存里的包时置位，让它重新下载还没装上的包并替换缓存条目。
+	refresh bool
+	// 文件与 RECORD 不符的包，要求重新下载并重装。
+	reinstall     []string
 	ProjectDir    string
 	ProjectEnvDir string
 	PythonVersion string
@@ -170,7 +174,12 @@ func (s *DependenciesService) Check(
 		}
 		return DependenciesResult{}, dependencyCheckError(result, err)
 	}
-	return DependenciesResult{LockfileChecked: true, Synchronized: true}, nil
+	// uv 只看包记录；上次安装没核对完时环境里可能有坏文件，不能算已同步。
+	unverified, err := s.unverified(request)
+	if err != nil {
+		return DependenciesResult{}, verificationMarkError(err)
+	}
+	return DependenciesResult{LockfileChecked: true, Synchronized: !unverified}, nil
 }
 
 // Sync 在只读锁文件检查通过后执行锁定依赖同步。
@@ -202,7 +211,8 @@ func (s *DependenciesService) Sync(
 	return result, nil
 }
 
-func (s *DependenciesService) syncLocked(ctx context.Context, request DependenciesRequest) (DependenciesResult, error) {
+// install 执行一次 uv 安装：离线直接用原锁，在线先经中继，中继起不来时逐源轮换。
+func (s *DependenciesService) install(ctx context.Context, request DependenciesRequest) (DependenciesResult, error) {
 	if request.MirrorPolicy.Offline() {
 		return s.syncOffline(ctx, request)
 	}
@@ -220,7 +230,6 @@ func (s *DependenciesService) syncOffline(
 	ctx context.Context,
 	request DependenciesRequest,
 ) (DependenciesResult, error) {
-	empty := environmentEmpty(request)
 	result, err := s.runner.Run(
 		ctx,
 		request.syncArguments(request.ProjectDir, ""),
@@ -229,12 +238,6 @@ func (s *DependenciesService) syncOffline(
 	if err != nil || result.ExitCode != 0 {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return DependenciesResult{}, err
-		}
-		// 缓存里的元数据写坏时 uv 装到一半才报错；留着半个环境，联网后的同步会沿用它而一直失败。
-		if empty && !environmentEmpty(request) {
-			if err := s.removeEnvironment(ctx, request, "remove partial offline environment"); err != nil {
-				return DependenciesResult{}, err
-			}
 		}
 		return DependenciesResult{}, newError(
 			protocol.CodeNetworkUnavailable,
@@ -246,27 +249,6 @@ func (s *DependenciesService) syncOffline(
 			}),
 			nonNilRunError(err),
 		)
-	}
-	if empty {
-		if damaged := damagedFiles(ctx, request); len(damaged) > 0 {
-			logDamagedFiles(request, "offline environment differs from RECORD, removing it", damaged)
-			// 离线换不回正确内容。先删再报错：留着坏环境，下次同步会当成现有环境沿用而不再核对。
-			if err := s.removeEnvironment(ctx, request, "remove damaged offline environment"); err != nil {
-				return DependenciesResult{}, err
-			}
-			return DependenciesResult{}, newError(
-				protocol.CodeNetworkUnavailable,
-				protocol.StageDependenciesSync,
-				"离线缓存已损坏，需要联网重新下载依赖",
-				map[string]any{
-					"failureKind":  "offline_cache_damaged",
-					"sourceKind":   mirror.KindPackageIndex.String(),
-					"attemptCount": 1,
-					"damagedCount": len(damaged),
-				},
-				errors.New("offline environment differs from RECORD"),
-			)
-		}
 	}
 	return DependenciesResult{
 		LockfileChecked: true,
@@ -374,24 +356,6 @@ func (s *DependenciesService) Rebuild(
 		return DependenciesResult{}, rebuildFailure(result, err)
 	}
 	return DependenciesResult{Rebuilt: result.Removed}, nil
-}
-
-// removeEnvironment 删除本次同步的目标环境：现役 venv 或当前操作的候选 venv。
-func (s *DependenciesService) removeEnvironment(ctx context.Context, request DependenciesRequest, reason string) error {
-	kind := filesystem.DeleteManagedVenv
-	if !sameManagedPath(request.ProjectEnvDir, s.layout.VenvDir()) {
-		kind = filesystem.DeleteCandidateVenv
-	}
-	result, err := s.remover.RemoveTree(ctx, filesystem.DeleteRequest{
-		Kind: kind, Target: request.ProjectEnvDir, OperationID: request.OperationID, Reason: reason,
-	})
-	if err == nil && result.Partial {
-		err = errors.New("environment removal was partial")
-	}
-	if err != nil {
-		return rebuildFailure(result, err)
-	}
-	return nil
 }
 
 func (s *DependenciesService) validateRequest(

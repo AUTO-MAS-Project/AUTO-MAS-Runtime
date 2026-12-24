@@ -347,11 +347,7 @@ func (s *DependenciesService) runStagedSyncWithEnvironment(
 			options.Environment[key] = value
 		}
 	}
-	args := request.syncArguments(stagingDir, rewrite.SimpleBase())
-	if request.refresh {
-		args = append(args, "--refresh")
-	}
-	return s.runner.Run(ctx, args, options)
+	return s.runner.Run(ctx, request.syncArguments(stagingDir, rewrite.SimpleBase()), options)
 }
 
 func (s *DependenciesService) removeStagingProject(
@@ -442,6 +438,22 @@ func notifyMirrorAttempt(
 }
 
 func (r DependenciesRequest) syncArguments(project, index string) []string {
+	args := r.lockArguments(project, index)
+	if r.refresh {
+		args = append(args, "--refresh")
+	}
+	for _, name := range r.reinstall {
+		// 自带 --refresh-package，经中继时会真的重新下载。
+		args = append(args, "--reinstall-package", name)
+	}
+	if len(r.reinstall) > 0 && !mirror.IsLoopbackBase(index) {
+		// 镜像与官方源声明制品长期有效，uv 刷新时仍直接用缓存，只能绕开它。
+		args = append(args, "--no-cache")
+	}
+	return args
+}
+
+func (r DependenciesRequest) lockArguments(project, index string) []string {
 	if !r.frozen {
 		if index != "" {
 			return mirrorSyncArguments(project, r.PythonVersion, index)

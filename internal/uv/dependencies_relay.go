@@ -5,10 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -20,9 +18,6 @@ import (
 
 // relaySourceKey 是中继路径在 MirrorAttempt / details 里的源标识；真实来源由 relay.Summary.BySource 给出。
 const relaySourceKey = "relay"
-
-// maxLoggedDamagedFiles 限制一条诊断里列出的损坏条目数，总数另记。
-const maxLoggedDamagedFiles = 20
 
 // relaySession 是依赖同步与 Python 安装消费的最小中继能力；生产实现是 *relay.Server。
 type relaySession interface {
@@ -146,22 +141,11 @@ func (s *DependenciesService) syncWithRelay(
 		uvHTTPTimeoutEnv:         relayUVHTTPTimeoutSeconds,
 		uvConcurrentDownloadsEnv: strconv.Itoa(relay.DefaultMaxFiles),
 	}
-	empty := environmentEmpty(request)
 	uvResult, runErr := s.runStagedSyncWithEnvironment(ctx, relayRequest, rewrite, lock, projectFile, environment)
-	if empty && cacheSuspect(ctx, request, uvResult, runErr, session.Summary()) {
-		relayLogf(request.RelayLog, "warning", "fresh environment is damaged, reinstalling without cache", map[string]any{"exitCode": uvResult.ExitCode})
-		// 先删再装：重装中断后环境仍是空的，下次同步会重新核对，坏环境不会被当成就绪。
-		if err := s.removeEnvironment(ctx, request, "reinstall damaged environment"); err != nil {
-			return DependenciesResult{}, true, err
-		}
+	if cacheRejected(ctx, uvResult, runErr, session.Summary()) {
+		relayLogf(request.RelayLog, "warning", "uv failed without a download failure, retrying with a refreshed cache", map[string]any{"exitCode": uvResult.ExitCode})
 		relayRequest.refresh = true
 		uvResult, runErr = s.runStagedSyncWithEnvironment(ctx, relayRequest, rewrite, lock, projectFile, environment)
-		// 重新下载后仍对不上就与缓存无关（文件被别的程序改动，或包自带的 RECORD 不对），只留痕不判失败。
-		if runErr == nil && uvResult.ExitCode == 0 {
-			if damaged := damagedFiles(ctx, request); len(damaged) > 0 {
-				logDamagedFiles(request, "reinstalled environment still differs from RECORD", damaged)
-			}
-		}
 	}
 	summary := session.Summary()
 	if runErr == nil && uvResult.ExitCode == 0 {
@@ -195,50 +179,11 @@ func (s *DependenciesService) syncWithRelay(
 	return DependenciesResult{}, true, withRelayDiagnostics(dependencySyncError(uvResult, runErr), summary)
 }
 
-// environmentEmpty 报告环境里还没有装过任何发行包；装到一半被中断留下的空壳也算。
-func environmentEmpty(request DependenciesRequest) bool {
-	entries, err := os.ReadDir(sitePackagesDir(request.ProjectEnvDir, parsePythonVersionLoose(request.PythonVersion)))
-	if err != nil {
-		return errors.Is(err, os.ErrNotExist)
-	}
-	return !slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
-		return strings.HasSuffix(strings.ToLower(entry.Name()), ".dist-info")
-	})
-}
-
-// cacheSuspect 判断从零安装的结果是否说明 uv 缓存已经写坏。
-//
-// uv 把缓存里的文件硬链接进环境，环境里的文件写坏（断电、原地改写）会连缓存一起写坏，
-// 而 uv 复用缓存时不再校验内容：源码坏了照常装回，元数据坏了直接报错，重试多少次都一样。
-// 有网络失败或已取消时不归咎于缓存。
-func cacheSuspect(ctx context.Context, request DependenciesRequest, result UVResult, runErr error, summary relay.Summary) bool {
-	if ctx.Err() != nil || errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
-		return false
-	}
-	if runErr != nil || result.ExitCode != 0 {
-		return result.ExitCode > 0 && len(summary.Failures) == 0
-	}
-	return len(damagedFiles(ctx, request)) > 0
-}
-
-// damagedFiles 按 RECORD 核对从零装出的环境，返回对不上的条目；环境为空或核对不了时返回空。
-func damagedFiles(ctx context.Context, request DependenciesRequest) []string {
-	if environmentEmpty(request) {
-		return nil
-	}
-	target := resolvedTarget{pyVer: parsePythonVersionLoose(request.PythonVersion)}
-	_, _, mismatches, err := verifyInstalledEnvironment(ctx, request.ProjectEnvDir, SolverInput{}, target, markerEnvironment{}, nil, true, nil)
-	if err != nil || ctx.Err() != nil {
-		return nil
-	}
-	return mismatches
-}
-
-// logDamagedFiles 写一条列出损坏条目的警告诊断。
-func logDamagedFiles(request DependenciesRequest, message string, damaged []string) {
-	relayLogf(request.RelayLog, "warning", message, map[string]any{
-		"damagedCount": len(damaged), "damagedFiles": damaged[:min(len(damaged), maxLoggedDamagedFiles)],
-	})
+// cacheRejected 判断 uv 失败是否可能因为缓存里的包写坏：元数据坏了 uv 直接报错，重试多少次都一样。
+// 有下载失败或已取消时不归咎于缓存。
+func cacheRejected(ctx context.Context, result UVResult, runErr error, summary relay.Summary) bool {
+	return ctx.Err() == nil && !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) &&
+		result.ExitCode > 0 && len(summary.Failures) == 0
 }
 
 func hasRelayTransferFailure(summary relay.Summary) bool {

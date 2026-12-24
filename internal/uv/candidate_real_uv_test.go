@@ -542,6 +542,32 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 		if after, err := os.ReadFile(filepath.Join(dir, "native.uv.lock")); err != nil || !bytes.Equal(locked, after) {
 			t.Fatalf("native lock changed: %v", err)
 		}
+
+		// uv 缓存里的插件源码写坏后再次准备：核验发现后只重装坏的包，结果与正常准备一致。
+		damaged := 0
+		if err := filepath.WalkDir(layout.UVCacheDir(), func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() || !strings.HasSuffix(filepath.ToSlash(path), "/auto_mas_demo_plugin/__init__.py") {
+				return err
+			}
+			damaged++
+			return os.WriteFile(path, []byte("broken((("), 0o600)
+		}); err != nil || damaged == 0 {
+			t.Fatalf("damage cached plugin: files = %d, error = %v", damaged, err)
+		}
+		var reported []string
+		healed, err := env.PrepareCandidate(t.Context(), uv.CandidatePrepareRequest{OperationID: request.OperationID,
+			RelayLog: func(_, _ string, fields map[string]any) {
+				if files, ok := fields["damagedFiles"].([]string); ok {
+					reported = append(reported, files...)
+				}
+			},
+		})
+		if err != nil || healed.CandidateDigest != prepared.CandidateDigest {
+			t.Fatalf("prepare from damaged cache = %+v, error = %v, want digest %s", healed, err, prepared.CandidateDigest)
+		}
+		if len(reported) != 1 || !strings.Contains(reported[0], "auto_mas_demo_plugin/__init__.py") {
+			t.Errorf("reported damaged files = %q, want the plugin source", reported)
+		}
 	})
 
 	// 2. 真实 uv sync --frozen：构建 sdist 宿主依赖 + 安装 console_scripts 插件 wheel 并全量核验。
