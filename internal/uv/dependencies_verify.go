@@ -15,6 +15,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/BurntSushi/toml"
+
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
@@ -95,7 +97,7 @@ func (s *DependenciesService) syncLocked(ctx context.Context, request Dependenci
 //
 // 标记还在说明上次没做完。环境与标记里记下的一样，说明那次还没动到它，沿用并核对全部内容；
 // 否则删掉环境重建。标记里没有包时也重建：删到一半的环境可能只剩认不出归属的旧文件。
-// 装完以后断电也会写坏 RECORD，这时可能没有标记，因此沿用之前总要确认原有的包都卸载得掉。
+// 装完以后断电也会写坏 RECORD，这时可能没有标记，因此沿用之前总要确认要卸载的包都卸载得掉。
 func (s *DependenciesService) beginInstall(ctx context.Context, request DependenciesRequest) (installed, verified map[string]string, err error) {
 	current, err := inspectEnvironment(request)
 	if err != nil {
@@ -105,9 +107,13 @@ func (s *DependenciesService) beginInstall(ctx context.Context, request Dependen
 	if err != nil {
 		return nil, nil, installMarkError(err)
 	}
+	blocked, err := s.uninstallBlocked(request, current.Installed)
+	if err != nil {
+		return nil, nil, err
+	}
 	reason := "previous dependency sync did not finish, rebuilding environment"
 	switch {
-	case slices.ContainsFunc(slices.Collect(maps.Keys(current.Installed)), func(dir string) bool { return !request.removable(dir) }):
+	case blocked:
 		reason = "installed package has no usable RECORD, rebuilding environment"
 	case !pending:
 		if err := s.writeInstallMark(ctx, current); err != nil {
@@ -239,6 +245,30 @@ func distributionNames(dirs []string) []string {
 		names = append(names, normalizePackageName(name))
 	}
 	return names
+}
+
+// uninstallBlocked 报告这次同步要卸载或替换的包里有没有 uv 卸载不了的。
+// 锁里仍是同一版本的包 uv 不会去动，RECORD 坏了也不必为它重建环境：离线时可能装不回来。
+func (s *DependenciesService) uninstallBlocked(request DependenciesRequest, installed map[string]string) (bool, error) {
+	stuck := slices.DeleteFunc(slices.Collect(maps.Keys(installed)), request.removable)
+	if len(stuck) == 0 {
+		return false, nil
+	}
+	text, _, err := s.readSyncInputs(request)
+	if err != nil {
+		return false, err
+	}
+	var lock lockDocument
+	if _, err := toml.Decode(text, &lock); err != nil {
+		return false, newError(protocol.CodeLockfileInvalid, protocol.StageDependenciesSync, "项目锁文件格式损坏", map[string]any{"failureKind": "lockfile_syntax"}, err)
+	}
+	return slices.ContainsFunc(stuck, func(dir string) bool {
+		_, version, _ := strings.Cut(dir[:len(dir)-len(".dist-info")], "-")
+		name := distributionNames([]string{dir})[0]
+		return !slices.ContainsFunc(lock.Packages, func(locked lockPackage) bool {
+			return normalizePackageName(locked.Name) == name && locked.Version == version
+		})
+	}), nil
 }
 
 // removable 报告 uv 能否照 RECORD 卸载这个包：文件存在且非空，UTF-8、每行三列、大小为空或非负整数。

@@ -258,6 +258,8 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 					t.Fatal(err)
 				}
 			}
+			offline := fixture.request(t, mirror.PolicySpec{Offline: true})
+			offline.PythonVersion = request.PythonVersion
 			if test.relay {
 				damageCachedFile(t, fixture.layout.UVCacheDir(), "runtime_test_plain.py")
 				removeVenv()
@@ -289,8 +291,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 				}
 
 				// 发现损坏后没能重新下载、或离线换不回来：不得算已同步，之后的普通同步要换回正确内容。
-				offline := fixture.request(t, mirror.PolicySpec{Offline: true})
-				offline.PythonVersion = request.PythonVersion
 				for _, name := range []string{"runtime_test_plain.py", metadataFile} {
 					damageCachedFile(t, fixture.layout.UVCacheDir(), name)
 					removeVenv()
@@ -382,6 +382,13 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 				// 装完很久才断电也会写坏 RECORD，这时没有标记。
 				if err := breakRecord(); err != nil {
 					t.Fatal(err)
+				}
+				// 锁没有变时 uv 不会动这个包：不必重建，离线也照常可用。
+				if _, err := service.Sync(ctx, offline); err != nil {
+					t.Errorf("offline sync with %s and no mark error = %v, uv stderr = %s", name, err, realRunner.last.Stderr)
+				}
+				if _, err := os.Stat(plainFile); err != nil {
+					t.Errorf("offline sync with %s and no mark: %v", name, err)
 				}
 				writeProject(t, fixture.layout, trimmedProject, trimmedLock)
 				if _, err := service.Sync(ctx, request); err != nil {

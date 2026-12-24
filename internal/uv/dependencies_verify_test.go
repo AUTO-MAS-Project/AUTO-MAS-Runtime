@@ -158,6 +158,8 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 		leftovers bool
 		// breakOld 在留下标记之前写坏旧包的 RECORD。
 		breakOld func(record string) error
+		// locked 让锁里仍有旧包的同一版本，uv 不会去动它。
+		locked bool
 		// newRecord 改写首次装入的包的 RECORD。
 		newRecord *string
 		// relayDown 时逐源轮换。firstFails 让首次安装失败；uninstalls 与 upgrades 分别让失败和成功的那次卸载旧包。
@@ -187,6 +189,8 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 		{name: "old RECORD zeroed", breakOld: zeroed, wantRebuilt: true, wantSyncs: 1},
 		{name: "old RECORD empty", breakOld: emptied, wantRebuilt: true, wantSyncs: 1},
 		{name: "old RECORD missing", breakOld: os.Remove, wantRebuilt: true, wantSyncs: 1},
+		{name: "old RECORD zeroed but still locked", breakOld: zeroed, locked: true, wantSyncs: 1},
+		{name: "old RECORD empty but still locked", breakOld: emptied, locked: true, wantSyncs: 1},
 		{name: "old RECORD empty in untouched environment", breakOld: emptied, mark: untouched, wantRebuilt: true, wantSyncs: 1},
 		{name: "old RECORD temporarily unreadable", breakOld: func(record string) error {
 			return errors.Join(os.Remove(record), os.Mkdir(record, 0o700)) // 读目录会报错，但不是文件不存在。
@@ -212,6 +216,12 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 			sitePackages := sitePackagesDir(venv, PythonVersion{Major: 3, Minor: 12})
 			request := fixture.request(t, mirror.PolicySpec{})
 			installTestDistribution(t, venv, "old", false)
+			if test.locked {
+				lock := mirrorTestLock + "\n[[package]]\nname = \"old\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n"
+				if err := os.WriteFile(fixture.layout.UVLockFile(), []byte(lock), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if test.breakOld != nil {
 				if err := test.breakOld(filepath.Join(sitePackages, old, "RECORD")); err != nil {
 					t.Fatal(err)
