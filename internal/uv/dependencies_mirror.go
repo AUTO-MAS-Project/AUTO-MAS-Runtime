@@ -183,6 +183,7 @@ func (s *DependenciesService) syncWithMirrors(
 			Source:          rotationResult.Source.Key(),
 			AttemptCount:    state.attempts,
 			LockRewritten:   !rotationResult.Source.Official(),
+			disturbed:       state.disturbed,
 		}, nil
 	}
 	return DependenciesResult{}, s.mapRotationFailure(ctx, plan, state, rotationErr)
@@ -224,6 +225,7 @@ func (s *DependenciesService) buildPackageIndexPlan(ctx context.Context, policy 
 // mirrorSyncState 累积轮换过程中的可变事实，只在 Rotator 的串行回调里被写。
 type mirrorSyncState struct {
 	attempts   int
+	disturbed  bool
 	lastResult UVResult
 	lastErr    error
 	notifyErr  error
@@ -261,7 +263,7 @@ func (s *DependenciesService) runMirrorAttempt(
 			request.syncArguments(request.ProjectDir, ""),
 			s.runOptions(request, protocol.StageDependenciesSync),
 		)
-		return s.finishAttempt(state, result, runErr)
+		return s.finishAttempt(request, state, result, runErr)
 	}
 	rewrite, ok := attempt.Source.PackageIndexRewrite()
 	if !ok {
@@ -274,10 +276,11 @@ func (s *DependenciesService) runMirrorAttempt(
 		}
 	}
 	result, runErr := s.runStagedSync(ctx, request, rewrite, lock, projectFile)
-	return s.finishAttempt(state, result, runErr)
+	return s.finishAttempt(request, state, result, runErr)
 }
 
 func (s *DependenciesService) finishAttempt(
+	request DependenciesRequest,
 	state *mirrorSyncState,
 	result UVResult,
 	err error,
@@ -288,6 +291,7 @@ func (s *DependenciesService) finishAttempt(
 		return mirror.AttemptOutcome{Kind: mirror.OutcomeSucceeded}
 	}
 	state.lastErr = nonNilRunError(err)
+	state.disturbed = state.disturbed || request.disturbed()
 	// 每个源只尝试一次：uv sync 是重操作，uv 自身对单个 artifact 已有重试，
 	// 同源重试要重建临时目录并重跑整条安装流程，断网时只会把等待时间翻倍。
 	return mirror.AttemptOutcome{
@@ -347,11 +351,7 @@ func (s *DependenciesService) runStagedSyncWithEnvironment(
 			options.Environment[key] = value
 		}
 	}
-	return s.runner.Run(
-		ctx,
-		request.syncArguments(stagingDir, rewrite.SimpleBase()),
-		options,
-	)
+	return s.runner.Run(ctx, request.syncArguments(stagingDir, rewrite.SimpleBase()), options)
 }
 
 func (s *DependenciesService) removeStagingProject(
@@ -442,6 +442,22 @@ func notifyMirrorAttempt(
 }
 
 func (r DependenciesRequest) syncArguments(project, index string) []string {
+	args := r.lockArguments(project, index)
+	if r.refresh {
+		args = append(args, "--refresh")
+	}
+	for _, name := range r.reinstall {
+		// 自带 --refresh-package，经中继时会真的重新下载。
+		args = append(args, "--reinstall-package", name)
+	}
+	if len(r.reinstall) > 0 && !mirror.IsLoopbackBase(index) {
+		// 镜像与官方源声明制品长期有效，uv 刷新时仍直接用缓存，只能绕开它。
+		args = append(args, "--no-cache")
+	}
+	return args
+}
+
+func (r DependenciesRequest) lockArguments(project, index string) []string {
 	if !r.frozen {
 		if index != "" {
 			return mirrorSyncArguments(project, r.PythonVersion, index)
@@ -451,13 +467,24 @@ func (r DependenciesRequest) syncArguments(project, index string) []string {
 	args := []string{"sync", "--project", project, "--python", r.PythonVersion, "--frozen", "--no-install-workspace", "--no-python-downloads"}
 	args = append(args, "--no-default-groups")
 	if index != "" {
-		args = append(args, "--default-index", index)
+		args = append(args, indexArguments(index)...)
 	}
 	return args
 }
 
-func mirrorSyncArguments(projectDir, pythonVersion, defaultIndex string) []string {
-	return []string{
+// indexArguments 返回改写锁同步时的索引参数，源码包的构建依赖由它解析。
+//
+// uv 只在命令行给出的索引里查找已缓存的包，所以经中继时默认索引必须与锁内保留的 registry 逐字相同。
+// 中继作为附加索引排在默认索引之前，且失败时只回 502，uv 不会越过它去访问官方源。
+func indexArguments(index string) []string {
+	if mirror.IsLoopbackBase(index) {
+		return []string{"--index", index, "--default-index", officialIndexPrefix}
+	}
+	return []string{"--default-index", index}
+}
+
+func mirrorSyncArguments(projectDir, pythonVersion, index string) []string {
+	args := []string{
 		"sync",
 		"--project",
 		projectDir,
@@ -466,9 +493,8 @@ func mirrorSyncArguments(projectDir, pythonVersion, defaultIndex string) []strin
 		"--frozen",
 		"--no-default-groups",
 		"--no-install-workspace",
-		"--default-index",
-		defaultIndex,
 	}
+	return append(args, indexArguments(index)...)
 }
 
 func lockedSyncArguments(projectDir, pythonVersion string) []string {

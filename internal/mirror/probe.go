@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
 
 const (
@@ -266,6 +268,7 @@ func (p *Prober) probeSource(
 		return result
 	}
 	request.Header.Set("Accept-Encoding", "identity")
+	request.Header.Set("User-Agent", version.UserAgent())
 	if window > 0 {
 		request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", window-1))
 	}

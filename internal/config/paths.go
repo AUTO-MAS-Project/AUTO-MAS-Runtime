@@ -152,6 +152,11 @@ func (l *Layout) EnvironmentStateFile() string { return l.paths.environmentState
 // SourceCheckFile 返回待完成的受管源码核对标记。
 func (l *Layout) SourceCheckFile() string { return filepath.Join(l.StateDir(), "source-check.pending") }
 
+// DependencyCheckFile 返回现役环境「已开始安装、尚未核对完」的标记。
+func (l *Layout) DependencyCheckFile() string {
+	return filepath.Join(l.StateDir(), "dependency-check.pending")
+}
+
 // RuntimeDir 返回 Runtime 受管运行目录。
 func (l *Layout) RuntimeDir() string { return l.paths.runtimeDir }
 

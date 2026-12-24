@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -22,12 +23,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
@@ -50,7 +53,8 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := newMirrorSyncFixture(t)
 			files := buildDependencyArtifacts(t)
-			var backendIndexes, helperIndexes, backendArtifacts, helperArtifacts, rejected atomic.Int32
+			var backendIndexes, helperIndexes, backendArtifacts, helperArtifacts, lockedArtifacts, rejected atomic.Int32
+			var indexOutage, artifactOutage atomic.Bool
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rejected.Add(1)
 				http.Error(w, "external access blocked", http.StatusForbidden)
@@ -69,7 +73,7 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 					return
 				}
 				if parts[1] == "simple" {
-					if parts[0] == "first" {
+					if parts[0] == "first" || indexOutage.Load() {
 						http.Error(w, "build dependency index unavailable", http.StatusNotFound)
 						return
 					}
@@ -92,7 +96,7 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 					return
 				}
 				content, ok := files[parts[2]]
-				if parts[1] != "packages" || !ok {
+				if parts[1] != "packages" || !ok || artifactOutage.Load() {
 					http.NotFound(w, r)
 					return
 				}
@@ -102,8 +106,12 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 						backendArtifacts.Add(1)
 					case "runtime_test_wheel-1.0-py3-none-any.whl":
 						helperArtifacts.Add(1)
+					case "runtime_test_sdist-1.0.tar.gz", "runtime_test_plain-1.0-py3-none-any.whl":
+						lockedArtifacts.Add(1)
 					}
 				}
+				// 与 PyPI、阿里云一致：制品声明长期有效，uv 刷新时也不会再来请求。
+				w.Header().Set("Cache-Control", "max-age=365000000, immutable, public")
 				w.Header().Set("Content-Length", itoa(len(content)))
 				if r.Method != http.MethodHead {
 					_, _ = w.Write(content)
@@ -118,8 +126,8 @@ func TestDependencies_BuildDependenciesIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Setenv("SSL_CERT_FILE", certFile)
-			project := "[project]\nname = \"auto-mas\"\nversion = \"0.0.1\"\nrequires-python = \"==3.12.*\"\ndependencies = [\"runtime-test-sdist==1.0\"]\n"
-			sdist := files["runtime_test_sdist-1.0.tar.gz"]
+			project := "[project]\nname = \"auto-mas\"\nversion = \"0.0.1\"\nrequires-python = \"==3.12.*\"\ndependencies = [\"runtime-test-plain==1.0\", \"runtime-test-sdist==1.0\"]\n"
+			sdist, plain := files["runtime_test_sdist-1.0.tar.gz"], files["runtime_test_plain-1.0-py3-none-any.whl"]
 			lock := fmt.Sprintf(`version = 1
 revision = 3
 requires-python = "==3.12.*"
@@ -127,20 +135,34 @@ requires-python = "==3.12.*"
 name = "auto-mas"
 version = "0.0.1"
 source = { virtual = "." }
-dependencies = [{ name = "runtime-test-sdist" }]
+dependencies = [{ name = "runtime-test-plain" }, { name = "runtime-test-sdist" }]
 [package.metadata]
-requires-dist = [{ name = "runtime-test-sdist", specifier = "==1.0" }]
+requires-dist = [
+    { name = "runtime-test-plain", specifier = "==1.0" },
+    { name = "runtime-test-sdist", specifier = "==1.0" },
+]
+[[package]]
+name = "runtime-test-plain"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.pythonhosted.org/packages/runtime_test_plain-1.0-py3-none-any.whl", hash = "sha256:%x", size = %d }]
 [[package]]
 name = "runtime-test-sdist"
 version = "1.0"
 source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.tar.gz", hash = "sha256:%x", size = %d }
-`, sha256.Sum256(sdist), len(sdist))
-			for path, text := range map[string]string{fixture.layout.PyProjectFile(): project, fixture.layout.UVLockFile(): lock} {
-				if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
+`, sha256.Sum256(plain), len(plain), sha256.Sum256(sdist), len(sdist))
+			writeProject(t, fixture.layout, project, lock)
+			// 去掉 plain 的同一份工程，用来先卸载再装回。
+			trimmedProject := strings.Replace(project, `"runtime-test-plain==1.0", `, "", 1)
+			trimmedLock := strings.Replace(strings.Replace(lock, `{ name = "runtime-test-plain" }, `, "", 1),
+				"    { name = \"runtime-test-plain\", specifier = \"==1.0\" },\n", "", 1)
+			plainStart, sdistStart := strings.Index(trimmedLock, "[[package]]\nname = \"runtime-test-plain\""), strings.Index(trimmedLock, "[[package]]\nname = \"runtime-test-sdist\"")
+			trimmedLock = trimmedLock[:plainStart] + trimmedLock[sdistStart:]
+			// 锁里仍列着 plain 的同一版本，但当前平台不再安装它。
+			excludedProject := strings.Replace(project, `"runtime-test-plain==1.0"`, `"runtime-test-plain==1.0 ; sys_platform == 'never'"`, 1)
+			excludedLock := strings.NewReplacer(`{ name = "runtime-test-plain" }`, `{ name = "runtime-test-plain", marker = "sys_platform == 'never'" }`,
+				`{ name = "runtime-test-plain", specifier`, `{ name = "runtime-test-plain", marker = "sys_platform == 'never'", specifier`).Replace(lock)
 			runner, err := NewRunner(RunnerConfig{
 				Executable: uvExe, ProjectDir: fixture.layout.RepoDir(), PythonInstallDir: pythonDir,
 				ProjectEnvDir: fixture.layout.VenvDir(), CacheDir: fixture.layout.UVCacheDir(),
@@ -150,7 +172,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 			}
 			realRunner := &buildIntegrationRunner{runner: runner, pythonDir: pythonDir}
 			catalog := buildIntegrationCatalog(t, server.URL)
-			service, err := NewDependenciesService(fixture.layout, realRunner, &fakeTreeRemover{},
+			service, err := NewDependenciesService(fixture.layout, realRunner, managedTreeRemover{layout: fixture.layout},
 				WithDependenciesStagingRemover(managedTreeRemover{layout: fixture.layout}),
 				WithDependenciesPlanner(mirror.CatalogPlanFunc(catalog)),
 				WithDependenciesRelay(func(ctx context.Context, cfg relay.Config, deps relay.Deps) (relaySession, error) {
@@ -166,7 +188,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 			}
 			request := fixture.request(t, mirror.PolicySpec{MirrorOnly: true})
 			request.PythonVersion = "3.12.13"
-			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 			defer cancel()
 			if err := runner.CheckVersion(ctx, FixedVersion, protocol.StageUVVerify, nil); err != nil {
 				t.Fatal(err)
@@ -186,9 +208,235 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 				t.Errorf("requests backend index/artifact=%d/%d helper=%d/%d external=%d, want both build dependencies and no external requests",
 					backendIndexes.Load(), backendArtifacts.Load(), helperIndexes.Load(), helperArtifacts.Load(), rejected.Load())
 			}
-			installed := filepath.Join(fixture.layout.VenvDir(), "Lib", "site-packages", "runtime_test_sdist.py")
+			installed := filepath.Join(sitePackagesDir(fixture.layout.VenvDir(), PythonVersion{Major: 3, Minor: 12}), "runtime_test_sdist.py")
 			if _, err := os.Stat(installed); err != nil {
 				t.Errorf("built package Stat() error = %v", err)
+			}
+			if test.relay {
+				// 每次同步都起一个新端口的中继。换端口重建环境不得重下已缓存的制品，离线也能重建。
+				downloaded := lockedArtifacts.Load()
+				if downloaded != 2 {
+					t.Fatalf("locked artifact downloads = %d, want wheel and sdist once", downloaded)
+				}
+				for _, policy := range []mirror.PolicySpec{{MirrorOnly: true}, {Offline: true}} {
+					if err := os.RemoveAll(fixture.layout.VenvDir()); err != nil {
+						t.Fatal(err)
+					}
+					again := fixture.request(t, policy)
+					again.PythonVersion = request.PythonVersion
+					if _, err := service.Sync(ctx, again); err != nil {
+						t.Fatalf("rebuild with %+v error = %v, uv stderr = %s", policy, err, realRunner.last.Stderr)
+					}
+					if _, err := os.Stat(installed); err != nil {
+						t.Errorf("rebuilt package Stat() error = %v", err)
+					}
+					if got := lockedArtifacts.Load(); got != downloaded {
+						t.Errorf("rebuild with %+v downloaded %d cached artifacts again", policy, got-downloaded)
+					}
+				}
+			}
+			// uv 把缓存硬链接进环境，写坏的文件会从缓存原样装回来。源码写坏时 uv 照常成功，元数据写坏时
+			// 直接报错；两种都要换回正确内容，而且只重下坏的那个包。
+			plainFile := filepath.Join(filepath.Dir(installed), "runtime_test_plain.py")
+			metadataFile := filepath.Join("runtime_test_plain-1.0.dist-info", "METADATA")
+			recordFile := filepath.Join("runtime_test_plain-1.0.dist-info", "RECORD")
+			sync := func(label string, wantDownloads int32) {
+				t.Helper()
+				before := lockedArtifacts.Load()
+				if _, err := service.Sync(ctx, request); err != nil {
+					t.Fatalf("%s: Sync() error = %v, uv stderr = %s", label, err, realRunner.last.Stderr)
+				}
+				if got, err := os.ReadFile(plainFile); err != nil || string(got) != "plain = True\n" {
+					t.Errorf("%s: installed file = %q, %v, want original content", label, got, err)
+				}
+				if got := lockedArtifacts.Load() - before; got != wantDownloads {
+					t.Errorf("%s: artifact downloads = %d, want %d", label, got, wantDownloads)
+				}
+				if check, err := service.Check(ctx, request); err != nil || !check.Synchronized {
+					t.Errorf("%s: Check() = %+v, %v, want synchronized", label, check, err)
+				}
+			}
+			removeVenv := func() {
+				t.Helper()
+				if err := os.RemoveAll(fixture.layout.VenvDir()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			offline := fixture.request(t, mirror.PolicySpec{Offline: true})
+			offline.PythonVersion = request.PythonVersion
+			if test.relay {
+				damageCachedFile(t, fixture.layout.UVCacheDir(), "runtime_test_plain.py")
+				removeVenv()
+				sync("rebuild from damaged source", 1)
+				removeVenv()
+				sync("rebuild after recovery", 0)
+				for _, name := range []string{metadataFile, recordFile} {
+					damageCachedFile(t, fixture.layout.UVCacheDir(), name)
+					removeVenv()
+					sync("rebuild from damaged "+filepath.Base(name), 1)
+				}
+				// 空的 RECORD 不会让 uv 失败，它只补上自己写的几行，之后就不知道该卸载哪些文件。
+				truncateCachedFile(t, fixture.layout.UVCacheDir(), recordFile)
+				removeVenv()
+				sync("rebuild from empty RECORD", 1)
+
+				// 环境里还有别的包时增量装回：同样要核对新装的包。
+				for _, name := range []string{"runtime_test_plain.py", metadataFile, recordFile} {
+					writeProject(t, fixture.layout, trimmedProject, trimmedLock)
+					if _, err := service.Sync(ctx, request); err != nil {
+						t.Fatalf("uninstall Sync() error = %v, uv stderr = %s", err, realRunner.last.Stderr)
+					}
+					if _, err := os.Stat(plainFile); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("plain package still installed: %v", err)
+					}
+					damageCachedFile(t, fixture.layout.UVCacheDir(), name)
+					writeProject(t, fixture.layout, project, lock)
+					sync("reinstall into existing environment from damaged "+filepath.Base(name), 1)
+				}
+
+				// 发现损坏后没能重新下载、或离线换不回来：不得算已同步，之后的普通同步要换回正确内容。
+				for _, name := range []string{"runtime_test_plain.py", metadataFile} {
+					damageCachedFile(t, fixture.layout.UVCacheDir(), name)
+					removeVenv()
+					if _, err := service.Sync(ctx, offline); err == nil {
+						t.Errorf("offline Sync() error = nil with damaged %s", name)
+					}
+					sync("online after offline failure", 1)
+				}
+				damageCachedFile(t, fixture.layout.UVCacheDir(), "runtime_test_plain.py")
+				removeVenv()
+				artifactOutage.Store(true)
+				if _, err := service.Sync(ctx, request); err == nil {
+					t.Error("Sync() error = nil while the damaged cache cannot be replaced")
+				}
+				artifactOutage.Store(false)
+				if check, err := service.Check(ctx, request); err == nil && check.Synchronized {
+					t.Error("Check() reports synchronized with a damaged package left in place")
+				}
+				sync("online after outage", 1)
+			}
+
+			// 文件已落盘、核对还没做就被取消：环境里包都在，下一次同步也要补上核对。
+			damageCachedFile(t, fixture.layout.UVCacheDir(), "runtime_test_plain.py")
+			removeVenv()
+			cancelled, cancelSync := context.WithCancel(ctx)
+			realRunner.afterSync = cancelSync
+			if _, err := service.Sync(cancelled, request); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Sync() error = %v, want cancellation after installation", err)
+			}
+			realRunner.afterSync = nil
+			if got, err := os.ReadFile(plainFile); err != nil || string(got) == "plain = True\n" {
+				t.Fatalf("installed file = %q, %v, want damaged content left by the cancelled sync", got, err)
+			}
+			if check, err := service.Check(ctx, request); err != nil || check.Synchronized {
+				t.Errorf("Check() = %+v, %v, want unsynchronized until verified", check, err)
+			}
+			sync("sync after cancelled verification", 1)
+
+			// 安装中途停下后包记录不可信：RECORD 写坏、截断、为空或丢失，或 dist-info 已删而模块还在。
+			// uv 会照着清理并退出 0，留下旧文件；这里要求同步与卸载之后环境都与锁一致。
+			installedRecord := filepath.Join(filepath.Dir(installed), recordFile)
+			wantDownloads := int32(0)
+			if !test.relay {
+				wantDownloads = 1 // 直连镜像时绕开缓存重装，缓存里的坏文件还在。
+			}
+			assertUninstalled := func(label string) {
+				t.Helper()
+				for _, path := range []string{plainFile, filepath.Dir(installedRecord)} {
+					if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("%s: Stat(%q) error = %v, want not exist", label, path, err)
+					}
+				}
+				if check, err := service.Check(ctx, request); err != nil || !check.Synchronized {
+					t.Errorf("%s: Check() = %+v, %v, want synchronized", label, check, err)
+				}
+			}
+			for name, breakRecord := range map[string]func() error{
+				"zeroed RECORD":  func() error { return os.WriteFile(installedRecord, make([]byte, 300), 0o600) },
+				"empty RECORD":   func() error { return os.WriteFile(installedRecord, nil, 0o600) },
+				"missing RECORD": func() error { return os.Remove(installedRecord) },
+				"truncated RECORD": func() error {
+					content, err := os.ReadFile(installedRecord)
+					before, _, _ := strings.Cut(string(content), "runtime_test_plain.py,")
+					return errors.Join(err, os.WriteFile(installedRecord, []byte(before), 0o600))
+				},
+				"missing dist-info": func() error { return os.RemoveAll(filepath.Dir(installedRecord)) },
+			} {
+				interrupt := func() {
+					t.Helper()
+					current, err := inspectEnvironment(request)
+					if err := errors.Join(err, breakRecord()); err != nil {
+						t.Fatal(err)
+					}
+					writeInstallMarkFile(t, fixture.layout.DependencyCheckFile(), current)
+				}
+				interrupt()
+				sync("sync after "+name, wantDownloads)
+				interrupt()
+				writeProject(t, fixture.layout, trimmedProject, trimmedLock)
+				if _, err := service.Sync(ctx, request); err != nil {
+					t.Errorf("uninstall after %s error = %v, uv stderr = %s", name, err, realRunner.last.Stderr)
+				}
+				assertUninstalled("uninstall after " + name)
+				writeProject(t, fixture.layout, project, lock)
+				sync("reinstall after "+name, wantDownloads)
+				if !strings.HasSuffix(name, "RECORD") || name == "truncated RECORD" {
+					continue
+				}
+				// 装完很久才断电也会写坏 RECORD，这时没有标记。
+				if err := breakRecord(); err != nil {
+					t.Fatal(err)
+				}
+				// 锁没有变时 uv 不会动这个包：不必重建，离线也照常可用。
+				if _, err := service.Sync(ctx, offline); err != nil {
+					t.Errorf("offline sync with %s and no mark error = %v, uv stderr = %s", name, err, realRunner.last.Stderr)
+				}
+				if _, err := os.Stat(plainFile); err != nil {
+					t.Errorf("offline sync with %s and no mark: %v", name, err)
+				}
+				writeProject(t, fixture.layout, excludedProject, excludedLock)
+				if _, err := service.Sync(ctx, request); err != nil {
+					t.Errorf("uninstall with %s and no mark error = %v, uv stderr = %s", name, err, realRunner.last.Stderr)
+				}
+				assertUninstalled("uninstall with " + name + " and no mark")
+				writeProject(t, fixture.layout, project, lock)
+				sync("reinstall after "+name+" and no mark", wantDownloads)
+			}
+
+			// 卸载时文件被占用：uv 已删掉 dist-info 才失败，再跑一次它会当作已经卸载。松开后必须清干净。
+			if runtime.GOOS == "windows" {
+				inUse, err := os.Open(plainFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeProject(t, fixture.layout, trimmedProject, trimmedLock)
+				if _, err := service.Sync(ctx, request); err == nil {
+					t.Error("Sync() error = nil while a removed package is in use")
+				}
+				if check, err := service.Check(ctx, request); err == nil && check.Synchronized {
+					t.Error("Check() reports synchronized with a half removed package")
+				}
+				if err := inUse.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := service.Sync(ctx, request); err != nil {
+					t.Errorf("Sync() after release error = %v, uv stderr = %s", err, realRunner.last.Stderr)
+				}
+				assertUninstalled("uninstall after release")
+				writeProject(t, fixture.layout, project, lock)
+				sync("reinstall after release", wantDownloads)
+			}
+			if test.relay { // 构建依赖的索引全部不可用时必须失败，不得越过中继去访问官方源。
+				indexOutage.Store(true)
+				if err := errors.Join(os.RemoveAll(fixture.layout.VenvDir()), os.RemoveAll(fixture.layout.UVCacheDir())); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := service.Sync(ctx, request); err == nil {
+					t.Error("Sync() error = nil with every build index unavailable")
+				}
+				if got := rejected.Load(); got != 0 {
+					t.Errorf("external requests = %d with every relay index unavailable, want 0", got)
+				}
 			}
 			for path, want := range map[string]string{fixture.layout.PyProjectFile(): project, fixture.layout.UVLockFile(): lock} {
 				if got, err := os.ReadFile(path); err != nil || string(got) != want {
@@ -230,13 +478,61 @@ type buildIntegrationRunner struct {
 	runner    *UVRunner
 	pythonDir string
 	last      UVResult
+	// afterSync 在 uv sync 成功落盘后调用一次，随后按取消返回。
+	afterSync context.CancelFunc
 }
 
 func (r *buildIntegrationRunner) Run(ctx context.Context, args []string, options RunOptions) (UVResult, error) {
 	options.PythonInstallDir = r.pythonDir
 	result, err := r.runner.Run(ctx, append(slices.Clone(args), "--no-python-downloads"), options)
 	r.last = result
+	if r.afterSync != nil && err == nil && args[0] == "sync" {
+		r.afterSync()
+		return result, context.Canceled
+	}
 	return result, err
+}
+
+func writeProject(t *testing.T, layout *config.Layout, project, lock string) {
+	t.Helper()
+	if err := errors.Join(os.WriteFile(layout.PyProjectFile(), []byte(project), 0o600), os.WriteFile(layout.UVLockFile(), []byte(lock), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// damageCachedFile 原地把缓存里解包好的文件写成等长的零字节；与它硬链接的环境文件一起变坏。
+func damageCachedFile(t *testing.T, cacheDir, name string) {
+	t.Helper()
+	overwriteCachedFile(t, cacheDir, name, true)
+}
+
+// truncateCachedFile 原地把缓存里解包好的文件清空。
+func truncateCachedFile(t *testing.T, cacheDir, name string) {
+	t.Helper()
+	overwriteCachedFile(t, cacheDir, name, false)
+}
+
+func overwriteCachedFile(t *testing.T, cacheDir, name string, keepSize bool) {
+	t.Helper()
+	damaged := 0
+	err := filepath.WalkDir(cacheDir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !strings.HasSuffix(path, string(os.PathSeparator)+name) {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		damaged++
+		size := info.Size()
+		if !keepSize {
+			size = 0
+		}
+		return os.WriteFile(path, make([]byte, size), 0o600)
+	})
+	if err != nil || damaged == 0 {
+		t.Fatalf("damage cached %s: files = %d, error = %v", name, damaged, err)
+	}
 }
 
 func buildIntegrationCatalog(t *testing.T, base string) *mirror.Catalog {
@@ -274,27 +570,42 @@ func buildIntegrationCatalog(t *testing.T, base string) *mirror.Catalog {
 
 func buildDependencyArtifacts(t *testing.T) map[string][]byte {
 	t.Helper()
-	backend := `import os, zipfile
+	backend := `import base64, hashlib, os, zipfile
 import runtime_test_wheel
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     name = "runtime_test_sdist-1.0-py3-none-any.whl"
+    record = "runtime_test_sdist-1.0.dist-info/RECORD"
+    files = {
+        "runtime_test_sdist.py": "built = True\n",
+        "runtime_test_sdist-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: runtime-test-sdist\nVersion: 1.0\n",
+        "runtime_test_sdist-1.0.dist-info/WHEEL": "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    rows = record + ",,\n"
     with zipfile.ZipFile(os.path.join(wheel_directory, name), "w") as wheel:
-        wheel.writestr("runtime_test_sdist.py", "built = True\n")
-        wheel.writestr("runtime_test_sdist-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: runtime-test-sdist\nVersion: 1.0\n")
-        wheel.writestr("runtime_test_sdist-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
-        wheel.writestr("runtime_test_sdist-1.0.dist-info/RECORD", "")
+        for path, text in files.items():
+            digest = base64.urlsafe_b64encode(hashlib.sha256(text.encode()).digest()).rstrip(b"=").decode()
+            rows += f"{path},sha256={digest},{len(text)}\n"
+            wheel.writestr(path, text)
+        wheel.writestr(record, rows)
     return name
 `
 	files := map[string][]byte{}
-	for module, source := range map[string]string{"runtime_test_backend": backend, "runtime_test_wheel": "fixture = True\n"} {
+	for module, source := range map[string]string{"runtime_test_backend": backend, "runtime_test_wheel": "fixture = True\n", "runtime_test_plain": "plain = True\n"} {
 		var buffer bytes.Buffer
 		writer := zip.NewWriter(&buffer)
-		for path, text := range map[string]string{
+		contents := map[string]string{
 			module + ".py":                     source,
 			module + "-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: " + strings.ReplaceAll(module, "_", "-") + "\nVersion: 1.0\n",
 			module + "-1.0.dist-info/WHEEL":    "Wheel-Version: 1.0\nGenerator: fixture\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-			module + "-1.0.dist-info/RECORD":   "",
-		} {
+		}
+		record := module + "-1.0.dist-info/RECORD"
+		rows := record + ",,\n"
+		for path, text := range contents {
+			digest := sha256.Sum256([]byte(text))
+			rows += fmt.Sprintf("%s,sha256=%s,%d\n", path, base64.RawURLEncoding.EncodeToString(digest[:]), len(text))
+		}
+		contents[record] = rows
+		for path, text := range contents {
 			entry, err := writer.Create(path)
 			if err != nil {
 				t.Fatal(err)

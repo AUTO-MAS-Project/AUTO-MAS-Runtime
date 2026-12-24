@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
 
 var errAllSourcesFailed = errors.New("relay: all sources failed")
@@ -497,6 +498,7 @@ func (e *engine) open(
 		return nil, OutcomeNetwork
 	}
 	request.Header.Set("Accept-Encoding", "identity")
+	request.Header.Set("User-Agent", version.UserAgent())
 	for key, value := range headers {
 		request.Header.Set(key, value)
 	}

@@ -25,7 +25,11 @@ func (r lockRewriteResult) Total() int {
 	return r.Indexes + r.Artifacts
 }
 
-// rewriteLockfile 把锁文本中的两个官方前缀替换为镜像前缀。
+// rewriteLockfile 把锁文本中的官方前缀替换为镜像前缀；目标是回环中继时只替换 artifact 前缀。
+//
+// uv 按索引地址给缓存分目录，而中继端口每次不同：索引跟着改写就等于每次换一份空缓存，
+// 因此经中继时 registry 保留官方地址，只作稳定的缓存身份（增补 2 C17 第 2 条）。
+// uv 逐字比较这个身份，而候选锁可能带尾斜杠（随包求解输入如此），这里一并归一。
 //
 // 这是纯字符串前缀替换：不解析 TOML、不使用正则、不触碰 hash 与 size 字段。
 // 锁内每个 artifact 的 sha256 因此逐字保留，由 uv 在 --frozen 安装时逐个校验——
@@ -38,6 +42,16 @@ func rewriteLockfile(lock string, rewrite mirror.PackageIndexRewrite) lockRewrit
 	packagesBase := rewrite.PackagesBase()
 	if simpleBase == "" || packagesBase == "" {
 		return lockRewriteResult{Lock: lock}
+	}
+	if mirror.IsLoopbackBase(simpleBase) {
+		replacer := strings.NewReplacer(
+			officialArtifactPrefix, packagesBase,
+			`"`+officialIndexPrefix+`/"`, `"`+officialIndexPrefix+`"`,
+		)
+		return lockRewriteResult{
+			Lock:      replacer.Replace(lock),
+			Artifacts: strings.Count(lock, officialArtifactPrefix),
+		}
 	}
 	replacer := strings.NewReplacer(
 		officialArtifactPrefix, packagesBase,

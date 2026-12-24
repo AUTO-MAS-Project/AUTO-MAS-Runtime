@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
 
 func trustedClientForServers(
@@ -159,6 +161,9 @@ func TestDownloaderClient_UsesTrustedTLSAndIdentityEncoding(t *testing.T) {
 		requestCount.Add(1)
 		if got := request.Header.Get("Accept-Encoding"); got != "identity" {
 			t.Errorf("Accept-Encoding = %q, want identity", got)
+		}
+		if got, want := request.UserAgent(), version.UserAgent(); got != want {
+			t.Errorf("User-Agent = %q, want %q", got, want)
 		}
 		if got := request.Header.Get("Range"); got != "" {
 			t.Errorf("Range = %q, want empty", got)

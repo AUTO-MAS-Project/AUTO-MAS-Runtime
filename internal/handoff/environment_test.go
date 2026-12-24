@@ -1,6 +1,9 @@
 package handoff
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -27,8 +30,11 @@ func testVenv(t *testing.T, root, label string) {
 	put(t, filepath.Join(root, "pyvenv.cfg"), "version_info = 3.12.13\n")
 	put(t, config.PythonExecutableInVenv(root), label)
 	dist := filepath.Join(testSite(root), "pkg-1.dist-info")
-	put(t, filepath.Join(dist, "METADATA"), "Name: pkg\nVersion: 1\n")
-	put(t, filepath.Join(dist, "RECORD"), "pkg-1.dist-info/RECORD,,\n")
+	const metadata = "Name: pkg\nVersion: 1\n"
+	digest := sha256.Sum256([]byte(metadata))
+	put(t, filepath.Join(dist, "METADATA"), metadata)
+	put(t, filepath.Join(dist, "RECORD"), fmt.Sprintf("pkg-1.dist-info/METADATA,sha256=%s,%d\npkg-1.dist-info/RECORD,,\n",
+		base64.RawURLEncoding.EncodeToString(digest[:]), len(metadata)))
 }
 
 func TestEnvironment_IgnoresGeneratedBytecode(t *testing.T) {

@@ -15,18 +15,19 @@ const MaxStateFileBytes int64 = 256 * 1024
 type StateFileKind string
 
 const (
-	StateBackend     StateFileKind = "backend"
-	StateMutation    StateFileKind = "mutation"
-	StateUpdate      StateFileKind = "update"
-	StateEnvironment StateFileKind = "environment"
-	StateSourceCheck StateFileKind = "source-check"
+	StateBackend         StateFileKind = "backend"
+	StateMutation        StateFileKind = "mutation"
+	StateUpdate          StateFileKind = "update"
+	StateEnvironment     StateFileKind = "environment"
+	StateSourceCheck     StateFileKind = "source-check"
+	StateDependencyCheck StateFileKind = "dependency-check"
 )
 
 func (k StateFileKind) String() string { return string(k) }
 
 func (k StateFileKind) Valid() bool {
 	switch k {
-	case StateBackend, StateMutation, StateUpdate, StateEnvironment, StateSourceCheck:
+	case StateBackend, StateMutation, StateUpdate, StateEnvironment, StateSourceCheck, StateDependencyCheck:
 		return true
 	default:
 		return false

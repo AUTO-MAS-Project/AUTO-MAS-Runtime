@@ -145,6 +145,8 @@ func (f *StateFiles) open(ctx context.Context, kind StateFileKind) (*darwinDirec
 		path = f.layout.EnvironmentStateFile()
 	case StateSourceCheck:
 		path = f.layout.SourceCheckFile()
+	case StateDependencyCheck:
+		path = f.layout.DependencyCheckFile()
 	}
 	return directory, filepath.Base(path), nil
 }

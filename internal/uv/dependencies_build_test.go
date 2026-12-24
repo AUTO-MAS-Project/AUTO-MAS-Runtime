@@ -11,13 +11,16 @@ import (
 
 func TestDependencies_BuildDependenciesUseMirrorIndex(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		relay   bool
-		indexes []string
+		name      string
+		relay     bool
+		indexArgs [][]string
 	}{
-		{name: "relay", relay: true, indexes: []string{"http://127.0.0.1:39170/simple"}},
-		{name: "relay start failure rotates mirrors", indexes: []string{
-			"https://mirrors.aliyun.com/pypi/simple", "https://pypi.tuna.tsinghua.edu.cn/simple",
+		{name: "relay", relay: true, indexArgs: [][]string{
+			{"--index", "http://127.0.0.1:39170/simple", "--default-index", "https://pypi.org/simple"},
+		}},
+		{name: "relay start failure rotates mirrors", indexArgs: [][]string{
+			{"--default-index", "https://mirrors.aliyun.com/pypi/simple"},
+			{"--default-index", "https://pypi.tuna.tsinghua.edu.cn/simple"},
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -35,17 +38,16 @@ func TestDependencies_BuildDependenciesUseMirrorIndex(t *testing.T) {
 				t.Fatalf("Sync() error = %v", err)
 			}
 			calls := fixture.runner.calls
-			if got, want := len(calls), 1+len(test.indexes); got != want {
+			if got, want := len(calls), 1+len(test.indexArgs); got != want {
 				t.Fatalf("runner calls = %d, want %d", got, want)
 			}
 			if slices.Contains(calls[0].args, "--default-index") {
 				t.Fatalf("lock check args = %q, want no index override", calls[0].args)
 			}
-			for i, want := range test.indexes {
+			for i, want := range test.indexArgs {
 				args := calls[i+1].args
-				index := slices.Index(args, "--default-index")
-				if index < 0 || index+1 >= len(args) || args[index+1] != want {
-					t.Errorf("sync args = %q, want --default-index %s for build dependencies", args, want)
+				if len(args) < len(want) || !slices.Equal(args[len(args)-len(want):], want) {
+					t.Errorf("sync args = %q, want trailing %q for build dependencies", args, want)
 				}
 				if !slices.Contains(args, "--frozen") || slices.Contains(args, "--no-build-isolation") {
 					t.Errorf("sync args = %q, want frozen sync with build isolation", args)

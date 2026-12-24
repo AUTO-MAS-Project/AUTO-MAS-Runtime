@@ -135,12 +135,18 @@ func (s *DependenciesService) syncWithRelay(
 	}); err != nil {
 		return DependenciesResult{}, true, err
 	}
-	relayRequest := request
-	relayRequest.Line = request.Line
-	uvResult, runErr := s.runStagedSyncWithEnvironment(ctx, relayRequest, rewrite, lock, projectFile, map[string]string{
+	environment := map[string]string{
 		uvHTTPTimeoutEnv:         relayUVHTTPTimeoutSeconds,
 		uvConcurrentDownloadsEnv: strconv.Itoa(relay.DefaultMaxFiles),
-	})
+	}
+	uvResult, runErr := s.runStagedSyncWithEnvironment(ctx, request, rewrite, lock, projectFile, environment)
+	disturbed := false
+	if cacheRejected(ctx, uvResult, runErr, session.Summary()) {
+		relayLogf(request.RelayLog, "warning", "uv failed without a download failure, retrying with a refreshed cache", map[string]any{"exitCode": uvResult.ExitCode})
+		disturbed = request.disturbed()
+		request.refresh = true
+		uvResult, runErr = s.runStagedSyncWithEnvironment(ctx, request, rewrite, lock, projectFile, environment)
+	}
 	summary := session.Summary()
 	if runErr == nil && uvResult.ExitCode == 0 {
 		return DependenciesResult{
@@ -151,6 +157,7 @@ func (s *DependenciesService) syncWithRelay(
 			AttemptCount:    1,
 			LockRewritten:   true,
 			Relay:           &summary,
+			disturbed:       disturbed,
 		}, true, nil
 	}
 	if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
@@ -171,6 +178,13 @@ func (s *DependenciesService) syncWithRelay(
 		)
 	}
 	return DependenciesResult{}, true, withRelayDiagnostics(dependencySyncError(uvResult, runErr), summary)
+}
+
+// cacheRejected 判断 uv 失败是否可能因为缓存里的包写坏：元数据坏了 uv 直接报错，重试多少次都一样。
+// 退出码分不出具体原因，因此只排除已取消和有下载失败的情况；不是缓存的问题时，多试一次后照旧失败。
+func cacheRejected(ctx context.Context, result UVResult, runErr error, summary relay.Summary) bool {
+	return ctx.Err() == nil && !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) &&
+		result.ExitCode > 0 && len(summary.Failures) == 0
 }
 
 func hasRelayTransferFailure(summary relay.Summary) bool {

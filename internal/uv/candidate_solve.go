@@ -387,32 +387,16 @@ func (s *CandidateService) Prepare(
 	}
 
 	// 仅受管索引接入镜像中继。用户指定的第三方源不得被替换。
-	if s.syncFrozen != nil && managed && !request.MirrorPolicy.Offline() {
-		_, err := s.syncFrozen(ctx, DependenciesRequest{
-			ProjectDir: prepareProjectDir, ProjectEnvDir: candidateVenvDir, OperationID: request.OperationID,
-			PythonVersion: plan.input.Target.PythonVersion, Commit: plan.input.Target.TargetSourceCommit,
-			MirrorPolicy: request.MirrorPolicy, Line: request.Line, frozen: true,
-			Progress: request.Progress, RelayLog: request.RelayLog,
-		})
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return CandidatePrepareResult{}, err
-			}
-			// 冻结安装复用依赖同步的错误码和中继诊断，对外仍归属当前候选。
-			details := map[string]any{"operationId": request.OperationID, "source": plan.selectedSource.Key}
-			var failure *Error
-			if errors.As(err, &failure) {
-				candidate := *failure
-				candidate.stage = protocol.StageCandidatePrepare
-				candidate.details = mergeDetails(failure.details, details)
-				candidate.cause = err
-				return CandidatePrepareResult{}, &candidate
-			}
-			code := protocolErrorCode(err)
-			if code == "" {
-				code = protocol.CodeDependencySyncFailed
-			}
-			return CandidatePrepareResult{}, newError(code, protocol.StageCandidatePrepare, "独立候选环境安装失败，已保留当前可用环境", details, err)
+	relayed := s.syncFrozen != nil && managed && !request.MirrorPolicy.Offline()
+	syncRequest := DependenciesRequest{
+		ProjectDir: prepareProjectDir, ProjectEnvDir: candidateVenvDir, OperationID: request.OperationID,
+		PythonVersion: plan.input.Target.PythonVersion, Commit: plan.input.Target.TargetSourceCommit,
+		MirrorPolicy: request.MirrorPolicy, Line: request.Line, frozen: true, callerVerifies: true,
+		Progress: request.Progress, RelayLog: request.RelayLog,
+	}
+	if relayed {
+		if _, err := s.syncFrozen(ctx, syncRequest); err != nil {
+			return CandidatePrepareResult{}, candidateSyncError(err, request.OperationID, plan.selectedSource.Key)
 		}
 	} else {
 		args := []string{"sync", "--project", prepareProjectDir, "--python", plan.input.Target.PythonVersion, "--frozen", "--no-default-groups", "--no-install-workspace", "--no-python-downloads"}
@@ -450,6 +434,28 @@ func (s *CandidateService) Prepare(
 	candidateDigest, distCount, mismatches, err := s.verifyPreparedVenv(ctx, candidateVenvDir, plan, "", request.Line, nil)
 	if err != nil {
 		return CandidatePrepareResult{}, err
+	}
+	if len(mismatches) > 0 && relayed {
+		// 核验不过时才再找一遍是哪些包的文件坏了：写坏的 uv 缓存重新下载即可恢复，其它原因照旧失败。
+		damaged, details, err := damagedDistributions(ctx, syncRequest, nil)
+		if err != nil {
+			return CandidatePrepareResult{}, err
+		}
+		if len(damaged) > 0 {
+			logDamagedFiles(syncRequest, "installed packages differ from RECORD", details)
+			// 候选环境从头重建：坏包的 RECORD 也可能写坏，uv 没法按它清理旧文件。
+			if err := s.removeTree(ctx, filesystem.DeleteCandidateVenv, candidateVenvDir, request.OperationID, "remove damaged candidate venv"); err != nil {
+				return CandidatePrepareResult{}, err
+			}
+			syncRequest.reinstall = distributionNames(damaged)
+			if _, err := s.syncFrozen(ctx, syncRequest); err != nil {
+				return CandidatePrepareResult{}, candidateSyncError(err, request.OperationID, plan.selectedSource.Key)
+			}
+			candidateDigest, distCount, mismatches, err = s.verifyPreparedVenv(ctx, candidateVenvDir, plan, "", request.Line, nil)
+			if err != nil {
+				return CandidatePrepareResult{}, err
+			}
+		}
 	}
 	if len(mismatches) > 0 {
 		return CandidatePrepareResult{}, newError(protocol.CodeCandidateVerifyFailed, protocol.StageCandidateVerify, "候选环境核验失败，已保留当前可用环境", map[string]any{"operationId": request.OperationID, "lockSha256": plan.lockSHA, "mismatchReasons": mismatches}, errors.New(strings.Join(mismatches, "; ")))
@@ -738,4 +744,25 @@ func candidatePythonError(err error, id string, stage protocol.Stage) error {
 		return newError(failure.Code(), stage, "受管 Python 准备失败", mergeDetails(failure.Details(), map[string]any{"operationId": id, "pythonStage": string(failure.Stage())}), err)
 	}
 	return newError(protocol.CodeUVExecFailed, stage, "受管 Python 准备失败", map[string]any{"operationId": id}, err)
+}
+
+// candidateSyncError 复用依赖同步的错误码和中继诊断，对外仍归属当前候选；取消原样返回。
+func candidateSyncError(err error, operationID, source string) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	details := map[string]any{"operationId": operationID, "source": source}
+	var failure *Error
+	if errors.As(err, &failure) {
+		candidate := *failure
+		candidate.stage = protocol.StageCandidatePrepare
+		candidate.details = mergeDetails(failure.details, details)
+		candidate.cause = err
+		return &candidate
+	}
+	code := protocolErrorCode(err)
+	if code == "" {
+		code = protocol.CodeDependencySyncFailed
+	}
+	return newError(code, protocol.StageCandidatePrepare, "独立候选环境安装失败，已保留当前可用环境", details, err)
 }

@@ -22,7 +22,15 @@ const maxUVLockFileBytes = 16 << 20
 // DependenciesRequest 描述一次主项目依赖操作的固定工作区和 Python 身份。
 type DependenciesRequest struct {
 	// 由受管源码或原生锁校验过的启动项目不重算锁，回退官方源和离线时也必须冻结。
-	frozen        bool
+	frozen bool
+	// 调用方随后自己核对整个环境（候选环境），这里不再重复读一遍文件。
+	callerVerifies bool
+	// uv 拒绝缓存里的包时置位，让它重新下载还没装上的包并替换缓存条目。
+	refresh bool
+	// 文件与 RECORD 不符的包，要求重新下载并重装。
+	reinstall []string
+	// 安装前已有的发行包，见 installedDistributions。
+	before        map[string]string
 	ProjectDir    string
 	ProjectEnvDir string
 	PythonVersion string
@@ -48,12 +56,14 @@ type DependenciesResult struct {
 	SourceKind string
 	// Source 是实际完成同步的源 key；回退原锁时为官方源 key，离线时为空。
 	Source string
-	// AttemptCount 是实际执行 uv sync 的次数，含回退那次。
+	// AttemptCount 是尝试过的源数，含回退那次；经中继时恒为 1，与是否跳过缓存重装无关。
 	AttemptCount int
 	// LockRewritten 报告成功那次是否用了改写后的锁副本。
 	LockRewritten bool
 	// Relay 是经中继同步时的下载摘要；没有走中继时为 nil。
 	Relay *relay.Summary
+	// disturbed 报告成功之前是否有一次失败的安装动过原有的发行包。
+	disturbed bool
 }
 
 // DependenciesService 负责锁文件契约、项目模式同步和 managed venv 重建。
@@ -151,7 +161,24 @@ func (s *DependenciesService) Check(
 		}
 		return DependenciesResult{}, dependencyCheckError(interpreterResult, err)
 	}
-	result, err := s.runner.Run(ctx, []string{
+	result, err := s.checkInstalled(ctx, request, protocol.StageDependenciesCheck)
+	if err != nil || result.ExitCode != 0 {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return DependenciesResult{}, err
+		}
+		return DependenciesResult{}, dependencyCheckError(result, err)
+	}
+	// uv 只看包记录；上次安装没核对完时环境里可能有坏文件，不能算已同步。
+	unverified, err := s.unverified(request)
+	if err != nil {
+		return DependenciesResult{}, installMarkError(err)
+	}
+	return DependenciesResult{LockfileChecked: true, Synchronized: !unverified}, nil
+}
+
+// checkInstalled 让 uv 只读比较环境里的包与锁；退出码非 0 表示同步会改动环境。
+func (s *DependenciesService) checkInstalled(ctx context.Context, request DependenciesRequest, stage protocol.Stage) (UVResult, error) {
+	return s.runner.Run(ctx, []string{
 		"sync",
 		"--project",
 		request.ProjectDir,
@@ -161,14 +188,7 @@ func (s *DependenciesService) Check(
 		"--locked",
 		"--no-default-groups",
 		"--no-install-workspace",
-	}, withOfflineUV(s.runOptions(request, protocol.StageDependenciesCheck)))
-	if err != nil || result.ExitCode != 0 {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return DependenciesResult{}, err
-		}
-		return DependenciesResult{}, dependencyCheckError(result, err)
-	}
-	return DependenciesResult{LockfileChecked: true, Synchronized: true}, nil
+	}, withOfflineUV(s.runOptions(request, stage)))
 }
 
 // Sync 在只读锁文件检查通过后执行锁定依赖同步。
@@ -200,7 +220,8 @@ func (s *DependenciesService) Sync(
 	return result, nil
 }
 
-func (s *DependenciesService) syncLocked(ctx context.Context, request DependenciesRequest) (DependenciesResult, error) {
+// install 执行一次 uv 安装：离线直接用原锁，在线先经中继，中继起不来时逐源轮换。
+func (s *DependenciesService) install(ctx context.Context, request DependenciesRequest) (DependenciesResult, error) {
 	if request.MirrorPolicy.Offline() {
 		return s.syncOffline(ctx, request)
 	}
@@ -333,6 +354,10 @@ func (s *DependenciesService) Rebuild(
 ) (DependenciesResult, error) {
 	if err := s.validateRequest(ctx, &request); err != nil {
 		return DependenciesResult{}, err
+	}
+	// 删到一半失败时环境里可能只剩认不出归属的文件，先落下标记，让下一次同步继续删完再装。
+	if err := s.writeInstallMark(ctx, installMark{}); err != nil {
+		return DependenciesResult{}, installMarkError(err)
 	}
 	result, err := s.remover.RemoveTree(ctx, filesystem.DeleteRequest{
 		Kind:        filesystem.DeleteManagedVenv,

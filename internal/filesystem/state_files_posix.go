@@ -90,6 +90,8 @@ func (f *StateFiles) open(ctx context.Context, kind StateFileKind) (*posixChain,
 		path = f.layout.EnvironmentStateFile()
 	case StateSourceCheck:
 		path = f.layout.SourceCheckFile()
+	case StateDependencyCheck:
+		path = f.layout.DependencyCheckFile()
 	}
 	return c, filepath.Base(path), nil
 }
