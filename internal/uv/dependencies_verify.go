@@ -1,15 +1,19 @@
 package uv
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
@@ -40,6 +44,9 @@ func (s *DependenciesService) syncLocked(ctx context.Context, request Dependenci
 		}
 		if pending {
 			before = nil
+			if err := dropUnreadableRecords(request); err != nil {
+				return DependenciesResult{}, unreadableEnvironmentError(err)
+			}
 		}
 	}
 	result, err := s.install(ctx, request)
@@ -144,6 +151,44 @@ func damagedDistributions(ctx context.Context, request DependenciesRequest, befo
 		}
 	}
 	return packages, details, nil
+}
+
+// dropUnreadableRecords 删掉环境里解析不了的 RECORD。
+//
+// uv 重装或卸载一个包之前要按它清理旧文件，读不懂就直接失败，环境会一直卡在这里；
+// 没有 RECORD 时 uv 只给警告并照常装回。读不到的文件跳过，随后的核对会指出它。
+func dropUnreadableRecords(request DependenciesRequest) error {
+	installed, err := installedDistributions(request)
+	if err != nil || len(installed) == 0 {
+		return err
+	}
+	root, err := os.OpenRoot(sitePackagesDir(request.ProjectEnvDir, parsePythonVersionLoose(request.PythonVersion)))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	for dir := range installed {
+		path := filepath.Join(dir, "RECORD")
+		data, err := root.ReadFile(path)
+		if err != nil || recordReadable(data) {
+			continue
+		}
+		if err := root.Remove(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recordReadable 按 uv 的要求判断 RECORD 能否解析：UTF-8、每行三列、大小为空或非负整数。
+func recordReadable(data []byte) bool {
+	reader := csv.NewReader(bytes.NewReader(data))
+	reader.FieldsPerRecord = 3
+	rows, err := reader.ReadAll()
+	return err == nil && utf8.Valid(data) && !slices.ContainsFunc(rows, func(row []string) bool {
+		_, err := strconv.ParseUint(row[2], 10, 64)
+		return row[2] != "" && err != nil
+	})
 }
 
 // logDamagedFiles 写一条列出损坏条目的警告诊断。

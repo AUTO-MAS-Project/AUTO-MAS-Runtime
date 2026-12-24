@@ -180,10 +180,11 @@ func (s *DependenciesService) syncWithRelay(
 }
 
 // cacheRejected 判断 uv 失败是否可能因为缓存里的包写坏：元数据坏了 uv 直接报错，重试多少次都一样。
-// 有下载失败或已取消时不归咎于缓存。
+// 有下载失败、已取消，或 Windows 报文件被占用、拒绝访问时不归咎于缓存。
 func cacheRejected(ctx context.Context, result UVResult, runErr error, summary relay.Summary) bool {
 	return ctx.Err() == nil && !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) &&
-		result.ExitCode > 0 && len(summary.Failures) == 0
+		result.ExitCode > 0 && len(summary.Failures) == 0 &&
+		!strings.Contains(result.Stderr, "(os error 5)") && !strings.Contains(result.Stderr, "(os error 32)")
 }
 
 func hasRelayTransferFailure(summary relay.Summary) bool {

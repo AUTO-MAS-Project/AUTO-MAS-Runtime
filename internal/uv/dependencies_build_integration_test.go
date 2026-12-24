@@ -234,6 +234,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 			// 直接报错；两种都要换回正确内容，而且只重下坏的那个包。
 			plainFile := filepath.Join(filepath.Dir(installed), "runtime_test_plain.py")
 			metadataFile := filepath.Join("runtime_test_plain-1.0.dist-info", "METADATA")
+			recordFile := filepath.Join("runtime_test_plain-1.0.dist-info", "RECORD")
 			sync := func(label string, wantDownloads int32) {
 				t.Helper()
 				before := lockedArtifacts.Load()
@@ -262,12 +263,14 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 				sync("rebuild from damaged source", 1)
 				removeVenv()
 				sync("rebuild after recovery", 0)
-				damageCachedFile(t, fixture.layout.UVCacheDir(), metadataFile)
-				removeVenv()
-				sync("rebuild from damaged metadata", 1)
+				for _, name := range []string{metadataFile, recordFile} {
+					damageCachedFile(t, fixture.layout.UVCacheDir(), name)
+					removeVenv()
+					sync("rebuild from damaged "+filepath.Base(name), 1)
+				}
 
 				// 环境里还有别的包时增量装回：同样要核对新装的包。
-				for _, name := range []string{"runtime_test_plain.py", metadataFile} {
+				for _, name := range []string{"runtime_test_plain.py", metadataFile, recordFile} {
 					writeProject(t, fixture.layout, trimmedProject, trimmedLock)
 					if _, err := service.Sync(ctx, request); err != nil {
 						t.Fatalf("uninstall Sync() error = %v, uv stderr = %s", err, realRunner.last.Stderr)
@@ -320,6 +323,23 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 				t.Errorf("Check() = %+v, %v, want unsynchronized until verified", check, err)
 			}
 			sync("sync after cancelled verification", 1)
+
+			// 装完没核对就断电，uv 刚写进环境的 RECORD 是零字节：uv 读不懂它就无法重装或卸载这个包。
+			breakRecord := func() {
+				t.Helper()
+				installedRecord := filepath.Join(filepath.Dir(installed), recordFile)
+				if err := errors.Join(os.WriteFile(installedRecord, make([]byte, 300), 0o600), os.WriteFile(fixture.layout.DependencyCheckFile(), []byte("interrupted"), 0o600)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			breakRecord()
+			sync("sync with unreadable installed RECORD", 1)
+			breakRecord()
+			writeProject(t, fixture.layout, trimmedProject, trimmedLock)
+			if _, err := service.Sync(ctx, request); err != nil {
+				t.Errorf("uninstall with unreadable RECORD error = %v, uv stderr = %s", err, realRunner.last.Stderr)
+			}
+			writeProject(t, fixture.layout, project, lock)
 
 			if test.relay { // 构建依赖的索引全部不可用时必须失败，不得越过中继去访问官方源。
 				indexOutage.Store(true)

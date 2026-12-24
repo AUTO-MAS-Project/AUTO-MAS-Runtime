@@ -213,6 +213,11 @@ func (s *DependenciesService) Sync(
 
 // install 执行一次 uv 安装：离线直接用原锁，在线先经中继，中继起不来时逐源轮换。
 func (s *DependenciesService) install(ctx context.Context, request DependenciesRequest) (DependenciesResult, error) {
+	if len(request.reinstall) > 0 {
+		if err := dropUnreadableRecords(request); err != nil {
+			return DependenciesResult{}, unreadableEnvironmentError(err)
+		}
+	}
 	if request.MirrorPolicy.Offline() {
 		return s.syncOffline(ctx, request)
 	}
