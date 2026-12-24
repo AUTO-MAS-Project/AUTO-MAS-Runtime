@@ -376,7 +376,7 @@ func TestJob_BreakawayGrandchildSurvivesJobClose(t *testing.T) {
 	// 外层宿主可以不使用 Job；以不属于当前 Runtime Job 且关闭后存活为准。
 	closeManagedAfterRelease(t, managed, release)
 	if result, err := windows.WaitForSingleObject(handle, 500); err != nil || result != uint32(windows.WAIT_TIMEOUT) {
-		t.Fatalf("breakaway grandchild after job close = result %d, err %v, want WAIT_TIMEOUT", result, err)
+		t.Fatalf("breakaway grandchild after job close = result %d, err %v, exit code %#x, want WAIT_TIMEOUT", result, err, testExitCode(t, handle))
 	}
 }
 
@@ -485,6 +485,16 @@ func processInJob(t *testing.T, processHandle, jobHandle windows.Handle) bool {
 	return inJob != 0
 }
 
+// testExitCode 返回进程退出码，用于失败诊断；仍在运行时为 STILL_ACTIVE（0x103）。
+func testExitCode(t *testing.T, processHandle windows.Handle) uint32 {
+	t.Helper()
+	var exitCode uint32
+	if err := windows.GetExitCodeProcess(processHandle, &exitCode); err != nil {
+		t.Errorf("GetExitCodeProcess() failed: %v", err)
+	}
+	return exitCode
+}
+
 func TestManagedProcessChild(t *testing.T) {
 	role := os.Getenv(managedChildRoleEnv)
 	if role == "" {
@@ -533,9 +543,14 @@ func startDetachedGrandchild() string {
 	if os.Getenv("AUTO_MAS_TEST_INHERIT_PIPE") == "1" {
 		command.Stdout, command.Stderr = os.Stdout, os.Stderr
 	}
+	// 与 AUTO-MAS 拉起模拟器和 PC 游戏时一致，让孙进程用自己的控制台。共用 spawner 的
+	// 控制台时，conhost 属于 Job 并随之被回收；孙进程若还没初始化完就连不上控制台，
+	// 会以 STATUS_DLL_INIT_FAILED（0xC0000142）自行退出，看上去像被 Job 误杀。
+	creationFlags := uint32(windows.CREATE_NO_WINDOW)
 	if os.Getenv(managedBreakawayGrandchildEnv) == "1" {
-		command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_BREAKAWAY_FROM_JOB}
+		creationFlags |= windows.CREATE_BREAKAWAY_FROM_JOB
 	}
+	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: creationFlags}
 	if err := command.Start(); err != nil {
 		return describeDetachedGrandchildError(err)
 	}
@@ -851,7 +866,7 @@ func TestManagedProcess_WaitEmptyClosesInheritedReaders(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	// 回收仍在 Job 中的 conhost；显式脱离的孙进程不能被终止。
+	// 回收可能尚未退出的 conhost；显式脱离的孙进程不能被终止。
 	if err := managed.Terminate(98); err != nil {
 		t.Fatal(err)
 	}
@@ -863,7 +878,7 @@ func TestManagedProcess_WaitEmptyClosesInheritedReaders(t *testing.T) {
 		t.Fatalf("got %#v, %v, want success", result, err)
 	}
 	if result, err := windows.WaitForSingleObject(handle, 0); err != nil || result != uint32(windows.WAIT_TIMEOUT) {
-		t.Fatalf("got %v, %v, want surviving breakaway", result, err)
+		t.Fatalf("got %v, %v, exit code %#x, want surviving breakaway", result, err, testExitCode(t, handle))
 	}
 }
 
