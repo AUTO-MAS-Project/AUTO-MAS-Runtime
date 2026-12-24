@@ -252,10 +252,15 @@ func (s *DependenciesService) uninstallBlocked(ctx context.Context, request Depe
 		return false, nil
 	}
 	result, err := s.checkInstalled(ctx, request, protocol.StageDependenciesSync)
-	if result.ExitCode > 0 && ctx.Err() == nil {
+	switch {
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		return false, err
+	case result.ExitCode == 1: // 环境与锁不一致；其它非零退出码是检查本身失败，不能据此删掉环境。
 		return true, nil
+	case err != nil || result.ExitCode != 0:
+		return false, dependencySyncError(result, err)
 	}
-	return false, err
+	return false, nil
 }
 
 // removable 报告 uv 能否照 RECORD 卸载这个包：文件存在且非空，UTF-8、每行三列、大小为空或非负整数。

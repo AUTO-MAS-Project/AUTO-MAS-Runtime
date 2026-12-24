@@ -1,6 +1,7 @@
 package uv
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -144,6 +145,7 @@ func TestDependencies_VerifiesInstalledPackages(t *testing.T) {
 func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 	const old = "old-1.0.dist-info"
 	failed := fakeRunnerResponse{result: UVResult{ExitCode: 2}, err: errors.New("uv sync failed")}
+	errCheckFailed := errors.New("uv sync --check failed")
 	untouched := func(current installMark) installMark { return current }
 	firstInstall := func(installMark) installMark { return installMark{} }
 	zeroed := func(record string) error { return os.WriteFile(record, make([]byte, 64), 0o600) }
@@ -158,15 +160,17 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 		leftovers bool
 		// breakOld 在留下标记之前写坏旧包的 RECORD。
 		breakOld func(record string) error
-		// unchanged 表示环境与锁一致，uv 不会去动旧包。
-		unchanged bool
+		// checkExit 是 uv sync --check 的退出码：0 表示环境与锁一致，1 表示不一致，其它是检查本身失败。
+		checkExit int
 		// newRecord 改写首次装入的包的 RECORD。
 		newRecord *string
 		// relayDown 时逐源轮换。firstFails 让首次安装失败；uninstalls 与 upgrades 分别让失败和成功的那次卸载旧包。
 		relayDown, firstFails, uninstalls, upgrades bool
 		removeErr                                   error
-		wantRebuilt                                 bool
-		wantSyncs                                   int
+		// wantErr 是同步应当返回的错误；此时原有环境必须还在。
+		wantErr     error
+		wantRebuilt bool
+		wantSyncs   int
 	}{
 		{name: "previous sync finished", wantSyncs: 1},
 		{name: "environment untouched", mark: untouched, wantSyncs: 1},
@@ -186,12 +190,13 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 		{name: "unreadable mark", mark: untouched, garbled: true, wantRebuilt: true, wantSyncs: 1},
 		{name: "only leftovers", mark: firstInstall, leftovers: true, wantRebuilt: true, wantSyncs: 1},
 		{name: "environment in use", mark: firstInstall, removeErr: errors.New("file is in use")},
-		{name: "old RECORD zeroed", breakOld: zeroed, wantRebuilt: true, wantSyncs: 1},
-		{name: "old RECORD empty", breakOld: emptied, wantRebuilt: true, wantSyncs: 1},
-		{name: "old RECORD missing", breakOld: os.Remove, wantRebuilt: true, wantSyncs: 1},
-		{name: "old RECORD zeroed in synchronized environment", breakOld: zeroed, unchanged: true, wantSyncs: 1},
-		{name: "old RECORD empty in synchronized environment", breakOld: emptied, unchanged: true, wantSyncs: 1},
-		{name: "old RECORD empty in untouched environment", breakOld: emptied, mark: untouched, wantRebuilt: true, wantSyncs: 1},
+		{name: "old RECORD zeroed", breakOld: zeroed, checkExit: 1, wantRebuilt: true, wantSyncs: 1},
+		{name: "old RECORD empty", breakOld: emptied, checkExit: 1, wantRebuilt: true, wantSyncs: 1},
+		{name: "old RECORD missing", breakOld: os.Remove, checkExit: 1, wantRebuilt: true, wantSyncs: 1},
+		{name: "old RECORD zeroed in synchronized environment", breakOld: zeroed, wantSyncs: 1},
+		{name: "old RECORD empty in synchronized environment", breakOld: emptied, wantSyncs: 1},
+		{name: "old RECORD empty and the check fails", breakOld: emptied, checkExit: 2, wantErr: errCheckFailed},
+		{name: "old RECORD empty in untouched environment", breakOld: emptied, checkExit: 1, mark: untouched, wantRebuilt: true, wantSyncs: 1},
 		{name: "old RECORD temporarily unreadable", breakOld: func(record string) error {
 			return errors.Join(os.Remove(record), os.Mkdir(record, 0o700)) // 读目录会报错，但不是文件不存在。
 		}, wantSyncs: 1},
@@ -220,8 +225,9 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 				if err := test.breakOld(filepath.Join(sitePackages, old, "RECORD")); err != nil {
 					t.Fatal(err)
 				}
-				if test.wantRebuilt && !test.unchanged {
-					fixture.runner.responses = []fakeRunnerResponse{{}, failed} // 锁检查通过，环境与锁不一致。
+				if test.checkExit != 0 {
+					// 锁检查通过之后才轮到 uv sync --check。
+					fixture.runner.responses = []fakeRunnerResponse{{}, {result: UVResult{ExitCode: test.checkExit}, err: errCheckFailed}}
 				}
 			}
 			if test.leftovers {
@@ -270,8 +276,8 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 
 			_, err := fixture.service.Sync(t.Context(), request)
 
-			if !errors.Is(err, test.removeErr) {
-				t.Fatalf("Sync() error = %v, want %v", err, test.removeErr)
+			if want := cmp.Or(test.removeErr, test.wantErr); !errors.Is(err, want) {
+				t.Fatalf("Sync() error = %v, want %v", err, want)
 			}
 			if syncs != test.wantSyncs {
 				t.Errorf("uv sync calls = %d, want %d", syncs, test.wantSyncs)
