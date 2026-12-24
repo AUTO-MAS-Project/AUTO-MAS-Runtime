@@ -36,15 +36,12 @@ func (s *DependenciesService) syncLocked(ctx context.Context, request Dependenci
 	if err != nil {
 		return DependenciesResult{}, err
 	}
+	request.before = before
 	result, err := s.install(ctx, request)
 	if err != nil {
 		return DependenciesResult{}, err
 	}
-	installed, err := installedDistributions(request)
-	if err != nil {
-		return DependenciesResult{}, unreadableEnvironmentError(err)
-	}
-	if result.retried && removedAny(before, installed) {
+	if result.disturbed {
 		// 失败的那次可能只卸载了一半，后来成功的那次看不出来。
 		verified = nil
 		if result, err = s.rebuildAndInstall(ctx, request, result); err != nil {
@@ -98,7 +95,7 @@ func (s *DependenciesService) syncLocked(ctx context.Context, request Dependenci
 //
 // 标记还在说明上次没做完。环境与标记里记下的一样，说明那次还没动到它，沿用并核对全部内容；
 // 否则删掉环境重建。标记里没有包时也重建：删到一半的环境可能只剩认不出归属的旧文件。
-func (s *DependenciesService) beginInstall(ctx context.Context, request DependenciesRequest) (installed, verified map[string]int64, err error) {
+func (s *DependenciesService) beginInstall(ctx context.Context, request DependenciesRequest) (installed, verified map[string]string, err error) {
 	current, err := inspectEnvironment(request)
 	if err != nil {
 		return nil, nil, unreadableEnvironmentError(err)
@@ -115,6 +112,9 @@ func (s *DependenciesService) beginInstall(ctx context.Context, request Dependen
 	}
 	if len(mark.Installed) > 0 && mark.SitePackages == current.SitePackages && maps.Equal(mark.Installed, current.Installed) {
 		return current.Installed, nil, nil
+	}
+	if _, err := os.Lstat(request.ProjectEnvDir); errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
 	}
 	relayLogf(request.RelayLog, "warning", "previous dependency sync did not finish, rebuilding environment", nil)
 	_, err = s.Rebuild(ctx, request)
@@ -142,19 +142,25 @@ func (s *DependenciesService) rebuildAndInstall(ctx context.Context, request Dep
 	return s.installAgain(ctx, request, previous)
 }
 
-// removedAny 报告 before 里是否有发行包被卸载或替换。
-func removedAny(before, installed map[string]int64) bool {
-	for dir, modified := range before {
-		if now, ok := installed[dir]; !ok || now != modified {
+// disturbed 在一次 uv 安装失败后报告它是否已经动过原有的发行包；看不清时按动过处理。
+func (r DependenciesRequest) disturbed() bool {
+	installed, err := installedDistributions(r)
+	if err != nil {
+		return true
+	}
+	for dir, state := range r.before {
+		if installed[dir] != state {
 			return true
 		}
 	}
 	return false
 }
 
-// installedDistributions 返回环境里各发行包的 dist-info 目录名与修改时间（纳秒）；环境不存在时为空。
-// uv 每次安装都新建 dist-info 目录，同版本重装也能由修改时间认出。
-func installedDistributions(request DependenciesRequest) (map[string]int64, error) {
+// installedDistributions 返回环境里各发行包的 dist-info 目录名与它现在的样子；环境不存在时为空。
+//
+// 样子由目录和其中 RECORD 的修改时间、RECORD 的大小组成：uv 每次安装都新建它们，同版本重装也能认出。
+// 逐个 Lstat 而不用列目录带回的信息：Windows 不会及时更新后者里的目录修改时间。
+func installedDistributions(request DependenciesRequest) (map[string]string, error) {
 	entries, err := os.ReadDir(request.sitePackages())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -162,29 +168,37 @@ func installedDistributions(request DependenciesRequest) (map[string]int64, erro
 	if err != nil {
 		return nil, err
 	}
-	installed := make(map[string]int64)
+	installed := make(map[string]string)
 	for _, entry := range entries {
 		if !strings.HasSuffix(strings.ToLower(entry.Name()), ".dist-info") {
 			continue
 		}
-		info, err := entry.Info()
+		path := filepath.Join(request.sitePackages(), entry.Name())
+		info, err := os.Lstat(path)
 		if err != nil {
 			return nil, err
 		}
-		installed[entry.Name()] = info.ModTime().UnixNano()
+		state := strconv.FormatInt(info.ModTime().UnixNano(), 10)
+		record, err := os.Lstat(filepath.Join(path, "RECORD"))
+		if err == nil {
+			state = fmt.Sprintf("%s %d %d", state, record.ModTime().UnixNano(), record.Size())
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		installed[entry.Name()] = state
 	}
 	return installed, nil
 }
 
 // damagedDistributions 核对发行包内容，返回对不上的 dist-info 目录名与逐条原因；verified 里没有变过的跳过。
-func damagedDistributions(ctx context.Context, request DependenciesRequest, verified map[string]int64) (damaged, details []string, err error) {
+func damagedDistributions(ctx context.Context, request DependenciesRequest, verified map[string]string) (damaged, details []string, err error) {
 	installed, err := installedDistributions(request)
 	if err != nil {
 		return nil, nil, err
 	}
 	sitePackages := request.sitePackages()
 	for _, dir := range slices.Sorted(maps.Keys(installed)) {
-		if modified, ok := verified[dir]; ok && modified == installed[dir] {
+		if verified[dir] == installed[dir] {
 			continue
 		}
 		var problems []string
@@ -251,7 +265,7 @@ type installMark struct {
 	// SitePackages 是 site-packages 目录的修改时间：新装的包可能刚写入模块，还没有 dist-info。
 	SitePackages int64 `json:"sitePackages"`
 	// Installed 是当时已装的发行包，见 installedDistributions。
-	Installed map[string]int64 `json:"installed"`
+	Installed map[string]string `json:"installed"`
 }
 
 // inspectEnvironment 记下环境现在的样子；环境里没有发行包时为空。

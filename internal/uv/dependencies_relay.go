@@ -135,18 +135,17 @@ func (s *DependenciesService) syncWithRelay(
 	}); err != nil {
 		return DependenciesResult{}, true, err
 	}
-	relayRequest := request
-	relayRequest.Line = request.Line
 	environment := map[string]string{
 		uvHTTPTimeoutEnv:         relayUVHTTPTimeoutSeconds,
 		uvConcurrentDownloadsEnv: strconv.Itoa(relay.DefaultMaxFiles),
 	}
-	uvResult, runErr := s.runStagedSyncWithEnvironment(ctx, relayRequest, rewrite, lock, projectFile, environment)
-	retried := cacheRejected(ctx, uvResult, runErr, session.Summary())
-	if retried {
+	uvResult, runErr := s.runStagedSyncWithEnvironment(ctx, request, rewrite, lock, projectFile, environment)
+	disturbed := false
+	if cacheRejected(ctx, uvResult, runErr, session.Summary()) {
 		relayLogf(request.RelayLog, "warning", "uv failed without a download failure, retrying with a refreshed cache", map[string]any{"exitCode": uvResult.ExitCode})
-		relayRequest.refresh = true
-		uvResult, runErr = s.runStagedSyncWithEnvironment(ctx, relayRequest, rewrite, lock, projectFile, environment)
+		disturbed = request.disturbed()
+		request.refresh = true
+		uvResult, runErr = s.runStagedSyncWithEnvironment(ctx, request, rewrite, lock, projectFile, environment)
 	}
 	summary := session.Summary()
 	if runErr == nil && uvResult.ExitCode == 0 {
@@ -158,7 +157,7 @@ func (s *DependenciesService) syncWithRelay(
 			AttemptCount:    1,
 			LockRewritten:   true,
 			Relay:           &summary,
-			retried:         retried,
+			disturbed:       disturbed,
 		}, true, nil
 	}
 	if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {

@@ -360,9 +360,11 @@ sdist = { url = "https://files.pythonhosted.org/packages/runtime_test_sdist-1.0.
 			} {
 				interrupt := func() {
 					t.Helper()
-					if err := errors.Join(breakRecord(), os.WriteFile(fixture.layout.DependencyCheckFile(), []byte(`{"installed":{}}`), 0o600)); err != nil {
+					current, err := inspectEnvironment(request)
+					if err := errors.Join(err, breakRecord()); err != nil {
 						t.Fatal(err)
 					}
+					writeInstallMarkFile(t, fixture.layout.DependencyCheckFile(), current)
 				}
 				interrupt()
 				sync("sync after "+name, wantDownloads)

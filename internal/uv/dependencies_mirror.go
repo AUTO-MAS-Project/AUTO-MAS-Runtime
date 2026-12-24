@@ -183,7 +183,7 @@ func (s *DependenciesService) syncWithMirrors(
 			Source:          rotationResult.Source.Key(),
 			AttemptCount:    state.attempts,
 			LockRewritten:   !rotationResult.Source.Official(),
-			retried:         state.attempts > 1,
+			disturbed:       state.disturbed,
 		}, nil
 	}
 	return DependenciesResult{}, s.mapRotationFailure(ctx, plan, state, rotationErr)
@@ -225,6 +225,7 @@ func (s *DependenciesService) buildPackageIndexPlan(ctx context.Context, policy 
 // mirrorSyncState 累积轮换过程中的可变事实，只在 Rotator 的串行回调里被写。
 type mirrorSyncState struct {
 	attempts   int
+	disturbed  bool
 	lastResult UVResult
 	lastErr    error
 	notifyErr  error
@@ -262,7 +263,7 @@ func (s *DependenciesService) runMirrorAttempt(
 			request.syncArguments(request.ProjectDir, ""),
 			s.runOptions(request, protocol.StageDependenciesSync),
 		)
-		return s.finishAttempt(state, result, runErr)
+		return s.finishAttempt(request, state, result, runErr)
 	}
 	rewrite, ok := attempt.Source.PackageIndexRewrite()
 	if !ok {
@@ -275,10 +276,11 @@ func (s *DependenciesService) runMirrorAttempt(
 		}
 	}
 	result, runErr := s.runStagedSync(ctx, request, rewrite, lock, projectFile)
-	return s.finishAttempt(state, result, runErr)
+	return s.finishAttempt(request, state, result, runErr)
 }
 
 func (s *DependenciesService) finishAttempt(
+	request DependenciesRequest,
 	state *mirrorSyncState,
 	result UVResult,
 	err error,
@@ -289,6 +291,7 @@ func (s *DependenciesService) finishAttempt(
 		return mirror.AttemptOutcome{Kind: mirror.OutcomeSucceeded}
 	}
 	state.lastErr = nonNilRunError(err)
+	state.disturbed = state.disturbed || request.disturbed()
 	// 每个源只尝试一次：uv sync 是重操作，uv 自身对单个 artifact 已有重试，
 	// 同源重试要重建临时目录并重跑整条安装流程，断网时只会把等待时间翻倍。
 	return mirror.AttemptOutcome{

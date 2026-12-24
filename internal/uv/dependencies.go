@@ -28,7 +28,9 @@ type DependenciesRequest struct {
 	// uv 拒绝缓存里的包时置位，让它重新下载还没装上的包并替换缓存条目。
 	refresh bool
 	// 文件与 RECORD 不符的包，要求重新下载并重装。
-	reinstall     []string
+	reinstall []string
+	// 安装前已有的发行包，见 installedDistributions。
+	before        map[string]string
 	ProjectDir    string
 	ProjectEnvDir string
 	PythonVersion string
@@ -60,8 +62,8 @@ type DependenciesResult struct {
 	LockRewritten bool
 	// Relay 是经中继同步时的下载摘要；没有走中继时为 nil。
 	Relay *relay.Summary
-	// retried 报告成功之前是否有 uv 安装失败过（刷新缓存重试或换源）。
-	retried bool
+	// disturbed 报告成功之前是否有一次失败的安装动过原有的发行包。
+	disturbed bool
 }
 
 // DependenciesService 负责锁文件契约、项目模式同步和 managed venv 重建。

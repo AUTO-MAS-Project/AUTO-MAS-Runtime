@@ -154,21 +154,22 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 		garbled bool
 		// leftovers 去掉旧包的 dist-info，只剩认不出归属的模块。
 		leftovers bool
-		// newRecord 改写首次装入的包的 RECORD；firstFails 让首次安装失败，uninstalls 时先删掉旧包的 dist-info。
-		newRecord              *string
-		firstFails, uninstalls bool
-		removeErr              error
-		wantRebuilt            bool
-		wantSyncs              int
+		// newRecord 改写首次装入的包的 RECORD。
+		newRecord *string
+		// relayDown 时逐源轮换。firstFails 让首次安装失败；uninstalls 与 upgrades 分别让失败和成功的那次卸载旧包。
+		relayDown, firstFails, uninstalls, upgrades bool
+		removeErr                                   error
+		wantRebuilt                                 bool
+		wantSyncs                                   int
 	}{
 		{name: "previous sync finished", wantSyncs: 1},
 		{name: "environment untouched", mark: untouched, wantSyncs: 1},
 		{name: "package replaced", mark: func(current installMark) installMark {
-			current.Installed[old]--
+			current.Installed[old] += "0"
 			return current
 		}, wantRebuilt: true, wantSyncs: 1},
 		{name: "package removed", mark: func(current installMark) installMark {
-			current.Installed["gone-1.0.dist-info"] = 1
+			current.Installed["gone-1.0.dist-info"] = "1"
 			return current
 		}, wantRebuilt: true, wantSyncs: 1},
 		{name: "module written before its dist-info", mark: func(current installMark) installMark {
@@ -180,12 +181,18 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 		{name: "only leftovers", mark: firstInstall, leftovers: true, wantRebuilt: true, wantSyncs: 1},
 		{name: "environment in use", mark: firstInstall, removeErr: errors.New("file is in use")},
 		{name: "retry after partial uninstall", firstFails: true, uninstalls: true, wantRebuilt: true, wantSyncs: 3},
-		{name: "retry without uninstall", firstFails: true, wantSyncs: 2},
+		{name: "retry without uninstall", firstFails: true, upgrades: true, wantSyncs: 2},
+		{name: "next mirror after partial uninstall", relayDown: true, firstFails: true, uninstalls: true, wantRebuilt: true, wantSyncs: 3},
+		{name: "next mirror without uninstall", relayDown: true, firstFails: true, upgrades: true, wantSyncs: 2},
 		{name: "new package with unparsable RECORD", newRecord: new(strings.Repeat("\x00", 64)), wantRebuilt: true, wantSyncs: 2},
 		{name: "new package with incomplete RECORD", newRecord: new("demo-1.0.dist-info/INSTALLER,,\n"), wantSyncs: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			fixture := newRelayFixture(t, &fakeRelayFactory{session: &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}})
+			factory := &fakeRelayFactory{session: &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}}
+			if test.relayDown {
+				factory.err = errors.New("relay unavailable")
+			}
+			fixture := newRelayFixture(t, factory)
 			if test.removeErr != nil {
 				fixture.service.remover = &fakeTreeRemover{err: test.removeErr}
 			}
@@ -219,12 +226,14 @@ func TestDependencies_RebuildsInterruptedEnvironment(t *testing.T) {
 					return
 				}
 				syncs++
-				if syncs == 1 && test.firstFails {
-					if test.uninstalls {
-						if err := os.RemoveAll(filepath.Join(sitePackages, old)); err != nil {
-							t.Error(err)
-						}
+				failing := syncs == 1 && test.firstFails
+				if failing && test.uninstalls || !failing && test.upgrades {
+					// 只删 dist-info、留下模块：看得出之后有没有重建环境。
+					if err := os.RemoveAll(filepath.Join(sitePackages, old)); err != nil {
+						t.Error(err)
 					}
+				}
+				if failing {
 					return
 				}
 				installTestDistribution(t, venv, "demo", false)
