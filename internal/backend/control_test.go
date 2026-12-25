@@ -646,10 +646,13 @@ func TestBackend_PreflightReaderErrorOutranksAcceptedShutdown(t *testing.T) {
 	f.repository.errOnCall = 1
 	f.repository.err = errors.New("repository unavailable")
 	mailbox := NewControlMailbox(8)
+	// 先让读错误与已接收的 shutdown 同时存在，避免监督器提前关闭邮箱。
+	releaseReceive := make(chan struct{})
+	control := &delayedControlReceiver{receiver: mailbox, release: releaseReceive}
 	done := make(chan error, 1)
 	go func() {
 		req := f.request()
-		req.Control = mailbox
+		req.Control = control
 		req.BeforeControlClose = mailbox.StopAccepting
 		done <- f.supervisor().Supervise(t.Context(), req)
 	}()
@@ -659,6 +662,7 @@ func TestBackend_PreflightReaderErrorOutranksAcceptedShutdown(t *testing.T) {
 	if err := mailbox.Submit(context.Background(), shutdown); err != nil {
 		t.Fatalf("Submit(shutdown) error = %v", err)
 	}
+	close(releaseReceive)
 	close(f.repository.block)
 	err := <-done
 	assertBackendCode(t, err, protocol.CodeInternalError)
