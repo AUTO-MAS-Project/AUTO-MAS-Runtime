@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,8 @@ import (
 const (
 	readHeaderTimeout = 10 * time.Second
 	stagedContentType = "application/octet-stream"
+	// clientCacheControl 与官方源的有效期一致；不带 immutable，否则 uv 的 --refresh 也不再请求。
+	clientCacheControl = "public, max-age=365000000"
 )
 
 // fileFetcher 把一个路由内的文件完整取到暂存目录并返回其路径；实现方负责多源回退与校验。
@@ -64,8 +67,9 @@ type Server struct {
 	fetchCtx    context.Context
 	cancelFetch context.CancelFunc
 
-	mu       sync.Mutex // 保护 files。
+	mu       sync.Mutex // 保护 files 与 reused。
 	files    map[string]*fileEntry
+	reused   map[string]struct{} // 本次会话已让客户端复用过缓存的制品。
 	clock    uint64
 	serveErr error
 	lease    io.Closer
@@ -82,7 +86,7 @@ type Server struct {
 	closeErr        error
 }
 
-// Start 绑定 127.0.0.1:0 并开始服务；ctx 取消即关闭中继。
+// Start 绑定 127.0.0.1 的首选端口或系统分配的端口并开始服务；ctx 取消即关闭中继。
 func Start(ctx context.Context, cfg Config, deps Deps) (*Server, error) {
 	return start(ctx, cfg, deps, internals{})
 }
@@ -117,7 +121,7 @@ func start(
 		}
 		return nil, fmt.Errorf("create relay staging dir: %w", err)
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	listener, err := listenLoopback(normalized.Ports, deps.Logger)
 	if err != nil {
 		if lease != nil {
 			err = errors.Join(err, lease.Close())
@@ -137,6 +141,7 @@ func start(
 		fetchCtx:       fetchCtx,
 		cancelFetch:    cancelFetch,
 		files:          make(map[string]*fileEntry),
+		reused:         make(map[string]struct{}),
 		closed:         make(chan struct{}),
 	}
 	server.fetcher = private.fetcher
@@ -152,6 +157,20 @@ func start(
 	go server.serve()
 	go server.watch(ctx)
 	return server, nil
+}
+
+// listenLoopback 依次尝试首选端口，全部不可用时由系统分配。
+func listenLoopback(ports []int, logger func(level, message string, fields map[string]any)) (net.Listener, error) {
+	for _, port := range ports {
+		listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if err == nil {
+			return listener, nil
+		}
+		if logger != nil {
+			logger("warning", "relay preferred port unavailable", map[string]any{"port": port, "error": err.Error()})
+		}
+	}
+	return net.Listen("tcp4", "127.0.0.1:0")
 }
 
 // serve 在 Close 关闭监听后退出。
@@ -345,6 +364,17 @@ func (s *Server) serveFile(
 	route Route,
 	path string,
 ) {
+	etag := ""
+	if s.cfg.ClientCache && route == RoutePackages {
+		etag = strconv.Quote(filepath.Base(s.staging.pathFor(route, path)))
+		if s.reusable(request, path, etag) {
+			setCacheHeaders(writer, etag)
+			writer.WriteHeader(http.StatusNotModified)
+			return
+		}
+		// 是否回 304 已在上面决定，不再交给 ServeContent 判断。
+		request.Header.Del("If-None-Match")
+	}
 	staged, release, err := s.awaitFile(request.Context(), route, path)
 	defer release()
 	if err != nil {
@@ -363,8 +393,36 @@ func (s *Server) serveFile(
 		// 只读句柄关闭失败没有可恢复的动作，响应已经写出。
 		_ = file.Close()
 	}()
+	if etag != "" {
+		setCacheHeaders(writer, etag)
+	}
 	writer.Header().Set("Content-Type", stagedContentType)
 	http.ServeContent(writer, request, "", time.Time{}, file)
+}
+
+func setCacheHeaders(writer http.ResponseWriter, etag string) {
+	writer.Header().Set("Cache-Control", clientCacheControl)
+	writer.Header().Set("ETag", etag)
+}
+
+// reusable 报告条件请求能否直接回 304，让客户端复用自己的缓存。
+//
+// uv 收到 304 就复用解包目录而不核对内容，环境里写坏的文件会随硬链接留在缓存里；
+// 因此同一制品的整份请求每次会话只认一次，再次到来时照常回整份，让坏缓存可以恢复。
+func (s *Server) reusable(request *http.Request, path, etag string) bool {
+	if request.Header.Get("If-None-Match") != etag {
+		return false
+	}
+	if request.Method != http.MethodGet || request.Header.Get("Range") != "" {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.reused[path]; ok {
+		return false
+	}
+	s.reused[path] = struct{}{}
+	return true
 }
 
 // awaitFile 让同一文件的并发请求共享一次取回：第一个到达的请求启动取回，其余等待同一结果。
@@ -542,6 +600,13 @@ func normalizeConfig(cfg Config) (Config, error) {
 		MaxChunksPerFile:     cfg.MaxChunksPerFile,
 		StallTimeout:         cfg.StallTimeout,
 		ConnectTimeout:       cfg.ConnectTimeout,
+		Ports:                append([]int(nil), cfg.Ports...),
+		ClientCache:          cfg.ClientCache,
+	}
+	for _, port := range normalized.Ports {
+		if port < 1 || port > 65535 {
+			return Config{}, fmt.Errorf("%w: port %d", ErrInvalidConfig, port)
+		}
 	}
 	if normalized.MaxUnregisteredBytes == 0 {
 		normalized.MaxUnregisteredBytes = 1 << 30

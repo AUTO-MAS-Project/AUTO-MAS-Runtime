@@ -2,7 +2,7 @@
 // 逐文件多源回退、大文件分片并行、已知哈希先校验再交付，并把聚合进度同步回调出去。
 //
 // 中继只监听回环地址，上游 URL 只能由目录内源的 base 与请求路径拼出；
-// 它不代理任何业务流量，也不跨操作缓存文件。
+// 它不代理任何业务流量，也不跨操作缓存文件；常驻中继可让客户端复用自己的缓存（ClientCache）。
 package relay
 
 import (
@@ -101,6 +101,10 @@ type Config struct {
 	MaxChunksPerFile int
 	StallTimeout     time.Duration
 	ConnectTimeout   time.Duration
+	// Ports 是依次尝试的首选端口，全部不可用或为空时由系统分配。
+	Ports []int
+	// ClientCache 允许客户端缓存 packages 应答（增补 2 C17 第 10 条），只用于受监督期间的常驻中继。
+	ClientCache bool
 }
 
 // Progress 是中继的聚合进度：Item/Source 为当前（最近有字节到达的）文件与源；Total 为已登记

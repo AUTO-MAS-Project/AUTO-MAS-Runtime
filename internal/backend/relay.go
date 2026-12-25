@@ -2,6 +2,8 @@ package backend
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -90,6 +92,7 @@ type supervisedRelay struct {
 // 中继起不来只降级为今天的直连列表，不影响监督；返回的 infrastructure 已含回环首项。
 func (s *ManagedSupervisor) startSupervisedRelay(
 	ctx context.Context,
+	backendPort int,
 	diagnostics *relayDiagnostics,
 ) (*supervisedRelay, uv.SupervisionInfrastructure, error) {
 	infrastructure, err := supervisionInfrastructureWithPlan(ctx, s.layout, s.deps.MirrorPolicy, s.planFunc())
@@ -109,8 +112,10 @@ func (s *ManagedSupervisor) startSupervisedRelay(
 	}
 	upstreams := relayUpstreamsFromPlans(plans, nil)
 	session, err := s.deps.Relay(ctx, relay.Config{
-		StagingDir: s.layout.RelayStagingDir(),
-		Upstreams:  upstreams,
+		StagingDir:  s.layout.RelayStagingDir(),
+		Upstreams:   upstreams,
+		Ports:       supervisedRelayPorts(s.layout.IdentityKey(), backendPort),
+		ClientCache: true,
 	}, relay.Deps{PinStaging: func(ctx context.Context, dir string) (io.Closer, error) {
 		return filesystem.EnsureManagedDirectory(ctx, s.layout, dir)
 	}, Logger: relayLogger(diagnostics)})
@@ -251,4 +256,26 @@ func (s *ManagedSupervisor) planFunc() mirror.PlanFunc {
 		return s.deps.Ranker.PlanFunc()
 	}
 	return nil
+}
+
+const (
+	// 首选端口避开 Windows 默认动态端口区（49152 起）：Hyper-V 每次开机都会在其中划走不同的保留段。
+	supervisedRelayPortBase  = 40000
+	supervisedRelayPortCount = 7000
+	supervisedRelayPortTries = 4
+)
+
+// supervisedRelayPorts 由 app root 的词法身份推出常驻中继的首选端口，并去掉受监督后端自己的端口。
+//
+// uv 按索引地址给缓存分目录，端口固定后运行池重建才能找到上次的缓存（增补 2 C17 第 10 条）。
+func supervisedRelayPorts(identityKey string, backendPort int) []int {
+	digest := sha256.Sum256([]byte(identityKey))
+	ports := make([]int, 0, supervisedRelayPortTries)
+	for i := range supervisedRelayPortTries {
+		port := supervisedRelayPortBase + int(binary.BigEndian.Uint16(digest[2*i:]))%supervisedRelayPortCount
+		if port != backendPort {
+			ports = append(ports, port)
+		}
+	}
+	return ports
 }

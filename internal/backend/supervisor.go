@@ -194,7 +194,7 @@ func (s *ManagedSupervisor) Supervise(ctx context.Context, request Request) (ret
 	// 回环中继与实测顺序在任何 spawn 之前就位，并随本次监督整体存活（增补 2 C17 第 8 条）。
 	// 后端 Logger 此时还没建立，中继诊断先进缓冲，Logger 建立后 attach 冲刷。
 	s.relayDiagnostics = &relayDiagnostics{}
-	supervisedRelay, infrastructure, err := s.startSupervisedRelay(ctx, s.relayDiagnostics)
+	supervisedRelay, infrastructure, err := s.startSupervisedRelay(ctx, request.Port, s.relayDiagnostics)
 	if err != nil {
 		return preferCancellation(ctx, err)
 	}
