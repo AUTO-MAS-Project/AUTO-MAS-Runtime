@@ -363,7 +363,17 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	}))
 	defer server.Close()
 
-	root := t.TempDir()
+	// t.TempDir 会把完整测试名拼入路径，Windows 上再叠加源摘要和 uv 的
+	// wheel 缓存层级会超过路径上限。只缩短测试根目录，保留真实缓存布局。
+	root, err := os.MkdirTemp("", "mas-uv-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Errorf("remove candidate test root: %v", err)
+		}
+	})
 	layout, err := config.NewLayout(root, root)
 	if err != nil {
 		t.Fatalf("NewLayout: %v", err)
