@@ -19,7 +19,7 @@ func operationCapabilities() []string {
 	if platformCommandError(runtime.GOOS, runtime.GOARCH, "operation swap", protocol.StageWorkspaceSwap) != nil {
 		return nil
 	}
-	return []string{string(protocol.CapabilityOperationHandoff), string(protocol.CapabilityOperationLifecycle)}
+	return []string{string(protocol.CapabilityOperationHandoff), string(protocol.CapabilityOperationLifecycle), string(protocol.CapabilityPruneBackups)}
 }
 
 func operationGroup(deps *deps) *cobra.Command {
@@ -67,7 +67,7 @@ func operationGroup(deps *deps) *cobra.Command {
 			return sessionSuccess{message: "已释放交接锁"}, err
 		})
 	}})
-	for _, action := range []string{"baseline-digest", "verify-takeover", "backup-quiescent", "swap", "recover", "latest-backup", "restore-backup", "settle", "discard-candidate"} {
+	for _, action := range []string{"baseline-digest", "verify-takeover", "backup-quiescent", "swap", "recover", "latest-backup", "restore-backup", "settle", "prune-backups", "discard-candidate"} {
 		cmd := &cobra.Command{Use: action, Args: cobra.NoArgs, Short: "执行 " + action, RunE: func(cmd *cobra.Command, _ []string) error {
 			if protocol.ValidOperationID(id) {
 				deps.handoffID = id
@@ -76,7 +76,7 @@ func operationGroup(deps *deps) *cobra.Command {
 			switch action {
 			case "baseline-digest", "verify-takeover", "backup-quiescent":
 				stage = protocol.StageWorkspaceVerify
-			case "settle", "discard-candidate":
+			case "settle", "prune-backups", "discard-candidate":
 				stage = protocol.StageWorkspaceCleanup
 			}
 			deps.exitCode = runOperationWithStdinCancel(deps.ctx, deps, commandPath(cmd), stage, append(operationCapabilities(), string(protocol.CapabilityStdinCancel)), func(ctx context.Context, emitter *protocol.Emitter) (sessionSuccess, error) {

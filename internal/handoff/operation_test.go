@@ -660,3 +660,67 @@ func TestRollbackYankQueryIncompleteOnlyRestoresData(t *testing.T) {
 	f.success(t, "recover")
 	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
 }
+
+func TestOperationBackupRotation(t *testing.T) {
+	f := setup(t)
+	f.m.Stage, f.m.Status = "completed", "ready"
+	paths := make(map[string]string)
+	for i, suffix := range []string{"0", "1", "2", "3", "4", "5", "6", "7", "9"} {
+		prior := f.m
+		prior.OperationID = opID[:25] + suffix
+		var err error
+		prior.Backup, err = oparchive.Backup(t.Context(), f.data, prior.OperationID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prior.Backup.CompletedAt = time.Date(2025, 1, 1, i, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		switch suffix {
+		case "0":
+			prior.Stage, prior.Status = "rolling_back", "needs_repair"
+		case "1":
+			f.m.RetainedOperations = []string{prior.OperationID}
+		case "2":
+			f.m.RestoreBackupID = prior.OperationID
+		case "3":
+			prior.Status = "rolled_back"
+		case "4":
+			prior.Backup.Executor, prior.Backup.VerifiedAtStop = "python_online", "pending"
+			prior.Status = "rolled_back"
+		}
+		paths[suffix] = filepath.Join(f.data, prior.Backup.ArchivePath)
+		if suffix == "9" {
+			put(t, paths[suffix], "changed")
+		}
+		b, err := json.Marshal(prior)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(t, filepath.Join(f.l.OperationsDir(), "history", prior.OperationID+".json"), string(b))
+	}
+	unknown := filepath.Join(f.data, "backup", "AUTO-MAS-op-"+opID[:25]+"A.zip")
+	put(t, unknown, "unknown")
+	manual := filepath.Join(f.data, "backup", "AUTO-MAS-backup-user.zip")
+	put(t, manual, "personal")
+	f.m.Stage, f.m.Status = "backing_up", "in_progress"
+	f.success(t, "backup-quiescent")
+	for suffix, file := range paths {
+		_, err := os.Stat(file)
+		wantGone := suffix == "3" || suffix == "4" || suffix == "5"
+		if wantGone && !errors.Is(err, os.ErrNotExist) || !wantGone && err != nil {
+			t.Errorf("backup %s: %v, wantGone=%t", suffix, err, wantGone)
+		}
+	}
+	checkText(t, manual, "personal")
+	checkText(t, unknown, "unknown")
+	checkText(t, paths["9"], "changed")
+	f.success(t, "prune-backups")
+	f.m.RetainedOperations = nil
+	f.m.Stage, f.m.Status = "completed", "ready"
+	f.success(t, "settle")
+	if _, err := os.Stat(paths["6"]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old restore point not retired: %v", err)
+	}
+	if err := oparchive.Verify(f.data, opID, f.m.Backup); err != nil {
+		t.Fatal(err)
+	}
+}

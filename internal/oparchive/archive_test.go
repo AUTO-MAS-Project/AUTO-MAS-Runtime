@@ -328,3 +328,40 @@ func TestLifecycleBackupRetainsPreChangePoint(t *testing.T) {
 		t.Fatalf("restored %q, %v", got, err)
 	}
 }
+
+func TestOperationSpace(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "data/image.png", "full")
+	r, err := Backup(t.Context(), root, operationID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, root, "data/image.png", "live")
+	original := diskFree
+	t.Cleanup(func() { diskFree = original })
+	diskFree = func(context.Context, string) (uint64, error) { return 1, nil }
+	_, err = Backup(t.Context(), root, operationID, nil)
+	if !errors.Is(err, ErrInsufficientSpace) {
+		t.Fatalf("backup: %v", err)
+	}
+	if err := Verify(root, operationID, r); err != nil {
+		t.Fatal(err)
+	}
+	layout := restoreLayout(t, root)
+	if err := Restore(t.Context(), layout, root, operationID, r, &restoreAudit{}); !errors.Is(err, ErrInsufficientSpace) {
+		t.Fatalf("restore: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "data/image.png")); err != nil || string(b) != "live" {
+		t.Fatalf("live data changed: %q %v", b, err)
+	}
+	if err := VerifyRecovery(t.Context(), root, operationID, r); !errors.Is(err, ErrInsufficientSpace) {
+		t.Fatalf("pre-move recovery check: %v", err)
+	}
+	diskFree = original
+	if err := Restore(t.Context(), layout, root, operationID, r, &restoreAudit{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "data/image.png")); err != nil || string(b) != "full" {
+		t.Fatalf("recovery after freeing space: %q %v", b, err)
+	}
+}

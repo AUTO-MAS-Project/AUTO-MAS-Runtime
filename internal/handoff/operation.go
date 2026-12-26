@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,9 +28,14 @@ type Failure struct {
 	cause     error
 }
 
-func (e *Failure) Error() string                    { return fmt.Sprintf("%s: %v", e.Code, e.cause) }
-func (e *Failure) Unwrap() error                    { return e.cause }
-func fail(code string, retry bool, err error) error { return &Failure{code, retry, err} }
+func (e *Failure) Error() string { return fmt.Sprintf("%s: %v", e.Code, e.cause) }
+func (e *Failure) Unwrap() error { return e.cause }
+func fail(code string, retry bool, err error) error {
+	if errors.Is(err, oparchive.ErrInsufficientSpace) {
+		return &Failure{"INSUFFICIENT_DISK_SPACE", true, err}
+	}
+	return &Failure{code, retry, err}
+}
 
 func lockFailure(err error) error {
 	var coded interface{ Code() protocol.Code }
@@ -43,6 +49,7 @@ func lockFailure(err error) error {
 }
 
 type manifest struct {
+	ActivationPending                        bool
 	ReplacedRevoked                          bool
 	SchemaVersion, HandoffProtocol           int
 	OperationID, Kind, Stage, Status, Writer string
@@ -164,7 +171,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	}
 	defer func() { err = errors.Join(err, set.Close()) }()
 	var lease lock.AcquisitionResult
-	if action == "settle" {
+	if action == "settle" || action == "prune-backups" {
 		lease, err = set.AcquireStaging(ctx)
 	} else {
 		lease, err = set.AcquireMutation(ctx)
@@ -184,8 +191,18 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		dir := filepath.Join(l.AppRoot(), "runtime", "candidates", id)
 		return cleanup(ctx, l, id, auditor, filesystem.DeleteHandoff, dir)
 	}
+	if action == "prune-backups" {
+		if m.Kind != "online_plugin_batch" || m.Stage != "backing_up" || m.Status != "in_progress" {
+			return nil, fail("INVALID_STAGE", false, errors.New("rotation outside online backup"))
+		}
+		return rotateBackups(ctx, l, dataRoot, m), nil
+	}
 	if action == "settle" {
-		return settle(ctx, l, m, auditor)
+		result, err := settle(ctx, l, m, auditor)
+		if err == nil && result["cleanupPending"] == false {
+			maps.Copy(result, rotateBackups(ctx, l, dataRoot, m))
+		}
+		return result, err
 	}
 	if err = confirmExit(ctx, l, m); err != nil {
 		return nil, err
@@ -222,6 +239,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		}
 	}
 	if rollback {
+		maps.Copy(result, rotateBackups(ctx, l, dataRoot, m))
 		// 回退策略取决于旧目录的实际包。历史排除集中与旧目录无关的条目不妨碍正常回退。
 		// 撤包查询暂未完成时仅恢复数据，不尝试切换到未经确认的版本。
 		retain := m.Kind == "full_upgrade" || m.ReplacedRevoked || m.FailureEvidence.T02YanksStatus == "incomplete"
@@ -244,7 +262,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 			return retainCurrent(ctx, l, dataRoot, m, auditor, result)
 		}
 		// 保留现役时 retainCurrent 已核对同批备份。仅在换回旧环境之前做独立的完整核验。
-		if err := oparchive.Verify(dataRoot, id, m.Backup); err != nil {
+		if err := oparchive.VerifyRecovery(ctx, dataRoot, id, m.Backup); err != nil {
 			return nil, fail("BACKUP_INVALID", false, err)
 		}
 		if m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad {
@@ -630,6 +648,9 @@ func backup(ctx context.Context, l *config.Layout, dataRoot string, m manifest, 
 	var online *oparchive.Record
 	if m.Backup.Executor == "python_online" {
 		online = &m.Backup
+	}
+	if online == nil || !online.Lifecycle {
+		maps.Copy(result, rotateBackups(ctx, l, dataRoot, m))
 	}
 	b, e := oparchive.Backup(ctx, dataRoot, id, online)
 	if e != nil {
