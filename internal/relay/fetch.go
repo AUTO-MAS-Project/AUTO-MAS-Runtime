@@ -119,7 +119,7 @@ func (e *engine) fetch(ctx context.Context, route Route, path string) (string, e
 	}
 	defer e.releaseSlot()
 	spec := e.describe(route, path)
-	if spec.digest == nil {
+	if spec.digest == nil && (route != RoutePackages || e.cfg.PackageHistory == nil) {
 		e.probeSize(ctx, &spec)
 	}
 	if spec.digest == nil && spec.size > e.cfg.MaxUnregisteredBytes {
@@ -242,6 +242,22 @@ func (e *engine) setUpstreams(route Route, upstreams []Upstream) {
 	}
 }
 
+// packageQueue 每次请求只排一次顺序，长驻中继也能看到其他进程的成功记录。
+func (e *engine) packageQueue(ctx context.Context, route Route) []Upstream {
+	list := e.snapshotUpstreams(route)
+	if h := e.cfg.PackageHistory; h != nil {
+		preferred := h.Preferred(ctx)
+		for i, s := range list {
+			if s.Key == preferred {
+				copy(list[1:i+1], list[:i])
+				list[0] = s
+				break
+			}
+		}
+	}
+	return list
+}
+
 func (e *engine) snapshotUpstreams(route Route) []Upstream {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -322,15 +338,29 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 	e.staging.track(part)
 	defer func() { _ = e.staging.remove(part) }() // part 只属于本次取回，失败也不留存。
 	plan := newChunkPlan(e.clock)
-	if e.tryChunked(ctx, spec, part, plan) {
+	ordered := spec.key.route == RoutePackages && e.cfg.PackageHistory != nil
+	if !ordered && e.tryChunked(ctx, spec, part, plan) {
 		attempt := AttemptOutcome{}
 		if path, ok := e.publish(spec, part, target, plan.contributions, &attempt); ok {
 			return path, nil
 		}
 		plan.attempts = append(plan.attempts, attempt)
 	}
+	var queue []Upstream
+	if ordered {
+		queue = e.packageQueue(ctx, spec.key.route)
+	}
 	for ctx.Err() == nil {
-		upstream, ok := e.nextUpstream(spec.key.route, plan.failed)
+		var upstream Upstream
+		var ok bool
+		if ordered {
+			ok = len(queue) > 0
+			if ok {
+				upstream, queue = queue[0], queue[1:]
+			}
+		} else {
+			upstream, ok = e.nextUpstream(spec.key.route, plan.failed)
+		}
 		if !ok {
 			break
 		}
@@ -343,6 +373,9 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 				spec.size = received
 			}
 			if path, ok := e.publish(spec, part, target, contributions, &attempt); ok {
+				if ordered {
+					e.cfg.PackageHistory.Remember(ctx, upstream.Key, "")
+				}
 				return path, nil
 			}
 			outcome = OutcomeNetwork

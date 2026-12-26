@@ -105,20 +105,22 @@ func TestRankPlan_FailedSourcesLast(t *testing.T) {
 
 func TestRankPlan_OfficialMayWin(t *testing.T) {
 	plan := mustOnlinePlan(t, KindPackageIndex)
-	if got := planSourceKeys(plan); got[len(got)-1] != "pypi" {
-		t.Fatalf("catalog order = %v, want official pypi last before ranking", got)
+	if got := planSourceKeys(plan); got[0] != "pypi" {
+		t.Fatalf("catalog order = %v, want official pypi first before ranking", got)
 	}
 	results := []ProbeResult{
 		okResult(t, plan, "aliyun", 300_000, 934*time.Millisecond),
 		okResult(t, plan, "tsinghua", 120_000, 2330*time.Millisecond),
 		okResult(t, plan, "ustc", 110_000, 2420*time.Millisecond),
+		okResult(t, plan, "tencent", 90_000, 2510*time.Millisecond),
+		okResult(t, plan, "huawei", 80_000, 2710*time.Millisecond),
 		okResult(t, plan, "pypi", 45_000_000, 92*time.Millisecond),
 	}
 	ranked, err := RankPlan(plan, results, "")
 	if err != nil {
 		t.Fatalf("RankPlan() error = %v", err)
 	}
-	want := []string{"pypi", "aliyun", "tsinghua", "ustc"}
+	want := []string{"pypi", "aliyun", "tsinghua", "ustc", "tencent", "huawei"}
 	if got := planSourceKeys(ranked); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ranked keys = %v, want %v", got, want)
 	}

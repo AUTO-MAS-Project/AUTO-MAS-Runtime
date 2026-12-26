@@ -279,6 +279,9 @@ func (s *CandidateService) Solve(
 			if err := saveEvidence(ctx, "solved", source.Key, source.SimpleURL, lockSHA); err != nil {
 				return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "写入求解尝试证据失败", map[string]any{"operationId": request.OperationID}, err)
 			}
+			if !offline && source.SimpleURL != "" {
+				(mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}).Remember(ctx, source.Key, source.SimpleURL)
+			}
 			return CandidateSolveResult{
 				OperationID:      request.OperationID,
 				Outcome:          "solved",
@@ -297,6 +300,11 @@ func (s *CandidateService) Solve(
 		httpStatus := solveHTTPStatus(uvRes)
 		status, incomplete, detail := classifyUVSolveFailure(uvRes, runErr, offline, httpStatus)
 		attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: uvRes.ExitCode, HTTPStatus: httpStatus, QueryIncomplete: incomplete, Status: status, DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: detail})
+		// 缺包可能是镜像同步延迟。明确的依赖冲突已经是完整结论，不跨源复核。
+		if !incomplete && status == "unsolvable" && !missingRelease(uvRes) {
+			(mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}).Remember(ctx, source.Key, source.SimpleURL)
+			break
+		}
 	}
 
 	outcome := "query_incomplete"
@@ -528,7 +536,17 @@ func classifyUVSolveFailure(result UVResult, runErr error, offline bool, httpSta
 	return "artifact_read_failed", true, "uv exit 1 without deterministic unsatisfiable proof"
 }
 
-// 仅在所有来源均未得到通过校验的锁后汇总。单个来源查询失败不否定其他来源的完整冲突证据。
+func missingRelease(result UVResult) bool {
+	diagnostic := strings.ToLower(result.Stderr + "\n" + result.Stdout)
+	for _, hint := range []string{"not found", "no version", "no matching distribution", "only the following versions", "only versions", "no wheels"} {
+		if strings.Contains(diagnostic, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+// 未得到通过校验的锁时汇总。单个来源查询失败不否定其他来源的完整冲突证据。
 func hasCompleteConflict(attempts []SourceAttempt) bool {
 	for _, a := range attempts {
 		if a.Tool == "uv" && !a.QueryIncomplete && a.Status == "unsolvable" {
@@ -610,6 +628,7 @@ func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput
 		}
 		return nil, false, fmt.Errorf("build package index plan: %w", err)
 	}
+	plan = (mirror.PackageHistory{Layout: s.layout, Policy: policy}).Order(ctx, plan)
 	sources := make([]SolverSource, 0, len(plan.Sources()))
 	for _, src := range plan.Sources() {
 		simpleURL := src.BaseURL()

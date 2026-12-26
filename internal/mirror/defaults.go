@@ -83,10 +83,24 @@ func DefaultCatalog() (*Catalog, error) {
 		},
 		{
 			kind:         KindPackageIndex,
+			key:          "tencent",
+			baseURL:      "https://mirrors.cloud.tencent.com/pypi/simple/",
+			simpleBase:   "https://mirrors.cloud.tencent.com/pypi/simple",
+			packagesBase: "https://mirrors.cloud.tencent.com/pypi/packages/",
+		},
+		{
+			kind:         KindPackageIndex,
 			key:          "ustc",
 			baseURL:      "https://pypi.mirrors.ustc.edu.cn/simple/",
 			simpleBase:   "https://pypi.mirrors.ustc.edu.cn/simple",
 			packagesBase: "https://pypi.mirrors.ustc.edu.cn/packages/",
+		},
+		{
+			kind:         KindPackageIndex,
+			key:          "huawei",
+			baseURL:      "https://mirrors.huaweicloud.com/repository/pypi/simple/",
+			simpleBase:   "https://mirrors.huaweicloud.com/repository/pypi/simple",
+			packagesBase: "https://mirrors.huaweicloud.com/repository/pypi/packages/",
 		},
 		{
 			// 官方源的 artifact 在 files.pythonhosted.org，与索引不同 host。

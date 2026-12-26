@@ -4,10 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
@@ -80,16 +78,12 @@ func (d *relayDiagnostics) attach(ctx context.Context, logger Logger) {
 	}
 }
 
-// supervisedRelay 是一次监督期间的中继与后台测速状态。
+// supervisedRelay 是一次监督期间的中继状态。
 type supervisedRelay struct {
 	session RelaySession
-	wait    sync.WaitGroup
 }
 
-// startSupervisedRelay 按目录顺序起中继、注入回环首项，并在后台按实测结果替换上游顺序。
-//
-// 后端启动不等测速：中继先按目录顺序服务，探测（每类 3 秒预算）完成后再换成实测顺序。
-// 中继起不来只降级为今天的直连列表，不影响监督；返回的 infrastructure 已含回环首项。
+// startSupervisedRelay 按需读取成功源，不做后台测速。中继无法启动时保留直连列表。
 func (s *ManagedSupervisor) startSupervisedRelay(
 	ctx context.Context,
 	backendPort int,
@@ -112,10 +106,11 @@ func (s *ManagedSupervisor) startSupervisedRelay(
 	}
 	upstreams := relayUpstreamsFromPlans(plans, nil)
 	session, err := s.deps.Relay(ctx, relay.Config{
-		StagingDir:  s.layout.RelayStagingDir(),
-		Upstreams:   upstreams,
-		Ports:       supervisedRelayPorts(s.layout.IdentityKey(), backendPort),
-		ClientCache: true,
+		PackageHistory: &mirror.PackageHistory{Layout: s.layout, Policy: s.deps.MirrorPolicy},
+		StagingDir:     s.layout.RelayStagingDir(),
+		Upstreams:      upstreams,
+		Ports:          supervisedRelayPorts(s.layout.IdentityKey(), backendPort),
+		ClientCache:    true,
 	}, relay.Deps{PinStaging: func(ctx context.Context, dir string) (io.Closer, error) {
 		return filesystem.EnsureManagedDirectory(ctx, s.layout, dir)
 	}, Logger: relayLogger(diagnostics)})
@@ -125,76 +120,15 @@ func (s *ManagedSupervisor) startSupervisedRelay(
 	}
 	diagnostics.record(ctx, "relay listening at "+session.BaseURL())
 	infrastructure.RelayBaseURL = session.BaseURL()
-	managed := &supervisedRelay{session: session}
-	if ranker := s.deps.Ranker; ranker != nil {
-		managed.wait.Add(1)
-		go func() {
-			defer managed.wait.Done()
-			s.rankSupervisedRelay(ctx, ranker, session, diagnostics)
-		}()
-	}
-	return managed, infrastructure, nil
+	return &supervisedRelay{session: session}, infrastructure, nil
 }
 
-// rankSupervisedRelay 在后台探测包索引源并把实测顺序交给中继；Python 源没有可靠的探针目标，保持目录顺序。
-func (s *ManagedSupervisor) rankSupervisedRelay(
-	ctx context.Context,
-	ranker *mirror.Ranker,
-	session RelaySession,
-	diagnostics *relayDiagnostics,
-) {
-	if target, ok := packageIndexProbeTarget(s.layout.UVLockFile(), s.layout.PythonVersionFile()); ok {
-		ranker.SetTarget(mirror.KindPackageIndex, target)
-	}
-	plan, err := buildPlanOrDefault(ctx, ranker.PlanFunc(), s.deps.MirrorPolicy, mirror.KindPackageIndex)
-	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			diagnostics.record(ctx, "relay ranking failed, keeping catalog order: "+err.Error())
-		}
-		return
-	}
-	upstreams := relayUpstreamsFromPlans(map[mirror.Kind]mirror.Plan{mirror.KindPackageIndex: plan}, ranker.Results(mirror.KindPackageIndex))
-	for _, route := range []relay.Route{relay.RoutePackages, relay.RouteSimple} {
-		if list := upstreams[route]; len(list) > 0 {
-			if err := session.SetUpstreams(route, list); err != nil {
-				diagnostics.record(ctx, fmt.Sprintf("relay upstream update rejected for %s: %v", route, err))
-				continue
-			}
-			keys := make([]string, 0, len(list))
-			for _, upstream := range list {
-				keys = append(keys, upstream.Key)
-			}
-			diagnostics.record(ctx, fmt.Sprintf("relay %s upstreams reordered by probe: %v", route, keys))
-		}
-	}
-}
-
-// close 等待后台测速退出并关闭中继；nil 接收者安全。
+// close 关闭中继。
 func (r *supervisedRelay) close() error {
 	if r == nil {
 		return nil
 	}
-	r.wait.Wait()
 	return r.session.Close()
-}
-
-// packageIndexProbeTarget 用受管仓库锁内最大制品作为包索引探针；锁不可读或规划失败时不探测。
-func packageIndexProbeTarget(lockPath, versionPath string) (mirror.ProbeTarget, bool) {
-	lock, err := os.ReadFile(lockPath)
-	if err != nil {
-		return mirror.ProbeTarget{}, false
-	}
-	version := uv.PythonVersion{Major: 3, Minor: 12}
-	if raw, err := os.ReadFile(versionPath); err == nil {
-		if parsed, ok := uv.ParsePythonVersion(string(raw)); ok {
-			version = parsed
-		}
-	}
-	plan, err := uv.PlanLock(string(lock), version)
-	if err != nil || plan.Largest.Path == "" {
-		return mirror.ProbeTarget{}, false
-	}
-	return mirror.ProbeTarget{Kind: mirror.KindPackageIndex, Path: plan.Largest.Path, WindowBytes: mirror.DefaultProbeWindowBytes}, true
 }
 
 // supervisedRelayPlans 按目录顺序为中继需要的两类源构造 Plan（不探测）。

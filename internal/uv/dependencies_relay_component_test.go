@@ -114,7 +114,7 @@ func TestDependencies_RelayComponent(t *testing.T) {
 		t.Fatalf("NewDependenciesService() error = %v", err)
 	}
 	fixture.service = service
-	result, err := service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{}))
+	result, err := service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{Preferred: map[mirror.Kind]string{mirror.KindPackageIndex: "corrupt"}}))
 	if err != nil {
 		t.Fatalf("Sync() error = %v", err)
 	}

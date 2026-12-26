@@ -92,11 +92,7 @@ func WithDependenciesStagingRemover(remover TreeRemover) DependenciesOption {
 	}
 }
 
-// syncWithMirrors 按镜像轮换执行 uv sync。
-//
-// 每个镜像源在受管临时项目目录里用改写后的锁副本执行 --frozen 安装；plan 末位的
-// 官方源改用 repo 原锁与 --locked，这就是 C10 的「全部镜像失败后回退原锁」。
-// --mirror-only 时 BuildPlan 本就不放官方源进 plan，因此不需要额外的分支来禁止回退。
+// 镜像源使用改写后的锁副本执行 --frozen，官方源使用 repo 原锁执行 --locked。
 type syncProject struct {
 	root string
 	core string
@@ -167,6 +163,8 @@ func (s *DependenciesService) syncWithMirrors(
 	}
 
 	state := mirrorSyncState{}
+	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
+	plan = history.Order(ctx, plan)
 	rotationResult, rotationErr := s.rotator.Run(
 		ctx,
 		plan,
@@ -176,6 +174,7 @@ func (s *DependenciesService) syncWithMirrors(
 		},
 	)
 	if rotationErr == nil {
+		history.Remember(ctx, rotationResult.Source.Key(), rotationResult.Source.BaseURL())
 		return DependenciesResult{
 			LockfileChecked: true,
 			Synchronized:    true,

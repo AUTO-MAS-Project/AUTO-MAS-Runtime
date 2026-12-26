@@ -104,7 +104,14 @@ func supervisionInfrastructureWithPlan(
 		}
 		plan = mirror.CatalogPlanFunc(catalog)
 	}
-	packageIndex, err := mirrorSources(ctx, plan, policy, mirror.KindPackageIndex)
+	ordered := func(ctx context.Context, p mirror.Policy, k mirror.Kind) (mirror.Plan, error) {
+		built, err := plan(ctx, p, k)
+		if err != nil {
+			return built, err
+		}
+		return (mirror.PackageHistory{Layout: layout, Policy: p}).Order(ctx, built), nil
+	}
+	packageIndex, err := mirrorSources(ctx, ordered, policy, mirror.KindPackageIndex)
 	if err != nil {
 		return uv.SupervisionInfrastructure{}, err
 	}

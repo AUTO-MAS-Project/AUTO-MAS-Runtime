@@ -1496,8 +1496,8 @@ func TestBackendManaged_PassesInfrastructureAndMirrorPlan(t *testing.T) {
 	}
 	assertMirrorSourcesMatchPlan(t, f.mirrorPolicy, mirror.KindPackageIndex, options.Infrastructure.PackageIndexSources)
 	assertMirrorSourcesMatchPlan(t, f.mirrorPolicy, mirror.KindPython, options.Infrastructure.PythonSources)
-	if last := options.Infrastructure.PackageIndexSources[len(options.Infrastructure.PackageIndexSources)-1]; last != "https://pypi.org/simple/" {
-		t.Errorf("last package index source = %q, want the official source", last)
+	if first := options.Infrastructure.PackageIndexSources[0]; first != "https://pypi.org/simple/" {
+		t.Errorf("first package index source = %q, want the official source", first)
 	}
 }
 

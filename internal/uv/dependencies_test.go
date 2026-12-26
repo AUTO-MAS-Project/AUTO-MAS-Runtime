@@ -243,6 +243,7 @@ func TestDependenciesService_FailureDetailsIdentifyUVPhase(t *testing.T) {
 
 func TestDependencies_SyncArguments(t *testing.T) {
 	fixture := newMirrorSyncFixture(t)
+	(mirror.PackageHistory{Layout: fixture.layout}).Remember(t.Context(), "aliyun", "")
 	fixture.runner.responses = []fakeRunnerResponse{{}, {}}
 
 	result, err := fixture.service.Sync(context.Background(), fixture.request(t, mirror.PolicySpec{}))
@@ -316,10 +317,7 @@ func TestDependencies_LockfileCheckPreservesLockSources(t *testing.T) {
 
 			syncCall := runner.calls[1]
 			// 在线时同步跑在改写后的锁副本上，离线完全不改写、沿用原锁。
-			wantSyncArgs := mirrorSyncArgsFor(fixture.stagingDir(t), "https://mirrors.aliyun.com/pypi/simple")
-			if test.wantOffline {
-				wantSyncArgs = lockedSyncArgsFor(layout.RepoDir())
-			}
+			wantSyncArgs := lockedSyncArgsFor(layout.RepoDir())
 			if got := syncCall.args; !reflect.DeepEqual(got, wantSyncArgs) {
 				t.Fatalf("sync args = %#v, want %#v", got, wantSyncArgs)
 			}
@@ -403,12 +401,12 @@ func TestDependencies_SyncRejectsUnknownSourceKey(t *testing.T) {
 func TestDependencies_OnlineSyncFailureMapsToDependencySyncFailed(t *testing.T) {
 	fixture := newMirrorSyncFixture(t)
 	failure := fakeRunnerResponse{result: UVResult{ExitCode: 1}, err: errors.New("download failed")}
-	fixture.runner.responses = []fakeRunnerResponse{{}, failure, failure, failure, failure}
+	fixture.runner.responses = []fakeRunnerResponse{{}, failure, failure, failure, failure, failure, failure}
 
 	_, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{}))
 	assertPythonCode(t, err, protocol.CodeDependencySyncFailed)
-	// 一次锁检查 + 三个镜像 + 一次原锁回退。
-	if got, want := len(fixture.runner.calls), 5; got != want {
+	// 一次锁检查 + 官方源 + 五个镜像。
+	if got, want := len(fixture.runner.calls), 7; got != want {
 		t.Fatalf("runner calls = %d, want %d", got, want)
 	}
 	fixture.assertNoStagingLeftovers(t)

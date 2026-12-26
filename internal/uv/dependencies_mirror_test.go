@@ -203,7 +203,7 @@ func TestDependencies_SyncRotatesToTheNextMirrorOnFailure(t *testing.T) {
 		{},
 	}
 
-	result, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{}))
+	result, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{MirrorOnly: true}))
 	if err != nil {
 		t.Fatalf("Sync() error = %v", err)
 	}
@@ -248,19 +248,17 @@ func TestDependencies_SyncRotatesToTheNextMirrorOnFailure(t *testing.T) {
 
 func TestDependencies_SyncFallsBackToTheOriginalLock(t *testing.T) {
 	fixture := newMirrorSyncFixture(t)
+	(mirror.PackageHistory{Layout: fixture.layout}).Remember(t.Context(), "aliyun", "")
 	fixture.runner.responses = []fakeRunnerResponse{
 		{},
 		{result: UVResult{ExitCode: 1}, err: errors.New("aliyun failed")},
-		{result: UVResult{ExitCode: 1}, err: errors.New("tsinghua failed")},
-		{result: UVResult{ExitCode: 1}, err: errors.New("ustc failed")},
 		{},
 	}
-
 	result, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{}))
 	if err != nil {
 		t.Fatalf("Sync() error = %v", err)
 	}
-	if result.Source != "pypi" || result.AttemptCount != 4 || result.LockRewritten {
+	if result.Source != "pypi" || result.AttemptCount != 2 || result.LockRewritten {
 		t.Fatalf("result = %#v, want the official source without a rewritten lock", result)
 	}
 	last := fixture.runner.calls[len(fixture.runner.calls)-1]
@@ -280,12 +278,14 @@ func TestDependencies_SyncMirrorOnlyDoesNotFallBack(t *testing.T) {
 		{},
 		{result: UVResult{ExitCode: 1}, err: errors.New("aliyun failed")},
 		{result: UVResult{ExitCode: 1}, err: errors.New("tsinghua failed")},
+		{result: UVResult{ExitCode: 1}, err: errors.New("tencent failed")},
 		{result: UVResult{ExitCode: 1}, err: errors.New("ustc failed")},
+		{result: UVResult{ExitCode: 1}, err: errors.New("huawei failed")},
 	}
 
 	_, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{MirrorOnly: true}))
 	assertPythonCode(t, err, protocol.CodeMirrorExhausted)
-	if got, want := len(fixture.attempts), 3; got != want {
+	if got, want := len(fixture.attempts), 5; got != want {
 		t.Fatalf("attempts = %d, want %d", got, want)
 	}
 	for _, attempt := range fixture.attempts {
@@ -303,13 +303,15 @@ func TestDependencies_SyncMapsExhaustedRotationWithFallbackToSyncFailure(t *test
 		{},
 		{result: UVResult{ExitCode: 1}, err: errors.New("aliyun failed")},
 		{result: UVResult{ExitCode: 1}, err: errors.New("tsinghua failed")},
+		{result: UVResult{ExitCode: 1}, err: errors.New("tencent failed")},
 		{result: UVResult{ExitCode: 1}, err: errors.New("ustc failed")},
+		{result: UVResult{ExitCode: 1}, err: errors.New("huawei failed")},
 		{result: UVResult{ExitCode: 2}, err: errors.New("pypi failed")},
 	}
 
 	_, err := fixture.service.Sync(t.Context(), fixture.request(t, mirror.PolicySpec{}))
 	assertPythonCode(t, err, protocol.CodeDependencySyncFailed)
-	if got, want := len(fixture.attempts), 4; got != want {
+	if got, want := len(fixture.attempts), 6; got != want {
 		t.Fatalf("attempts = %d, want %d", got, want)
 	}
 	fixture.assertRepositoryUntouched(t)

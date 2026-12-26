@@ -71,7 +71,7 @@ func TestM13Component_DependencySyncMirrorRotation(t *testing.T) {
 				"exitCode":         1,
 				"stderr":           []string{"aliyun is unreachable"},
 			}},
-			arguments:      []string{"dependencies", "sync"},
+			arguments:      []string{"--mirror-only", "dependencies", "sync"},
 			wantCode:       protocol.CodeOK,
 			wantSource:     "tsinghua",
 			wantRewritten:  true,
@@ -79,12 +79,12 @@ func TestM13Component_DependencySyncMirrorRotation(t *testing.T) {
 			wantLockPrefix: m13TsinghuaPrefix,
 		},
 		{
-			name:           "all mirrors fail and the original lock succeeds",
+			name:           "preferred mirror fails and the original lock succeeds",
 			rules:          []m13Rule{failFrozen},
-			arguments:      []string{"dependencies", "sync"},
+			arguments:      []string{"--mirror", "package-index=aliyun", "dependencies", "sync"},
 			wantCode:       protocol.CodeOK,
 			wantSource:     "pypi",
-			wantAttempts:   4,
+			wantAttempts:   2,
 			wantLockPrefix: m13OfficialIndex,
 		},
 		{
@@ -200,7 +200,7 @@ func TestM13Component_DependencySyncCancellationRemovesStagingProject(t *testing
 		})
 	}()
 
-	stdout, code := fixture.run(t, reader, "dependencies", "sync")
+	stdout, code := fixture.run(t, reader, "--mirror-only", "dependencies", "sync")
 	if code != protocol.ExitCodeOperationCancelled {
 		t.Fatalf("exit code = %d, want %d; stdout=%q", code, protocol.ExitCodeOperationCancelled, stdout)
 	}

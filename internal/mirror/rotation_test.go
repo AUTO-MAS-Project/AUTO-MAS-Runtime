@@ -1131,7 +1131,7 @@ func TestRotator_FailureKindDoesNotAffectTransitions(t *testing.T) {
 			"github",
 		},
 		KindPython:       {"astral", "gh-proxy", "github"},
-		KindPackageIndex: {"aliyun", "tsinghua", "ustc", "pypi"},
+		KindPackageIndex: {"pypi", "aliyun", "tsinghua", "tencent", "ustc", "huawei"},
 	}
 
 	for _, kind := range AllKinds() {
@@ -1168,7 +1168,7 @@ func TestRotator_FailureKindDoesNotAffectTransitions(t *testing.T) {
 									attempt.SourceTry,
 								)
 								if outcomeKind == OutcomeSwitchSource {
-									if !attempt.Source.Official() {
+									if attempt.GlobalTry < len(fullTraversal[kind]) {
 										return AttemptOutcome{
 											Kind:        OutcomeSwitchSource,
 											FailureKind: failureKind,
@@ -1211,10 +1211,9 @@ func TestRotator_FailureKindDoesNotAffectTransitions(t *testing.T) {
 						if outcomeKind == OutcomeSwitchSource {
 							wantKeys := fullTraversal[kind]
 							if !reflect.DeepEqual(keys, wantKeys) ||
-								result.Source.Key() != wantKeys[len(wantKeys)-1] ||
-								!result.Source.Official() {
+								result.Source.Key() != wantKeys[len(wantKeys)-1] {
 								t.Fatalf(
-									"switch traversal = keys %#v/source %#v, want %#v/final official",
+									"switch traversal = keys %#v/source %#v, want %#v/final source",
 									keys,
 									result.Source,
 									wantKeys,
@@ -1471,7 +1470,7 @@ func TestRotator_SucceededOutcomeForEveryKind(t *testing.T) {
 		},
 		{
 			kind: KindPackageIndex,
-			keys: []string{"aliyun", "tsinghua", "ustc", "pypi"},
+			keys: []string{"pypi"},
 		},
 	}
 	for _, test := range tests {

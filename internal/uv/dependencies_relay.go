@@ -87,13 +87,6 @@ func (s *DependenciesService) syncWithRelay(
 		}
 		relayLogf(request.RelayLog, "warning", "relay lock planning unavailable; uv retains frozen verification", map[string]any{"failureKind": "lock_plan_invalid"})
 	}
-	if planErr == nil && s.intel != nil && plan.Largest.Path != "" {
-		s.intel.SetTarget(mirror.KindPackageIndex, mirror.ProbeTarget{
-			Kind:        mirror.KindPackageIndex,
-			Path:        plan.Largest.Path,
-			WindowBytes: mirror.DefaultProbeWindowBytes,
-		})
-	}
 	sourcePlan, err := s.buildPackageIndexPlan(ctx, request.MirrorPolicy)
 	if err != nil {
 		return DependenciesResult{}, true, err
@@ -107,9 +100,10 @@ func (s *DependenciesService) syncWithRelay(
 		items = append(items, relay.Item{Path: artifact.Path, Size: artifact.Size, SHA256: artifact.SHA256})
 	}
 	session, err := s.relay(ctx, relay.Config{
-		StagingDir: s.layout.RelayStagingDir(),
-		Upstreams:  upstreams,
-		Items:      items,
+		PackageHistory: &mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy},
+		StagingDir:     s.layout.RelayStagingDir(),
+		Upstreams:      upstreams,
+		Items:          items,
 	}, relay.Deps{PinStaging: func(ctx context.Context, dir string) (io.Closer, error) {
 		return filesystem.EnsureManagedDirectory(ctx, s.layout, dir)
 	}, Progress: request.Progress, Logger: request.RelayLog})

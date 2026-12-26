@@ -142,13 +142,13 @@ func TestDependencies_SyncUsesRelayAndSingleAttempt(t *testing.T) {
 		t.Fatalf("registered items = %+v, want the certifi wheel", session.config.Items)
 	}
 	packages := session.config.Upstreams[relay.RoutePackages]
-	if len(packages) != 4 || packages[0].Key != "aliyun" || packages[3].Key != "pypi" ||
-		packages[3].Base != "https://files.pythonhosted.org/packages/" {
-		t.Fatalf("packages upstreams = %+v, want catalog order ending with pypi", packages)
+	if len(packages) != 6 || packages[0].Key != "pypi" || packages[1].Key != "aliyun" ||
+		packages[0].Base != "https://files.pythonhosted.org/packages/" {
+		t.Fatalf("packages upstreams = %+v, want catalog order starting with pypi", packages)
 	}
 	simple := session.config.Upstreams[relay.RouteSimple]
-	if len(simple) != 4 || simple[0].Base != "https://mirrors.aliyun.com/pypi/simple/" ||
-		simple[0].RewriteFrom != "https://mirrors.aliyun.com/pypi/packages/" {
+	if len(simple) != 6 || simple[0].Base != "https://pypi.org/simple/" ||
+		simple[0].RewriteFrom != "https://files.pythonhosted.org/packages/" {
 		t.Fatalf("simple upstreams = %+v", simple)
 	}
 	if session.config.StagingDir != fixture.layout.RelayStagingDir() {
@@ -192,11 +192,11 @@ func TestDependencies_RelayStartFailureFallsBackToMirrors(t *testing.T) {
 	if factory.starts != 1 {
 		t.Fatalf("relay starts = %d, want 1", factory.starts)
 	}
-	if result.Source != "aliyun" || result.AttemptCount != 1 || !result.LockRewritten || result.Relay != nil {
+	if result.Source != "pypi" || result.AttemptCount != 1 || result.LockRewritten || result.Relay != nil {
 		t.Fatalf("result = %+v, want the first mirror via the legacy rotation", result)
 	}
-	if len(fixture.attempts) != 1 || fixture.attempts[0].Source != "aliyun" {
-		t.Fatalf("attempts = %+v, want legacy aliyun attempt", fixture.attempts)
+	if len(fixture.attempts) != 1 || fixture.attempts[0].Source != "pypi" {
+		t.Fatalf("attempts = %+v, want direct pypi attempt", fixture.attempts)
 	}
 }
 

@@ -351,14 +351,14 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			wantHTTP:       403,
 		},
 		{
-			name: "all sources prove unsatisfiable",
+			name: "first complete conflict stops rotation",
 			responses: []uv.UVResult{
 				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies:\nBecause auto-mas-plugin-mumu==0.1.3 is excluded"},
 				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies:\nBecause auto-mas-plugin-mumu==0.1.3 is excluded"},
 			},
 			wantCode:       protocol.CodeDependencyUnsolvable,
 			wantOutcome:    "unsolvable",
-			wantIncomplete: []bool{false, false},
+			wantIncomplete: []bool{false},
 		},
 		{
 			name: "unsatisfiable conflict mentioning async-timeout and tlslite stays unsolvable",
@@ -371,14 +371,14 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			wantIncomplete: []bool{false, false},
 		},
 		{
-			name: "complete conflict survives a later metadata failure",
+			name: "complete conflict avoids querying the next source",
 			responses: []uv.UVResult{
 				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies"},
 				{ExitCode: 1, Stderr: "error: Failed to read metadata for auto-mas-maa-adapter"},
 			},
 			wantCode:       protocol.CodeDependencyUnsolvable,
 			wantOutcome:    "unsolvable",
-			wantIncomplete: []bool{false, true},
+			wantIncomplete: []bool{false},
 		},
 		{
 			name: "failed connection before a complete conflict",
@@ -461,6 +461,9 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			}
 			if evidence.Outcome != tc.wantOutcome {
 				t.Fatalf("evidence.Outcome = %q, want %q", evidence.Outcome, tc.wantOutcome)
+			}
+			if len(evidence.SourceAttempts) != len(tc.wantIncomplete) {
+				t.Fatalf("got %d attempts, want %d", len(evidence.SourceAttempts), len(tc.wantIncomplete))
 			}
 			for i, wantInc := range tc.wantIncomplete {
 				if evidence.SourceAttempts[i].HTTPStatus != tc.wantHTTP {

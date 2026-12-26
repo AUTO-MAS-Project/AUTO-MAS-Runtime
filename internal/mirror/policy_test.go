@@ -117,7 +117,7 @@ func TestBuildPlan_DeterministicOrder(t *testing.T) {
 			spec: PolicySpec{
 				Preferred: map[Kind]string{KindPackageIndex: "tsinghua"},
 			},
-			want: []string{"tsinghua", "aliyun", "ustc", "pypi"},
+			want: []string{"tsinghua", "pypi", "aliyun", "tencent", "ustc", "huawei"},
 		},
 		{
 			name:    "offline",
@@ -187,7 +187,7 @@ func TestBuildPlan_PreferredKindsRemainIndependent(t *testing.T) {
 		{kind: KindPython, want: []string{"github", "astral", "gh-proxy"}},
 		{
 			kind: KindPackageIndex,
-			want: []string{"ustc", "aliyun", "tsinghua", "pypi"},
+			want: []string{"ustc", "pypi", "aliyun", "tsinghua", "tencent", "huawei"},
 		},
 	}
 	for _, test := range tests {

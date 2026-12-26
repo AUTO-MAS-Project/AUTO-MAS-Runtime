@@ -5,6 +5,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 )
 
 const simplePath = "simple/six/"
@@ -128,5 +131,40 @@ func TestSimple_FallsBackToNextUpstream(t *testing.T) {
 	response, _ = fixture.do(t, http.MethodGet, "/simple/absent/", map[string]string{"Accept": "text/html"})
 	if response.StatusCode != http.StatusBadGateway {
 		t.Errorf("status for index missing everywhere = %d, want 502", response.StatusCode)
+	}
+}
+
+func TestSimple_RemembersOnlyValidResponsesAndRereadsHistory(t *testing.T) {
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	official, first, next := newFakeMirror(t, false), newFakeMirror(t, false), newFakeMirror(t, false)
+	official.put(simplePath, []byte("<html>proxy error</html>"))
+	first.put(simplePath, simpleHTML(first.url()+"/packages/"))
+	next.put(simplePath, simpleHTML(next.url()+"/packages/"))
+	cfg := simpleConfig(official, first, next)
+	for i, key := range []string{"pypi", "aliyun", "tencent"} {
+		cfg.Upstreams[RouteSimple][i].Key = key
+	}
+	history := &mirror.PackageHistory{Layout: layout}
+	cfg.PackageHistory = history
+	fixture := startFixture(t, fixtureOptions{cfg: cfg}, official, first, next)
+	get := func() {
+		response, _ := fixture.do(t, http.MethodGet, "/simple/six/", nil)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d", response.StatusCode)
+		}
+	}
+	get()
+	if history.Preferred(t.Context()) != "aliyun" || next.countAll() != 0 {
+		t.Fatal("did not stop at the first valid index")
+	}
+	get()
+	history.Remember(t.Context(), "tencent", "")
+	get()
+	if official.countAll() != 1 || first.countAll() != 2 || next.countAll() != 1 {
+		t.Fatalf("request counts = %d/%d/%d", official.countAll(), first.countAll(), next.countAll())
 	}
 }

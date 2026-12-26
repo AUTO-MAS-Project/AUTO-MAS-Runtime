@@ -104,15 +104,10 @@ func BuildPlan(
 		source, _ := catalog.Source(kind, preferredKey)
 		ordered = append(ordered, source)
 	}
-	for _, source := range catalog.sources[kind] {
-		if source.official || (hasPreferred && source.key == preferredKey) {
-			continue
-		}
-		ordered = append(ordered, source)
-	}
-	if !policy.mirrorOnly {
+	// 包索引先试官方，其他类型仍按原有目录顺序。
+	for _, official := range []bool{kind == KindPackageIndex, kind != KindPackageIndex} {
 		for _, source := range catalog.sources[kind] {
-			if !source.official || (hasPreferred && source.key == preferredKey) {
+			if source.official != official || (official && policy.mirrorOnly) || (hasPreferred && source.key == preferredKey) {
 				continue
 			}
 			ordered = append(ordered, source)
