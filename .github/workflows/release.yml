@@ -26,6 +26,7 @@ jobs:
       source_commit: ${{ steps.metadata.outputs.source_commit }}
       binary_name: ${{ steps.metadata.outputs.binary_name }}
       prerelease: ${{ steps.metadata.outputs.prerelease }}
+      stable: ${{ steps.metadata.outputs.stable }}
       build_date: ${{ steps.metadata.outputs.build_date }}
     defaults:
       run:
@@ -68,6 +69,7 @@ jobs:
           }
 
           $isPrerelease = $env:RELEASE_TAG -imatch '-(?:beta|rc|alpha)'
+          $isStable = $env:RELEASE_TAG -cmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           $buildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $binaryName = "auto-mas-runtime-$($env:RELEASE_TAG).exe"
 
@@ -76,6 +78,7 @@ jobs:
             "source_commit=$sourceCommit"
             "binary_name=$binaryName"
             "prerelease=$($isPrerelease.ToString().ToLowerInvariant())"
+            "stable=$($isStable.ToString().ToLowerInvariant())"
             "build_date=$buildDate"
           ) | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8NoBOM
 
@@ -775,7 +778,7 @@ jobs:
   host-runtime-pr:
     name: 提交主仓随包 Runtime 版本
     needs: [package, smoke, smoke-linux, smoke-posix, smoke-cnb-macos]
-    if: github.repository == 'AUTO-MAS-Project/AUTO-MAS-Runtime' && needs.package.outputs.prerelease == 'false'
+    if: github.repository == 'AUTO-MAS-Project/AUTO-MAS-Runtime' && needs.package.outputs.stable == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -807,7 +810,9 @@ jobs:
           fi
 
           branch="chore/runtime-$TAG"
-          previous=$(gh pr list --base dev --head "$branch" --state all --json url --jq '.[].url')
+          previous=$(gh api --method GET "repos/$GH_REPO/pulls" \
+            -f base=dev -f "head=AUTO-MAS-Project:$branch" -f state=all \
+            --jq '.[] | select(.head.repo.full_name == "AUTO-MAS-Project/AUTO-MAS") | .html_url')
           if [[ -n $previous ]]; then
             echo "$previous"
             exit 0
