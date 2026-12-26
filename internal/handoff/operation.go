@@ -411,11 +411,13 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		}
 		moves = append(moves, plan...)
 	}
-	// 先按目录现状判断是否中断过，再选择停稳复核或仅核验同批归档。
+	// 首次换入需复核停稳水位，续做剩余换入前仍需确认有空间恢复数据。
 	if !rollback && !(first && m.Backup.Executor == "none") {
 		var err error
 		if unstarted {
 			err = oparchive.VerifyAtStop(ctx, dataRoot, id, m.Backup)
+		} else if len(moves) > 0 && revoked == nil {
+			err = oparchive.VerifyRecovery(ctx, dataRoot, id, m.Backup)
 		} else {
 			err = oparchive.Verify(dataRoot, id, m.Backup)
 		}
