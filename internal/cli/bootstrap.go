@@ -92,7 +92,7 @@ func runBootstrap(
 			returnErr = errors.Join(returnErr, mutationCloseError(closeErr))
 		}
 	}()
-	if err := recoverPreparationTransaction(ctx, store, deps.global.layout, true); err != nil {
+	if err := recoverPreparationTransaction(ctx, store, deps.global.layout, bootstrapWorkspaceRecovery); err != nil {
 		return sessionSuccess{}, err
 	}
 	initial, err := readEnvironmentOrUninitialized(ctx, store)

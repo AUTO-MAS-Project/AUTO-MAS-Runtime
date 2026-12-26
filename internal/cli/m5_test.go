@@ -808,7 +808,7 @@ func TestRecoverM5Transaction_PreservesWorkspaceOwnedEvidence(t *testing.T) {
 	if err := store.WriteTransaction(t.Context(), state.TransactionUpdate, update); err != nil {
 		t.Fatal(err)
 	}
-	if err := recoverPreparationTransaction(t.Context(), store, layout, true); err != nil {
+	if err := recoverPreparationTransaction(t.Context(), store, layout, bootstrapWorkspaceRecovery); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.ReadTransaction(t.Context(), state.TransactionMutation); !errors.Is(err, state.ErrNotFound) {

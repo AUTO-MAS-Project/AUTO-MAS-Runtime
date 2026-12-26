@@ -9,6 +9,7 @@ import (
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/gitrepo"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/uv"
 )
 
@@ -114,7 +115,10 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 							returnErr = errors.Join(returnErr, mutationCloseError(closeErr))
 						}
 					}()
-					if err := recoverM5Transaction(ctx, store, deps.global.layout); err != nil {
+					checkClone := func(tx state.TransactionState) error {
+						return checkInterruptedClone(ctx, store, deps.global.layout, deps.options.workspaceFactory, tx)
+					}
+					if err := recoverPreparationTransaction(ctx, store, deps.global.layout, checkClone); err != nil {
 						return sessionSuccess{}, err
 					}
 					initial, err := readEnvironmentOrUninitialized(ctx, store)

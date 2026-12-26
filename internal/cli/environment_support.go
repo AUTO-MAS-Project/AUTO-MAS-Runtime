@@ -80,12 +80,15 @@ func removeM5Transaction(
 
 // recoverM5Transaction 在取得 mutation 租约后处理上次进程留下的单槽事务。
 // 只有 PID 已退出且 Mutex 已确认空闲时才允许恢复；危险阶段必须先把稳定状态
-// 失效为 environment_broken，再条件删除事务。M4 workspace 现场保留给其专用恢复器。
+// 失效为 environment_broken，再条件删除事务。默认保留 workspace 现场。
 func recoverM5Transaction(ctx context.Context, store environmentStateStore, layout *config.Layout) error {
-	return recoverPreparationTransaction(ctx, store, layout, false)
+	return recoverPreparationTransaction(ctx, store, layout, nil)
 }
 
-func recoverPreparationTransaction(ctx context.Context, store environmentStateStore, layout *config.Layout, workspaceFollows bool) error {
+func recoverPreparationTransaction(
+	ctx context.Context, store environmentStateStore, layout *config.Layout,
+	checkWorkspace func(state.TransactionState) error,
+) error {
 	if store == nil || layout == nil {
 		return stateStoreError(protocol.StageWorkspaceCleanup, errors.New("m5 state store is unavailable"))
 	}
@@ -109,21 +112,20 @@ func recoverPreparationTransaction(ctx context.Context, store environmentStateSt
 	}
 	switch inspection.Activity {
 	case state.ActivityStale:
-		cleanupContext, cancelCleanup := m5TransactionCleanupContext(ctx)
-		defer cancelCleanup()
 		owned, invalidatesEnvironment := classifyStaleM5Stage(transaction.Stage)
-		// 只有同一 mutation 租约内还会执行 workspace 恢复的 bootstrap 才能让出此记录。
-		// update.json 始终保留，目录的分类与恢复继续由 gitrepo 负责。
-		if workspaceFollows && transaction.Command == "workspace sync" {
-			switch transaction.Stage {
-			case protocol.StageWorkspaceCheck, protocol.StageWorkspaceClone, protocol.StageWorkspaceVerify,
-				protocol.StageWorkspaceSwap, protocol.StageWorkspaceCleanup:
-				owned = true
+		if !owned {
+			if transaction.Command != "workspace sync" || checkWorkspace == nil {
+				return staleM5TransactionOwnershipError(transaction)
+			}
+			if err := checkWorkspace(transaction); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 		}
-		if !owned {
-			return staleM5TransactionOwnershipError(transaction)
-		}
+		cleanupContext, cancelCleanup := m5TransactionCleanupContext(ctx)
+		defer cancelCleanup()
 		if invalidatesEnvironment {
 			if err := persistStaleM5BrokenState(cleanupContext, store, layout, transaction); err != nil {
 				return err
@@ -144,6 +146,66 @@ func recoverPreparationTransaction(ctx context.Context, store environmentStateSt
 	default:
 		return stateStoreError(protocol.StageWorkspaceCleanup, errors.New("m5 transaction activity is invalid"))
 	}
+}
+
+// bootstrap 会在同一 mutation 租约内继续执行 gitrepo 恢复，保留 update.json 供其核对。
+func bootstrapWorkspaceRecovery(tx state.TransactionState) error {
+	switch tx.Stage {
+	case protocol.StageWorkspaceCheck, protocol.StageWorkspaceClone, protocol.StageWorkspaceVerify,
+		protocol.StageWorkspaceSwap, protocol.StageWorkspaceCleanup:
+		return nil
+	default:
+		return staleM5TransactionOwnershipError(tx)
+	}
+}
+
+// 旧版同步在写入或移除 update.json 的前后可能只留下 mutation。
+// ensure 不执行换入恢复，只有能证明现役仓库未变且无待处理目录时才能释放该记录。
+func checkInterruptedClone(
+	ctx context.Context, store environmentStateStore, layout *config.Layout,
+	factory workspaceFactory, tx state.TransactionState,
+) error {
+	if tx.Stage != protocol.StageWorkspaceClone {
+		return staleM5TransactionOwnershipError(tx)
+	}
+	if _, err := store.ReadTransaction(ctx, state.TransactionUpdate); !errors.Is(err, state.ErrNotFound) {
+		if err != nil {
+			return stateStoreError(tx.Stage, err)
+		}
+		return staleM5TransactionOwnershipError(tx)
+	}
+	for _, dir := range []func(string) (string, error){layout.RepoUpdateDir, layout.RepoPreviousDir} {
+		path, err := dir(tx.OperationID)
+		if err != nil {
+			return stateStoreError(tx.Stage, err)
+		}
+		entry, err := filesystem.InspectManagedDirectory(ctx, layout, path)
+		if err != nil {
+			return stateStoreError(tx.Stage, err)
+		}
+		if entry.Exists {
+			return staleM5TransactionOwnershipError(tx)
+		}
+	}
+	current, err := readEnvironmentOrUninitialized(ctx, store)
+	if err != nil {
+		return err
+	}
+	if current.Status != protocol.StateReadyToStart {
+		return staleM5TransactionOwnershipError(tx)
+	}
+	workspace, err := factory(layout)
+	if err != nil {
+		return err
+	}
+	check, err := workspace.Check(ctx)
+	if err != nil {
+		return err
+	}
+	if !check.Healthy || check.Version != current.LastSuccessful.Version || check.Commit != current.LastSuccessful.Commit {
+		return staleM5TransactionOwnershipError(tx)
+	}
+	return nil
 }
 
 func classifyStaleM5Stage(stage protocol.Stage) (owned bool, invalidatesEnvironment bool) {
