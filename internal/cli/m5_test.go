@@ -759,39 +759,8 @@ func TestRecoverM5Transaction_StateWriteFailureRetainsEvidence(t *testing.T) {
 }
 
 func TestRecoverM5Transaction_PreservesWorkspaceOwnedEvidence(t *testing.T) {
-	root := t.TempDir()
-	appRoot := filepath.Join(root, "app")
-	if err := os.MkdirAll(appRoot, 0o700); err != nil {
-		t.Fatalf("os.MkdirAll(app root) error = %v", err)
-	}
-	layout, err := config.NewLayout(appRoot, root)
-	if err != nil {
-		t.Fatalf("config.NewLayout() error = %v", err)
-	}
-	store, err := state.NewStore(t.Context(), layout)
-	if err != nil {
-		t.Fatalf("state.NewStore() error = %v", err)
-	}
-	t.Cleanup(func() {
-		if err := store.Close(); err != nil {
-			t.Errorf("store.Close() error = %v", err)
-		}
-	})
-	transaction, err := store.NewTransaction(state.TransactionMutation, state.TransactionInput{
-		OperationID:   "01J00000000000000000000004",
-		Command:       "workspace sync",
-		PID:           ^uint32(0),
-		TargetVersion: "v5.4.0",
-		Stage:         protocol.StageWorkspaceClone,
-	})
-	if err != nil {
-		t.Fatalf("NewTransaction() error = %v", err)
-	}
-	if err := store.WriteTransaction(t.Context(), state.TransactionMutation, transaction); err != nil {
-		t.Fatalf("WriteTransaction() error = %v", err)
-	}
-
-	err = recoverM5Transaction(t.Context(), store, layout)
+	layout, store, transaction := newCloneTransaction(t, ^uint32(0), protocol.StageWorkspaceClone)
+	err := recoverM5Transaction(t.Context(), store, layout)
 	if findOperationErrorCode(err, protocol.CodeUpdateStateAmbiguous) == nil {
 		t.Fatalf("recoverM5Transaction() error = %v, want UPDATE_STATE_AMBIGUOUS", err)
 	}
@@ -808,7 +777,7 @@ func TestRecoverM5Transaction_PreservesWorkspaceOwnedEvidence(t *testing.T) {
 	if err := store.WriteTransaction(t.Context(), state.TransactionUpdate, update); err != nil {
 		t.Fatal(err)
 	}
-	if err := recoverPreparationTransaction(t.Context(), store, layout, bootstrapWorkspaceRecovery); err != nil {
+	if err := recoverPreparationTransaction(t.Context(), store, layout, recoveryMode{bootstrap: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.ReadTransaction(t.Context(), state.TransactionMutation); !errors.Is(err, state.ErrNotFound) {

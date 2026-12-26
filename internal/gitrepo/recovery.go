@@ -286,40 +286,31 @@ func deriveRecoveryPaths(layout *config.Layout, operationID string) (recoveryPat
 	}, nil
 }
 
-// CanResumeWorkspaceSync 判断旧记录是否可以交给同一租约内紧随其后的工作区恢复。
-// 阶段范围由 state 的 workspace sync 事务契约统一校验。
-func CanResumeWorkspaceSync(tx state.TransactionState) bool {
-	return tx.Command == "workspace sync" && state.ValidateTransaction(state.TransactionMutation, tx) == nil
-}
-
 // CloneRecoveryStore 只提供判断旧克隆事务归属所需的读取能力。
 type CloneRecoveryStore interface {
 	ReadTransaction(context.Context, state.TransactionKind) (state.TransactionSnapshot, error)
-	ReadEnvironment(context.Context) (state.EnvironmentState, error)
 }
 
 // CanReleaseInterruptedClone 判断旧同步是否只留下了孤立的克隆记录。
 // 调用方必须持有 mutation 租约、确认旧进程已退出，并在通过后按原快照删除记录。
 // 此检查不执行常规工作区恢复，不删除或换入任何目录。
 func CanReleaseInterruptedClone(
-	ctx context.Context,
-	layout *config.Layout,
-	tx state.TransactionState,
-	store CloneRecoveryStore,
+	ctx context.Context, layout *config.Layout, tx state.TransactionState,
+	store CloneRecoveryStore, current state.EnvironmentState,
 	check func(context.Context) (CheckResult, error),
 ) (bool, error) {
 	if ctx == nil || layout == nil || nilDependency(store) || check == nil {
 		return false, recoveryInternalError(errInvalidRecoveryRequest)
 	}
-	if !CanResumeWorkspaceSync(tx) || tx.Stage != protocol.StageWorkspaceClone {
+	if tx.Command != "workspace sync" || tx.Stage != protocol.StageWorkspaceClone ||
+		state.ValidateTransaction(state.TransactionMutation, tx) != nil || current.Status != protocol.StateReadyToStart {
 		return false, nil
 	}
 	// 旧版先写 mutation 再写 update，收尾时顺序相反。有 update 时仍归常规恢复流程处理。
-	if _, err := store.ReadTransaction(ctx, state.TransactionUpdate); !errors.Is(err, state.ErrNotFound) {
-		if err != nil {
-			return false, mapStateWriteError(tx.Stage, err)
-		}
+	if _, err := store.ReadTransaction(ctx, state.TransactionUpdate); err == nil {
 		return false, nil
+	} else if !errors.Is(err, state.ErrNotFound) {
+		return false, mapStateWriteError(tx.Stage, err)
 	}
 	paths, err := deriveRecoveryPaths(layout, tx.OperationID)
 	if err != nil {
@@ -333,22 +324,6 @@ func CanReleaseInterruptedClone(
 		if entry.Exists {
 			return false, nil
 		}
-	}
-	current, err := store.ReadEnvironment(ctx)
-	if errors.Is(err, state.ErrNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		// 与常规环境读取保持相同的生命周期诊断，损坏的状态不能按首次安装处理。
-		var invalid *state.ValidationError
-		if errors.As(err, &invalid) && invalid.Field == "status" {
-			return false, newError(protocol.CodeStateWriteFailed, protocol.StageBootstrap,
-				"环境生命周期状态无效", map[string]any{"reason": "invalid_lifecycle_state"}, err)
-		}
-		return false, mapStateWriteError(protocol.StageBootstrap, err)
-	}
-	if current.Status != protocol.StateReadyToStart {
-		return false, nil
 	}
 	active, err := check(ctx)
 	if err != nil {

@@ -31,20 +31,9 @@ func TestInterruptedClone_ReadOnlyEligibility(t *testing.T) {
 	if err != nil || !current.Healthy {
 		t.Fatalf("workspace check = %#v, %v", current, err)
 	}
-	store, err := state.NewStore(ctx, layout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := store.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	store := componentStateStore(t, layout)
 	ready, err := store.NewReadyEnvironment(current.Version, current.Commit)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.WriteEnvironment(ctx, ready); err != nil {
 		t.Fatal(err)
 	}
 	tx := newRecoveryTransaction(t, "01ARZ3NDEKTSV4RRFFQ69G5FB0", protocol.StageWorkspaceClone, "v5.4.0").state
@@ -58,7 +47,7 @@ func TestInterruptedClone_ReadOnlyEligibility(t *testing.T) {
 	for _, command := range []string{"bootstrap", "workspace sync"} {
 		candidate := tx
 		candidate.Command = command
-		ok, err := CanReleaseInterruptedClone(ctx, layout, candidate, store, workspace.Check)
+		ok, err := CanReleaseInterruptedClone(ctx, layout, candidate, store, ready, workspace.Check)
 		if err != nil || ok != (command == "workspace sync") {
 			t.Fatalf("eligibility for %s = %t, %v", command, ok, err)
 		}
