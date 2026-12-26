@@ -114,7 +114,7 @@ func recoverPreparationTransaction(
 	case state.ActivityStale:
 		owned, invalidatesEnvironment := classifyStaleM5Stage(transaction.Stage)
 		if !owned {
-			if transaction.Command != "workspace sync" || checkWorkspace == nil {
+			if checkWorkspace == nil {
 				return staleM5TransactionOwnershipError(transaction)
 			}
 			if err := checkWorkspace(transaction); err != nil {
@@ -150,59 +150,7 @@ func recoverPreparationTransaction(
 
 // bootstrap 会在同一 mutation 租约内继续执行 gitrepo 恢复，保留 update.json 供其核对。
 func bootstrapWorkspaceRecovery(tx state.TransactionState) error {
-	switch tx.Stage {
-	case protocol.StageWorkspaceCheck, protocol.StageWorkspaceClone, protocol.StageWorkspaceVerify,
-		protocol.StageWorkspaceSwap, protocol.StageWorkspaceCleanup:
-		return nil
-	default:
-		return staleM5TransactionOwnershipError(tx)
-	}
-}
-
-// 旧版同步在写入或移除 update.json 的前后可能只留下 mutation。
-// ensure 不执行换入恢复，只有能证明现役仓库未变且无待处理目录时才能释放该记录。
-func checkInterruptedClone(
-	ctx context.Context, store environmentStateStore, layout *config.Layout,
-	factory workspaceFactory, tx state.TransactionState,
-) error {
-	if tx.Stage != protocol.StageWorkspaceClone {
-		return staleM5TransactionOwnershipError(tx)
-	}
-	if _, err := store.ReadTransaction(ctx, state.TransactionUpdate); !errors.Is(err, state.ErrNotFound) {
-		if err != nil {
-			return stateStoreError(tx.Stage, err)
-		}
-		return staleM5TransactionOwnershipError(tx)
-	}
-	for _, dir := range []func(string) (string, error){layout.RepoUpdateDir, layout.RepoPreviousDir} {
-		path, err := dir(tx.OperationID)
-		if err != nil {
-			return stateStoreError(tx.Stage, err)
-		}
-		entry, err := filesystem.InspectManagedDirectory(ctx, layout, path)
-		if err != nil {
-			return stateStoreError(tx.Stage, err)
-		}
-		if entry.Exists {
-			return staleM5TransactionOwnershipError(tx)
-		}
-	}
-	current, err := readEnvironmentOrUninitialized(ctx, store)
-	if err != nil {
-		return err
-	}
-	if current.Status != protocol.StateReadyToStart {
-		return staleM5TransactionOwnershipError(tx)
-	}
-	workspace, err := factory(layout)
-	if err != nil {
-		return err
-	}
-	check, err := workspace.Check(ctx)
-	if err != nil {
-		return err
-	}
-	if !check.Healthy || check.Version != current.LastSuccessful.Version || check.Commit != current.LastSuccessful.Commit {
+	if !gitrepo.CanResumeWorkspaceSync(tx) {
 		return staleM5TransactionOwnershipError(tx)
 	}
 	return nil

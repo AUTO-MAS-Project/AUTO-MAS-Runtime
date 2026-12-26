@@ -115,10 +115,7 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 							returnErr = errors.Join(returnErr, mutationCloseError(closeErr))
 						}
 					}()
-					checkClone := func(tx state.TransactionState) error {
-						return checkInterruptedClone(ctx, store, deps.global.layout, deps.options.workspaceFactory, tx)
-					}
-					if err := recoverPreparationTransaction(ctx, store, deps.global.layout, checkClone); err != nil {
+					if err := recoverEnsureTransaction(ctx, deps, store); err != nil {
 						return sessionSuccess{}, err
 					}
 					initial, err := readEnvironmentOrUninitialized(ctx, store)
@@ -232,6 +229,27 @@ func environmentRepairCommand(deps *deps) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+func recoverEnsureTransaction(ctx context.Context, deps *deps, store environmentStateStore) error {
+	layout := deps.global.layout
+	check := func(ctx context.Context) (gitrepo.CheckResult, error) {
+		workspace, err := deps.options.workspaceFactory(layout)
+		if err != nil {
+			return gitrepo.CheckResult{}, err
+		}
+		return workspace.Check(ctx)
+	}
+	return recoverPreparationTransaction(ctx, store, layout, func(tx state.TransactionState) error {
+		eligible, err := gitrepo.CanReleaseInterruptedClone(ctx, layout, tx, store, check)
+		if err != nil {
+			return err
+		}
+		if !eligible {
+			return staleM5TransactionOwnershipError(tx)
+		}
+		return nil
+	})
 }
 
 func runEnvironmentRepair(

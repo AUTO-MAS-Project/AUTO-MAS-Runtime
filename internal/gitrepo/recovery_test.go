@@ -19,6 +19,56 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
 )
 
+func TestInterruptedClone_ReadOnlyEligibility(t *testing.T) {
+	ctx := t.Context()
+	layout := mustGitLayout(t)
+	writeRecoveryRepository(t, layout.RepoDir(), "v5.4.0", recoverySourceURL(t), "active")
+	workspace, err := NewService(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := workspace.Check(ctx)
+	if err != nil || !current.Healthy {
+		t.Fatalf("workspace check = %#v, %v", current, err)
+	}
+	store, err := state.NewStore(ctx, layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	ready, err := store.NewReadyEnvironment(current.Version, current.Commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteEnvironment(ctx, ready); err != nil {
+		t.Fatal(err)
+	}
+	tx := newRecoveryTransaction(t, "01ARZ3NDEKTSV4RRFFQ69G5FB0", protocol.StageWorkspaceClone, "v5.4.0").state
+	if err := store.WriteTransaction(ctx, state.TransactionMutation, tx); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.ReadTransaction(ctx, state.TransactionMutation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"bootstrap", "workspace sync"} {
+		candidate := tx
+		candidate.Command = command
+		ok, err := CanReleaseInterruptedClone(ctx, layout, candidate, store, workspace.Check)
+		if err != nil || ok != (command == "workspace sync") {
+			t.Fatalf("eligibility for %s = %t, %v", command, ok, err)
+		}
+	}
+	// 资格检查不能删除或重写记录，持锁方仍能使用检查前的快照完成条件删除。
+	if err := store.RemoveTransaction(ctx, before); err != nil {
+		t.Fatalf("original snapshot no longer valid: %v", err)
+	}
+}
+
 func TestRecovery_CloneInterrupted(t *testing.T) {
 	layout := mustGitLayout(t)
 	tx := newRecoveryTransaction(t, "01ARZ3NDEKTSV4RRFFQ69G5FB0", protocol.StageWorkspaceClone, "v5.4.0")
