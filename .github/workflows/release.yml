@@ -26,6 +26,7 @@ jobs:
       source_commit: ${{ steps.metadata.outputs.source_commit }}
       binary_name: ${{ steps.metadata.outputs.binary_name }}
       prerelease: ${{ steps.metadata.outputs.prerelease }}
+      stable: ${{ steps.metadata.outputs.stable }}
       build_date: ${{ steps.metadata.outputs.build_date }}
     defaults:
       run:
@@ -68,6 +69,7 @@ jobs:
           }
 
           $isPrerelease = $env:RELEASE_TAG -imatch '-(?:beta|rc|alpha)'
+          $isStable = $env:RELEASE_TAG -cmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           $buildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $binaryName = "auto-mas-runtime-$($env:RELEASE_TAG).exe"
 
@@ -76,6 +78,7 @@ jobs:
             "source_commit=$sourceCommit"
             "binary_name=$binaryName"
             "prerelease=$($isPrerelease.ToString().ToLowerInvariant())"
+            "stable=$($isStable.ToString().ToLowerInvariant())"
             "build_date=$buildDate"
           ) | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8NoBOM
 
@@ -771,3 +774,66 @@ jobs:
           bash scripts/verify-macos-binary.sh "cnb/$name" "$TARGET_ARCH"
           chmod +x "cnb/$name"
           go run ./scripts/release-smoke "$PWD/cnb/$name" "$RELEASE_TAG" "$SOURCE_COMMIT" "$BUILD_DATE"
+
+  host-runtime-pr:
+    name: 提交主仓随包 Runtime 版本
+    needs: [package, smoke, smoke-linux, smoke-posix, smoke-cnb-macos]
+    if: github.repository == 'AUTO-MAS-Project/AUTO-MAS-Runtime' && needs.package.outputs.stable == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: 检出主仓 dev 的版本文件
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS
+          ref: dev
+          token: ${{ secrets.AUTO_MAS_RUNTIME_PR_TOKEN }}
+          sparse-checkout: res/runtime-version.txt
+          sparse-checkout-cone-mode: false
+
+      - name: 仅为更高的正式版创建 PR
+        env:
+          GH_TOKEN: ${{ secrets.AUTO_MAS_RUNTIME_PR_TOKEN }}
+          GH_REPO: AUTO-MAS-Project/AUTO-MAS
+          TAG: ${{ needs.package.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=res/runtime-version.txt
+          current=$(cat "$file")
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ $TAG =~ $stable && $current =~ $stable ]] || { echo "::error::无法比较正式版号"; exit 1; }
+          if [[ $(printf '%s\n' "$current" "$TAG" | sort -V | tail -1) == "$current" ]]; then
+            echo "主仓已使用 $current，跳过 $TAG"
+            exit 0
+          fi
+
+          branch="chore/runtime-$TAG"
+          previous=$(gh api --method GET "repos/$GH_REPO/pulls" \
+            -f base=dev -f "head=AUTO-MAS-Project:$branch" -f state=all \
+            --jq '.[] | select(.head.repo.full_name == "AUTO-MAS-Project/AUTO-MAS") | .html_url')
+          if [[ -n $previous ]]; then
+            echo "$previous"
+            exit 0
+          fi
+
+          existing=$(git ls-remote --heads origin "refs/heads/$branch")
+          if [[ -n $existing ]]; then
+            # 上次已推送但开单失败。只复用从 dev 分出的单文件提交，不覆盖已有分支。
+            git fetch --no-tags origin "$branch" dev --unshallow
+            base=$(git merge-base origin/dev FETCH_HEAD)
+            [[ $(git diff --name-only "$base" FETCH_HEAD) == "$file" ]]
+            [[ $(git show "FETCH_HEAD:$file") == "$TAG" ]]
+          else
+            printf '%s\n' "$TAG" > "$file"
+            git add -- "$file"
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "chore(runtime): 随包 Runtime 更新至 $TAG"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+
+          gh pr create --base dev --head "$branch" --label skip-changelog \
+            --title "chore(runtime): 随包 Runtime 更新至 $TAG" \
+            --body "## 摘要
+          - 将随包 Runtime 从 $current 更新至 [$TAG](https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/releases/tag/$TAG)。"
