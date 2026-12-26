@@ -351,14 +351,23 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			wantHTTP:       403,
 		},
 		{
-			name: "all sources prove unsatisfiable",
+			name: "local tool error cannot be fixed by changing source",
+			responses: []uv.UVResult{
+				{ExitCode: 2, Stderr: "error: invalid CLI flag"},
+			},
+			wantCode:       protocol.CodeUVMetadataReadFailed,
+			wantOutcome:    "query_incomplete",
+			wantIncomplete: []bool{true},
+		},
+		{
+			name: "first complete conflict stops rotation",
 			responses: []uv.UVResult{
 				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies:\nBecause auto-mas-plugin-mumu==0.1.3 is excluded"},
 				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies:\nBecause auto-mas-plugin-mumu==0.1.3 is excluded"},
 			},
 			wantCode:       protocol.CodeDependencyUnsolvable,
 			wantOutcome:    "unsolvable",
-			wantIncomplete: []bool{false, false},
+			wantIncomplete: []bool{false},
 		},
 		{
 			name: "unsatisfiable conflict mentioning async-timeout and tlslite stays unsolvable",
@@ -368,17 +377,27 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			},
 			wantCode:       protocol.CodeDependencyUnsolvable,
 			wantOutcome:    "unsolvable",
-			wantIncomplete: []bool{false, false},
+			wantIncomplete: []bool{false, true},
 		},
 		{
-			name: "complete conflict survives a later metadata failure",
+			name: "stale single range cannot override a real conflict",
 			responses: []uv.UVResult{
-				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies"},
-				{ExitCode: 1, Stderr: "error: Failed to read metadata for auto-mas-maa-adapter"},
+				{ExitCode: 1, Stderr: "No solution found: Because only plugin-a<=1.0 is available and you require plugin-a>=2.0"},
+				{ExitCode: 1, Stderr: "No solution found: plugin-b requires incompatible dependencies"},
 			},
 			wantCode:       protocol.CodeDependencyUnsolvable,
 			wantOutcome:    "unsolvable",
-			wantIncomplete: []bool{false, true},
+			wantIncomplete: []bool{true, false},
+		},
+		{
+			name: "all versions refers to the visible index and a timeout cannot confirm conflict",
+			responses: []uv.UVResult{
+				{ExitCode: 1, Stderr: "No solution found when resolving dependencies:\nBecause all versions of mock-a\n depend on mock-b==2.0.0 and your project depends on mock-a, your requirements are unsatisfiable."},
+				{ExitCode: 1, Stderr: "failed to connect"},
+			},
+			wantCode:       protocol.CodeUVMetadataReadFailed,
+			wantOutcome:    "query_incomplete",
+			wantIncomplete: []bool{true, true},
 		},
 		{
 			name: "failed connection before a complete conflict",
@@ -461,6 +480,9 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			}
 			if evidence.Outcome != tc.wantOutcome {
 				t.Fatalf("evidence.Outcome = %q, want %q", evidence.Outcome, tc.wantOutcome)
+			}
+			if len(evidence.SourceAttempts) != len(tc.wantIncomplete) {
+				t.Fatalf("got %d attempts, want %d", len(evidence.SourceAttempts), len(tc.wantIncomplete))
 			}
 			for i, wantInc := range tc.wantIncomplete {
 				if evidence.SourceAttempts[i].HTTPStatus != tc.wantHTTP {

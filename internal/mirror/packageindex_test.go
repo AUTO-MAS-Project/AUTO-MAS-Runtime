@@ -161,11 +161,13 @@ func TestDefaultCatalog_PackageIndexRewrites(t *testing.T) {
 			simpleBase:   "https://pypi.tuna.tsinghua.edu.cn/simple",
 			packagesBase: "https://pypi.tuna.tsinghua.edu.cn/packages/",
 		},
+		{key: "tencent", simpleBase: "https://mirrors.cloud.tencent.com/pypi/simple", packagesBase: "https://mirrors.cloud.tencent.com/pypi/packages/"},
 		{
 			key:          "ustc",
 			simpleBase:   "https://pypi.mirrors.ustc.edu.cn/simple",
 			packagesBase: "https://pypi.mirrors.ustc.edu.cn/packages/",
 		},
+		{key: "huawei", simpleBase: "https://mirrors.huaweicloud.com/repository/pypi/simple", packagesBase: "https://mirrors.huaweicloud.com/repository/pypi/packages/"},
 		{
 			key:          "pypi",
 			simpleBase:   "https://pypi.org/simple",

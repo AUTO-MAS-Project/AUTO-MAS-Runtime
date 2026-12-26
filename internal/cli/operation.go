@@ -50,7 +50,7 @@ func operationGroup(deps *deps) *cobra.Command {
 			if err != nil {
 				return sessionSuccess{}, err
 			}
-			lock, err := openOperationLock(layout.OperationLockFile())
+			lock, err := filesystem.TryLockFile(layout.OperationLockFile())
 			closeErr := parent.Close()
 			if err != nil {
 				return sessionSuccess{}, &commandError{code: protocol.CodeMutationInProgress, stage: protocol.StageWorkspaceVerify, message: "无法独占交接锁，请退出其他启动进程后重试", cause: err}

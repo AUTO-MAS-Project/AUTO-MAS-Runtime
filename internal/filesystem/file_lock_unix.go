@@ -1,6 +1,6 @@
 //go:build !windows
 
-package cli
+package filesystem
 
 import (
 	"os"
@@ -8,7 +8,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func openOperationLock(path string) (*os.File, error) {
+// TryLockFile 非阻塞独占一个固定的锁文件，关闭句柄即解锁。调用方负责校验父目录。
+func TryLockFile(path string) (*os.File, error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err

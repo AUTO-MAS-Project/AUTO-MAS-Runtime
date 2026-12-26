@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
 
@@ -330,6 +331,20 @@ func TestFetch_UnknownFileProbesSizeAndSkipsChecksum(t *testing.T) {
 	}
 	if got := mirror.count(pythonPath); got != 2 {
 		t.Errorf("python upstream requests = %d, want 2 (HEAD + GET, later requests served from staging)", got)
+	}
+}
+
+func TestFetch_PackageFallbackSkipsEmptyResponse(t *testing.T) {
+	const path = wheelPath + ".metadata"
+	content := []byte("Metadata-Version: 2.1\n")
+	empty, good := newFakeMirror(t, false), newFakeMirror(t, false)
+	empty.put(path, nil)
+	good.put(path, content)
+	cfg := packagesConfig(nil, empty, good)
+	cfg.PackageHistory = &mirror.PackageHistory{}
+	fixture := startFixture(t, fixtureOptions{cfg: cfg}, empty, good)
+	if _, body := fixture.get(t, relayPath(path)); !bytes.Equal(body, content) {
+		t.Fatalf("metadata = %q", body)
 	}
 }
 

@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 )
 
 const (
@@ -84,6 +86,8 @@ type Upstream struct {
 
 // Config 描述一次中继会话的目录、上游与并发参数；零值字段取包内默认值。
 type Config struct {
+	// PackageHistory 启用受管 PyPI 的逐源策略。Python 解释器分发不受影响。
+	PackageHistory *mirror.PackageHistory
 	// MaxUnregisteredBytes 限制缺少锁内身份的制品，零值取 1 GiB。
 	MaxUnregisteredBytes int64
 	// MaxCachedBytes 与 MaxCachedFiles 限制已完成且无读者的缓存。

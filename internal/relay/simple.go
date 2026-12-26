@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -35,7 +36,7 @@ func (e *engine) serveSimple(
 	}
 	relayPrefix := []byte(e.baseURL + "/" + RoutePackages.String() + "/")
 	var attempts []AttemptOutcome
-	for _, upstream := range e.snapshotUpstreams(RouteSimple) {
+	for _, upstream := range e.packageQueue(ctx, RouteSimple) {
 		attempt := AttemptOutcome{Source: upstream.Key}
 		startedAt := e.now()
 		body, contentType, outcome := e.fetchIndex(ctx, upstream, name, headers, &attempt)
@@ -47,6 +48,14 @@ func (e *engine) serveSimple(
 			attempts = append(attempts, attempt)
 			e.log("warning", "relay simple index attempt failed", attemptLogFields(attempt, RouteSimple, name))
 			continue
+		}
+		if h := e.cfg.PackageHistory; h != nil {
+			if !validProjectIndex(body) {
+				attempt.Outcome = OutcomeNetwork
+				attempts = append(attempts, attempt)
+				continue
+			}
+			h.Remember(ctx, upstream.Key, "")
 		}
 		if upstream.RewriteFrom != "" {
 			body = bytes.ReplaceAll(body, []byte(upstream.RewriteFrom), relayPrefix)
@@ -65,6 +74,26 @@ func (e *engine) serveSimple(
 	}
 	e.ledger.failed(displayName(strings.Trim(name, "/")), attempts, true)
 	writeStatus(writer, http.StatusBadGateway, "relay: all index sources failed")
+}
+
+// validProjectIndex 拒绝代理错误页和缺少发行文件的索引。
+func validProjectIndex(body []byte) bool {
+	if bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
+		var page struct {
+			Files []struct{ Filename, URL string }
+		}
+		if json.Unmarshal(body, &page) != nil {
+			return false
+		}
+		for _, file := range page.Files {
+			if file.Filename != "" && file.URL != "" {
+				return true
+			}
+		}
+		return false
+	}
+	html := bytes.ToLower(body)
+	return bytes.Contains(html, []byte("href=")) && (bytes.Contains(html, []byte(".whl")) || bytes.Contains(html, []byte(".tar.")) || bytes.Contains(html, []byte(".zip")))
 }
 
 // fetchIndex 取一个上游的索引页；非 200 与超限都算该源失败。

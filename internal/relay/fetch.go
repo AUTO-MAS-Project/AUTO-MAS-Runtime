@@ -119,11 +119,14 @@ func (e *engine) fetch(ctx context.Context, route Route, path string) (string, e
 	}
 	defer e.releaseSlot()
 	spec := e.describe(route, path)
-	if spec.digest == nil {
-		e.probeSize(ctx, &spec)
-	}
-	if spec.digest == nil && spec.size > e.cfg.MaxUnregisteredBytes {
-		return "", errAllSourcesFailed
+	if spec.digest == nil && (route != RoutePackages || e.cfg.PackageHistory == nil) {
+		spec.size = e.probeSize(ctx, spec.key, e.snapshotUpstreams(route))
+		if spec.size > e.cfg.MaxUnregisteredBytes {
+			return "", errAllSourcesFailed
+		}
+		if spec.size > 0 {
+			e.tracker.addTotal(spec.size)
+		}
 	}
 	return e.download(ctx, spec)
 }
@@ -190,32 +193,27 @@ func displayName(path string) string {
 	return last
 }
 
-// probeSize 对未登记文件 HEAD 首个可用上游，拿到 Content-Length 并入总量，并顺手更新该源的 Range 能力。
-func (e *engine) probeSize(ctx context.Context, spec *fileSpec) {
-	for _, upstream := range e.snapshotUpstreams(spec.key.route) {
-		handle, outcome := e.open(ctx, http.MethodHead, upstream.Base+spec.key.path, nil)
+// probeSize 仅以同一上游的 HEAD 判断长度。没有可用长度时仍允许 GET。
+func (e *engine) probeSize(ctx context.Context, key fileKey, upstreams []Upstream) int64 {
+	for _, upstream := range upstreams {
+		handle, outcome := e.open(ctx, http.MethodHead, upstream.Base+key.path, nil)
+		if outcome == OutcomeCancelled {
+			break
+		}
 		if outcome != "" {
-			if outcome == OutcomeCancelled {
-				return
-			}
 			continue
 		}
-		status := handle.response.StatusCode
-		length := handle.response.ContentLength
-		acceptRanges := strings.EqualFold(handle.response.Header.Get("Accept-Ranges"), "bytes")
+		response := handle.response
 		handle.close()
-		if status != http.StatusOK {
+		if response.StatusCode != http.StatusOK {
 			continue
 		}
-		if acceptRanges && !upstream.AcceptRange {
-			e.markAcceptRange(spec.key.route, upstream.Key)
+		if !upstream.AcceptRange && strings.EqualFold(response.Header.Get("Accept-Ranges"), "bytes") {
+			e.markAcceptRange(key.route, upstream.Key)
 		}
-		if length > 0 {
-			spec.size = length
-			e.tracker.addTotal(length)
-		}
-		return
+		return max(0, response.ContentLength)
 	}
+	return 0
 }
 
 // setUpstreams 替换路由的上游顺序；已被剔除（两次哈希不符）的源保持剔除，AcceptRange 保留已探知的值。
@@ -242,6 +240,22 @@ func (e *engine) setUpstreams(route Route, upstreams []Upstream) {
 	}
 }
 
+// packageQueue 每次请求只排一次顺序，长驻中继也能看到其他进程的成功记录。
+func (e *engine) packageQueue(ctx context.Context, route Route) []Upstream {
+	list := e.snapshotUpstreams(route)
+	if h := e.cfg.PackageHistory; h != nil {
+		preferred := h.Preferred(ctx)
+		for i, s := range list {
+			if s.Key == preferred {
+				copy(list[1:i+1], list[:i])
+				list[0] = s
+				break
+			}
+		}
+	}
+	return list
+}
+
 func (e *engine) snapshotUpstreams(route Route) []Upstream {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -259,12 +273,15 @@ func (e *engine) markAcceptRange(route Route, key string) {
 	}
 }
 
-// nextUpstream 返回该路由中第一个本文件尚未失败的源。
-func (e *engine) nextUpstream(route Route, failed map[string]bool) (Upstream, bool) {
+// 包源按请求开始时的顺序尝试，其他路由跟随实时调速。两者都跳过已失败或被并发剔除的源。
+func (e *engine) nextUpstream(route Route, queue []Upstream, failed map[string]bool) (Upstream, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, upstream := range e.upstreams[route] {
-		if !failed[upstream.Key] {
+	if queue == nil {
+		queue = e.upstreams[route]
+	}
+	for _, upstream := range queue {
+		if !failed[upstream.Key] && e.strikes[route][upstream.Key] < 2 {
 			return upstream, true
 		}
 	}
@@ -322,15 +339,20 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 	e.staging.track(part)
 	defer func() { _ = e.staging.remove(part) }() // part 只属于本次取回，失败也不留存。
 	plan := newChunkPlan(e.clock)
-	if e.tryChunked(ctx, spec, part, plan) {
+	ordered := spec.key.route == RoutePackages && e.cfg.PackageHistory != nil
+	if !ordered && e.tryChunked(ctx, spec, part, plan) {
 		attempt := AttemptOutcome{}
 		if path, ok := e.publish(spec, part, target, plan.contributions, &attempt); ok {
 			return path, nil
 		}
 		plan.attempts = append(plan.attempts, attempt)
 	}
+	var queue []Upstream
+	if ordered {
+		queue = e.packageQueue(ctx, spec.key.route)
+	}
 	for ctx.Err() == nil {
-		upstream, ok := e.nextUpstream(spec.key.route, plan.failed)
+		upstream, ok := e.nextUpstream(spec.key.route, queue, plan.failed)
 		if !ok {
 			break
 		}
@@ -343,6 +365,9 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 				spec.size = received
 			}
 			if path, ok := e.publish(spec, part, target, contributions, &attempt); ok {
+				if ordered {
+					e.cfg.PackageHistory.Remember(ctx, upstream.Key, "")
+				}
 				return path, nil
 			}
 			outcome = OutcomeNetwork
@@ -408,7 +433,17 @@ func (e *engine) singleStream(
 	contributions map[string]int64,
 	diagnostics ...*AttemptOutcome,
 ) (int64, Outcome) {
-	handle, outcome := e.open(ctx, http.MethodGet, upstream.Base+spec.key.path, nil, diagnostics...)
+	url := upstream.Base + spec.key.path
+	expected := spec.size
+	unregistered := spec.digest == nil && spec.key.route == RoutePackages && e.cfg.PackageHistory != nil
+	if unregistered {
+		expected = e.probeSize(ctx, spec.key, []Upstream{upstream})
+		if expected > e.cfg.MaxUnregisteredBytes {
+			diagnoseAttempt(diagnostics, "size_limit", "response_size", 0, nil)
+			return 0, OutcomeNetwork
+		}
+	}
+	handle, outcome := e.open(ctx, http.MethodGet, url, nil, diagnostics...)
 	if outcome != "" {
 		return 0, outcome
 	}
@@ -418,7 +453,7 @@ func (e *engine) singleStream(
 		diagnoseAttempt(diagnostics, "http_status", "request", response.StatusCode, nil)
 		return 0, OutcomeHTTPStatus
 	}
-	if spec.size > 0 && response.ContentLength >= 0 && response.ContentLength != spec.size {
+	if expected > 0 && response.ContentLength >= 0 && response.ContentLength != expected {
 		diagnoseAttempt(diagnostics, "size_mismatch", "response_size", 0, nil)
 		return 0, OutcomeNetwork
 	}
@@ -429,7 +464,7 @@ func (e *engine) singleStream(
 		return 0, OutcomeNetwork
 	}
 	hasher := sha256.New()
-	limit := spec.size
+	limit := expected
 	if spec.digest == nil && (limit == 0 || limit > e.cfg.MaxUnregisteredBytes) {
 		limit = e.cfg.MaxUnregisteredBytes
 	}
@@ -443,7 +478,7 @@ func (e *engine) singleStream(
 	if outcome != "" {
 		return received, outcome
 	}
-	if spec.size > 0 && received != spec.size {
+	if (expected > 0 && received != expected) || (unregistered && received == 0) {
 		diagnoseAttempt(diagnostics, "size_mismatch", "response_size", 0, nil)
 		return received, OutcomeNetwork
 	}
@@ -452,7 +487,7 @@ func (e *engine) singleStream(
 		return received, OutcomeChecksumMismatch
 	}
 	if spec.size == 0 {
-		// 未登记且 HEAD 没给出大小的文件：以实际收到的字节数作为交付大小。
+		// 未预先计入总量的文件仅在校验通过后计入一次。
 		e.tracker.addTotal(received)
 	}
 	contributions[upstream.Key] += received

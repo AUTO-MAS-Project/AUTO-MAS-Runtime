@@ -588,6 +588,7 @@ func normalizeConfig(cfg Config) (Config, error) {
 		items = append(items, item)
 	}
 	normalized := Config{
+		PackageHistory:       cfg.PackageHistory,
 		StagingDir:           filepath.Clean(cfg.StagingDir),
 		MaxUnregisteredBytes: cfg.MaxUnregisteredBytes,
 		MaxCachedBytes:       cfg.MaxCachedBytes,

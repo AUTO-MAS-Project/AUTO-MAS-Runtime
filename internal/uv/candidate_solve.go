@@ -182,6 +182,8 @@ func (s *CandidateService) Solve(
 		defer cancel()
 		_ = saveEvidence(writeCtx, "query_incomplete", "", "", "")
 	}
+	outcome := "query_incomplete"
+	missing := 0
 	for index, source := range sources {
 		if err := ctx.Err(); err != nil {
 			saveEvidenceOnCancel()
@@ -279,6 +281,9 @@ func (s *CandidateService) Solve(
 			if err := saveEvidence(ctx, "solved", source.Key, source.SimpleURL, lockSHA); err != nil {
 				return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "写入求解尝试证据失败", map[string]any{"operationId": request.OperationID}, err)
 			}
+			if !offline && source.SimpleURL != "" {
+				(mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}).Remember(ctx, source.Key, source.SimpleURL)
+			}
 			return CandidateSolveResult{
 				OperationID:      request.OperationID,
 				Outcome:          "solved",
@@ -296,11 +301,25 @@ func (s *CandidateService) Solve(
 
 		httpStatus := solveHTTPStatus(uvRes)
 		status, incomplete, detail := classifyUVSolveFailure(uvRes, runErr, offline, httpStatus)
+		// 缺版本可能只是同步延迟。暂不把这份输出交给宿主生成冲突或级联移除建议。
+		if status == "unsolvable" && indexDependentConflict(uvRes) {
+			incomplete = true
+			missing++
+		}
 		attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: uvRes.ExitCode, HTTPStatus: httpStatus, QueryIncomplete: incomplete, Status: status, DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: detail})
+		if status == "tool_error" {
+			break
+		}
+		if !incomplete {
+			outcome = "unsolvable"
+			(mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}).Remember(ctx, source.Key, source.SimpleURL)
+			break
+		}
 	}
 
-	outcome := "query_incomplete"
-	if hasCompleteConflict(attempts) {
+	// 只有每个源都基于可见版本给出无解时才采纳首个诊断，网络失败不能证明冲突。
+	if missing > 0 && missing == len(sources) {
+		attempts[0].QueryIncomplete = false
 		outcome = "unsolvable"
 	}
 	if err := saveEvidence(ctx, outcome, "", "", ""); err != nil {
@@ -495,17 +514,8 @@ func solveHTTPStatus(result UVResult) int {
 // classifyUVSolveFailure 执行增补 3 C25 第 4 条的退出码单向语义：
 // 绝不仅凭退出码 1 反推无解；只有明确无解诊断且无网络/制品/元数据故障时才标记 queryIncomplete=false。
 func classifyUVSolveFailure(result UVResult, runErr error, offline bool, httpStatus int) (string, bool, string) {
-	if result.ExitCode == 1 && httpStatus != 0 {
+	if httpStatus != 0 {
 		return "artifact_read_failed", true, fmt.Sprintf("uv index or artifact HTTP %d", httpStatus)
-	}
-	if result.ExitCode == 2 {
-		return "tool_error", true, "uv exited with code 2 (tool error)"
-	}
-	if result.ExitCode != 1 {
-		if runErr != nil {
-			return "tool_error", true, runErr.Error()
-		}
-		return "tool_error", true, fmt.Sprintf("uv exited with unexpected code %d", result.ExitCode)
 	}
 	combined := strings.ToLower(result.Stderr + "\n" + result.Stdout)
 	// 使用具体网络错误短语而非裸词 "timeout"/"tls"/"certificate"，避免将涉及 async-timeout、tlslite 等包名的无解冲突误判为网络故障。
@@ -519,6 +529,12 @@ func classifyUVSolveFailure(result UVResult, runErr error, offline bool, httpSta
 			return "artifact_read_failed", true, "uv metadata/artifact read failed: " + sig
 		}
 	}
+	if result.ExitCode != 1 {
+		if runErr != nil {
+			return "tool_error", true, runErr.Error()
+		}
+		return "tool_error", true, fmt.Sprintf("uv exited with code %d", result.ExitCode)
+	}
 	if offline {
 		return "artifact_read_failed", true, "offline solve missing cached metadata"
 	}
@@ -528,14 +544,19 @@ func classifyUVSolveFailure(result UVResult, runErr error, offline bool, httpSta
 	return "artifact_read_failed", true, "uv exit 1 without deterministic unsatisfiable proof"
 }
 
-// 仅在所有来源均未得到通过校验的锁后汇总。单个来源查询失败不否定其他来源的完整冲突证据。
-func hasCompleteConflict(attempts []SourceAttempt) bool {
-	for _, a := range attempts {
-		if a.Tool == "uv" && !a.QueryIncomplete && a.Status == "unsolvable" {
+// uv 0.12.3 的单区间提示可跨行，包名后的环境标记还可能包含空格。
+var onlyAvailable = regexp.MustCompile(`(?i)\bonly [^ {}]+(\{[^{}]*\}[^ ]*)? is available\b`)
+
+// “all versions of … depend on …” 仅描述当前索引可见的版本，不能证明其他源也无解。
+func indexDependentConflict(result UVResult) bool {
+	diagnostic := strings.Join(strings.Fields(strings.ToLower(result.Stderr+"\n"+result.Stdout)), " ")
+	for _, hint := range []string{"not found", "no version", "no matching distribution", "only the following versions", "only versions", "all versions of ", "no wheels"} {
+		if strings.Contains(diagnostic, hint) {
 			return true
 		}
 	}
-	return false
+	return onlyAvailable.MatchString(diagnostic) ||
+		(strings.Contains(diagnostic, "all of:") && strings.Contains(diagnostic, "depend on one of:"))
 }
 
 func (s *CandidateService) validateOp(ctx context.Context, operationID string, stage protocol.Stage) error {
@@ -610,6 +631,7 @@ func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput
 		}
 		return nil, false, fmt.Errorf("build package index plan: %w", err)
 	}
+	plan = (mirror.PackageHistory{Layout: s.layout, Policy: policy}).Order(ctx, plan)
 	sources := make([]SolverSource, 0, len(plan.Sources()))
 	for _, src := range plan.Sources() {
 		simpleURL := src.BaseURL()

@@ -94,7 +94,7 @@ var diagnosticFieldPolicies = map[string]diagnosticFieldKind{
 
 var knownDiagnosticSources = map[string]struct{}{
 	"cnb": {}, "github": {}, "agentsmirror": {}, "gh-proxy": {}, "cdn-gh-proxy": {},
-	"edgeone-gh-proxy": {}, "astral": {}, "aliyun": {}, "tsinghua": {}, "ustc": {}, "pypi": {},
+	"edgeone-gh-proxy": {}, "astral": {}, "aliyun": {}, "tsinghua": {}, "ustc": {}, "tencent": {}, "huawei": {}, "pypi": {},
 }
 
 // SanitizeDiagnostics 把结构化 details 转成有界、可上传的诊断副本。

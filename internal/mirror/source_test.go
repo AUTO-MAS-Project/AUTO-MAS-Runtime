@@ -228,7 +228,9 @@ func TestDefaultCatalog_ExactSourcesAndOrder(t *testing.T) {
 			}{
 				{key: "aliyun", baseURL: "https://mirrors.aliyun.com/pypi/simple/"},
 				{key: "tsinghua", baseURL: "https://pypi.tuna.tsinghua.edu.cn/simple/"},
+				{key: "tencent", baseURL: "https://mirrors.cloud.tencent.com/pypi/simple/"},
 				{key: "ustc", baseURL: "https://pypi.mirrors.ustc.edu.cn/simple/"},
+				{key: "huawei", baseURL: "https://mirrors.huaweicloud.com/repository/pypi/simple/"},
 				{
 					key:      "pypi",
 					baseURL:  "https://pypi.org/simple/",

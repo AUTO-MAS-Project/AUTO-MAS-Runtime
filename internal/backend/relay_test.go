@@ -87,7 +87,7 @@ func TestBackendSupervise_InjectsRelayAsFirstMirror(t *testing.T) {
 	if infrastructure.RelayBaseURL != "http://127.0.0.1:39170" {
 		t.Fatalf("RelayBaseURL = %q", infrastructure.RelayBaseURL)
 	}
-	if len(infrastructure.PackageIndexSources) == 0 || infrastructure.PackageIndexSources[0] != "https://mirrors.aliyun.com/pypi/simple/" {
+	if len(infrastructure.PackageIndexSources) == 0 || infrastructure.PackageIndexSources[0] != "https://pypi.org/simple/" {
 		t.Fatalf("package index sources = %v, want catalog order after the relay entry", infrastructure.PackageIndexSources)
 	}
 	for _, route := range []relay.Route{relay.RoutePackages, relay.RouteSimple, relay.RoutePython} {
@@ -95,7 +95,7 @@ func TestBackendSupervise_InjectsRelayAsFirstMirror(t *testing.T) {
 			t.Errorf("relay config has no upstreams for %s", route)
 		}
 	}
-	if simple := session.config.Upstreams[relay.RouteSimple]; simple[0].RewriteFrom != "https://mirrors.aliyun.com/pypi/packages/" {
+	if simple := session.config.Upstreams[relay.RouteSimple]; simple[0].RewriteFrom != "https://files.pythonhosted.org/packages/" {
 		t.Errorf("simple upstream rewrite = %+v", simple[0])
 	}
 	if !strings.HasSuffix(session.config.StagingDir, filepath.Join("downloads", "relay")) {
@@ -185,36 +185,27 @@ func TestBackendSupervise_RelayStartFailureUsesPlainLists(t *testing.T) {
 	if got := f.uv.options.Infrastructure.RelayBaseURL; got != "" {
 		t.Fatalf("RelayBaseURL = %q, want empty without a relay", got)
 	}
-	if got := f.uv.options.Infrastructure.PackageIndexSources[0]; got != "https://mirrors.aliyun.com/pypi/simple/" {
+	if got := f.uv.options.Infrastructure.PackageIndexSources[0]; got != "https://pypi.org/simple/" {
 		t.Fatalf("first package index source = %q, want plain catalog order", got)
 	}
 }
 
-// TestBackendSupervise_RankerUpdatesRelayOrder 锁定后台测速完成后中继的 packages / simple 上游被替换成实测顺序，
-// 且监督结束前等待该 goroutine 退出。
-func TestBackendSupervise_RankerUpdatesRelayOrder(t *testing.T) {
+// TestBackendSupervise_UsesHistoryWithoutProbing 确认常驻中继和直连共享记录。
+func TestBackendSupervise_UsesHistoryWithoutProbing(t *testing.T) {
 	f := newBackendFixture(t)
 	f.uv.checkErr = nil
 	f.proc.keepAlive = true
-	updated := make(chan struct{})
-	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39170", updated: updated}
+	(mirror.PackageHistory{Layout: f.layout}).Remember(t.Context(), "tsinghua", "")
+	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}
 	starter, _ := fakeRelayStarter(session, nil)
 	f.relay = starter
 	catalog, err := mirror.DefaultCatalog()
 	if err != nil {
 		t.Fatalf("DefaultCatalog() error = %v", err)
 	}
-	speeds := map[string]int64{"pypi": 9_000_000, "tsinghua": 3_000_000, "aliyun": 100, "ustc": 50}
-	ranker, err := mirror.NewRanker(catalog, mirror.WithRankerProbeFunc(func(_ context.Context, plan mirror.Plan, _ mirror.ProbeTarget, report func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
-		results := make([]mirror.ProbeResult, 0, len(plan.Sources()))
-		for _, source := range plan.Sources() {
-			result := mirror.ProbeResult{Source: source, OK: true, BytesPerSecond: speeds[source.Key()], AcceptRanges: true}
-			if report != nil {
-				report(result)
-			}
-			results = append(results, result)
-		}
-		return results, nil
+	ranker, err := mirror.NewRanker(catalog, mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		t.Error("unexpected background probe")
+		return nil, nil
 	}))
 	if err != nil {
 		t.Fatalf("NewRanker() error = %v", err)
@@ -227,16 +218,17 @@ func TestBackendSupervise_RankerUpdatesRelayOrder(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- f.supervisor().Supervise(ctx, f.request()) }()
 	waitFor(t, f.emitter.running)
-	waitFor(t, updated)
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("Supervise() error = %v, want context.Canceled", err)
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	packages := session.updates[relay.RoutePackages]
-	if len(packages) != 4 || packages[0].Key != "pypi" || packages[1].Key != "tsinghua" {
-		t.Fatalf("ranked packages upstreams = %+v, want pypi first", packages)
+	if got := f.uv.options.Infrastructure.PackageIndexSources[0]; got != "https://pypi.tuna.tsinghua.edu.cn/simple/" {
+		t.Fatalf("first index = %q", got)
+	}
+	if h := session.config.PackageHistory; h == nil || h.Preferred(t.Context()) != "tsinghua" {
+		t.Fatal("missing shared relay history")
 	}
 	if session.closed != 1 {
 		t.Fatalf("relay closes = %d, want 1", session.closed)

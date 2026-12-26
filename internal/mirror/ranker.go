@@ -215,7 +215,7 @@ func (r *Ranker) Plan(ctx context.Context, policy Policy, kind Kind) (Plan, erro
 	if err != nil {
 		return Plan{}, err
 	}
-	if base.Offline() {
+	if base.Offline() || kind == KindPackageIndex {
 		return base, nil
 	}
 	seal := base.Seal()

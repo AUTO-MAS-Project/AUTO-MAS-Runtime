@@ -1,4 +1,4 @@
-package cli
+package filesystem
 
 import (
 	"os"
@@ -7,7 +7,8 @@ import (
 )
 
 // shareMode 为零，其他宿主无法同时打开。安装器另用安装互斥量与安装标记。句柄不可继承。
-func openOperationLock(path string) (*os.File, error) {
+// TryLockFile 非阻塞独占一个固定的锁文件，关闭句柄即解锁。调用方负责校验父目录。
+func TryLockFile(path string) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
