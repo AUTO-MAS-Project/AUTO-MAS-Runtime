@@ -730,7 +730,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				cancelled := newControlCancelled(interrupted.command.CommandID)
 				return errors.Join(interrupted.cause, s.closeControlBeforeCancel(request, stateSnapshot), cancelled)
 			}
-			return errors.Join(interrupted.cause, s.finishControlShutdownInterrupt(ctx, request, stateSnapshot, interrupted.command.CommandID))
+			return errors.Join(interrupted.cause, s.finishControlShutdownInterrupt(ctx, request, stateSnapshot, interrupted.command))
 		}
 		if backendErrorHasCode(err, protocol.CodeOutputWriteFailed) {
 			_, status, _ := stateSnapshot.snapshot()
@@ -765,12 +765,12 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 					cancelled := newControlCancelled(interrupted.command.CommandID)
 					return errors.Join(interrupted.cause, s.closeControlBeforeCancel(request, stateSnapshot), cancelled)
 				}
-				return errors.Join(interrupted.cause, s.finishControlShutdownInterrupt(ctx, request, stateSnapshot, interrupted.command.CommandID))
+				return errors.Join(interrupted.cause, s.finishControlShutdownInterrupt(ctx, request, stateSnapshot, interrupted.command))
 			}
 			if interrupted.command.Command == protocol.ControlCancel {
 				return errors.Join(interrupted.cause, s.finishControlCancel(ctx, request, stateSnapshot, interrupted.attempt, interrupted.command.CommandID))
 			}
-			return errors.Join(interrupted.cause, s.finishControlShutdown(ctx, request, interrupted.attempt, stateSnapshot, interrupted.command.CommandID))
+			return errors.Join(interrupted.cause, s.finishControlShutdown(ctx, request, interrupted.attempt, stateSnapshot, interrupted.command))
 		}
 		if handled, resolved := s.resolveStartAttemptError(ctx, request, stateSnapshot, err, false, nil, results); handled {
 			return resolved
@@ -790,8 +790,8 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 			}
 		}
 		if fault := attempt.gate.Fault(); fault != nil {
-			if commandID, ok := shutdownLatchedBehindOutputFault(request.Control, fault); ok {
-				return errors.Join(fault, s.finishControlShutdown(ctx, request, attempt, stateSnapshot, commandID))
+			if command, ok := shutdownLatchedBehindOutputFault(request.Control, fault); ok {
+				return errors.Join(fault, s.finishControlShutdown(ctx, request, attempt, stateSnapshot, command))
 			}
 			cleanup := s.cleanupProcess(context.WithoutCancel(ctx), attempt.process, attempt.tx, attempt.logger)
 			return s.emitControlFailure(request, stateSnapshot, cleanup.failure(fault))
@@ -804,7 +804,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 		if ctx.Err() != nil {
 			if command, ok := terminalCommand(request.Control); ok {
 				if command.Command == protocol.ControlShutdown {
-					return s.finishControlShutdown(ctx, request, attempt, stateSnapshot, command.CommandID)
+					return s.finishControlShutdown(ctx, request, attempt, stateSnapshot, command)
 				}
 				return s.finishControlCancel(ctx, request, stateSnapshot, attempt, command.CommandID)
 			}
@@ -813,8 +813,8 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 		select {
 		case <-attempt.gate.Faulted():
 			fault := attempt.gate.Fault()
-			if commandID, ok := shutdownLatchedBehindOutputFault(request.Control, fault); ok {
-				return errors.Join(fault, s.finishControlShutdown(ctx, request, attempt, stateSnapshot, commandID))
+			if command, ok := shutdownLatchedBehindOutputFault(request.Control, fault); ok {
+				return errors.Join(fault, s.finishControlShutdown(ctx, request, attempt, stateSnapshot, command))
 			}
 			cleanup := s.cleanupProcess(context.WithoutCancel(ctx), attempt.process, attempt.tx, attempt.logger)
 			return s.emitControlFailure(request, stateSnapshot, cleanup.failure(fault))
@@ -830,7 +830,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 			}
 			if command, ok := terminalCommand(request.Control); ok {
 				if command.Command == protocol.ControlShutdown {
-					return s.finishControlShutdown(ctx, request, attempt, stateSnapshot, command.CommandID)
+					return s.finishControlShutdown(ctx, request, attempt, stateSnapshot, command)
 				}
 				return s.finishControlCancel(ctx, request, stateSnapshot, attempt, command.CommandID)
 			}
@@ -854,7 +854,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				if command.Command == protocol.ControlCancel {
 					return s.finishControlCancel(ctx, request, stateSnapshot, attempt, command.CommandID)
 				}
-				return s.finishControlShutdown(ctx, request, attempt, stateSnapshot, command.CommandID)
+				return s.finishControlShutdown(ctx, request, attempt, stateSnapshot, command)
 			}
 			cleanup := s.cleanupProcess(context.WithoutCancel(ctx), attempt.process, attempt.tx, attempt.logger)
 			gateFault := attempt.gate.Fault()
@@ -878,7 +878,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 				if command.Command == protocol.ControlCancel {
 					return s.finishControlCancel(ctx, request, stateSnapshot, nil, command.CommandID)
 				}
-				return s.finishControlShutdown(ctx, request, nil, stateSnapshot, command.CommandID)
+				return s.finishControlShutdown(ctx, request, nil, stateSnapshot, command)
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return s.finishControlCancel(ctx, request, stateSnapshot, nil, "")
@@ -907,7 +907,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 					if interrupted.command.Command == protocol.ControlCancel {
 						return s.finishControlCancel(ctx, request, stateSnapshot, nil, interrupted.command.CommandID)
 					}
-					return s.finishControlShutdown(ctx, request, nil, stateSnapshot, interrupted.command.CommandID)
+					return s.finishControlShutdown(ctx, request, nil, stateSnapshot, interrupted.command)
 				}
 				if backendErrorHasCode(err, protocol.CodeOutputWriteFailed) {
 					return s.emitControlFailure(request, stateSnapshot, err)
@@ -933,12 +933,12 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 							cancelled := newControlCancelled(interrupted.command.CommandID)
 							return errors.Join(interrupted.cause, s.closeControlBeforeCancel(request, stateSnapshot), cancelled)
 						}
-						return errors.Join(interrupted.cause, s.finishControlShutdownInterrupt(ctx, request, stateSnapshot, interrupted.command.CommandID))
+						return errors.Join(interrupted.cause, s.finishControlShutdownInterrupt(ctx, request, stateSnapshot, interrupted.command))
 					}
 					if interrupted.command.Command == protocol.ControlCancel {
 						return s.finishControlCancel(ctx, request, stateSnapshot, nil, interrupted.command.CommandID)
 					}
-					return s.finishControlShutdown(ctx, request, nil, stateSnapshot, interrupted.command.CommandID)
+					return s.finishControlShutdown(ctx, request, nil, stateSnapshot, interrupted.command)
 				}
 				if backendErrorHasCode(err, protocol.CodeOutputWriteFailed) {
 					return s.emitControlFailure(request, stateSnapshot, err)
@@ -963,12 +963,12 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 							cancelled := newControlCancelled(interrupted.command.CommandID)
 							return errors.Join(interrupted.cause, s.closeControlBeforeCancel(request, stateSnapshot), cancelled)
 						}
-						return errors.Join(interrupted.cause, s.finishControlShutdownInterrupt(ctx, request, stateSnapshot, interrupted.command.CommandID))
+						return errors.Join(interrupted.cause, s.finishControlShutdownInterrupt(ctx, request, stateSnapshot, interrupted.command))
 					}
 					if interrupted.command.Command == protocol.ControlCancel {
 						return errors.Join(interrupted.cause, s.finishControlCancel(ctx, request, stateSnapshot, interrupted.attempt, interrupted.command.CommandID))
 					}
-					return errors.Join(interrupted.cause, s.finishControlShutdown(ctx, request, interrupted.attempt, stateSnapshot, interrupted.command.CommandID))
+					return errors.Join(interrupted.cause, s.finishControlShutdown(ctx, request, interrupted.attempt, stateSnapshot, interrupted.command))
 				}
 				if handled, resolved := s.resolveStartAttemptError(ctx, request, stateSnapshot, err, true, restartFacts, results); handled {
 					return resolved
@@ -1012,8 +1012,8 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 						err = s.emitState(request.Emitter, protocol.StageBackendRun, protocol.StateRunning, "无法确认自动业务是否已放行", protocol.WithControlCommandID(details, result.command.CommandID))
 					}
 					if err != nil {
-						if commandID, ok := shutdownLatchedBehindOutputFault(request.Control, err); ok {
-							return errors.Join(err, s.finishControlShutdown(ctx, request, attempt, stateSnapshot, commandID))
+						if command, ok := shutdownLatchedBehindOutputFault(request.Control, err); ok {
+							return errors.Join(err, s.finishControlShutdown(ctx, request, attempt, stateSnapshot, command))
 						}
 						cleanup := s.cleanupProcess(context.WithoutCancel(ctx), attempt.process, attempt.tx, attempt.logger)
 						return s.emitControlFailure(request, stateSnapshot, cleanup.failure(err))
@@ -1048,7 +1048,7 @@ func (s *ManagedSupervisor) superviseControlled(ctx context.Context, request Req
 					failure := newError(protocol.CodeInternalError, protocol.StageBackendRun, "stdin 控制通道读取失败", nil, infraErr)
 					return s.emitControlFailure(request, stateSnapshot, cleanup.failure(failure))
 				}
-				return s.finishControlShutdown(ctx, request, attempt, stateSnapshot, result.command.CommandID)
+				return s.finishControlShutdown(ctx, request, attempt, stateSnapshot, result.command)
 			}
 		}
 	}
@@ -1239,23 +1239,23 @@ func (s *ManagedSupervisor) finishLatchedControl(ctx context.Context, request Re
 			cancelled := newControlCancelled(command.CommandID)
 			return true, errors.Join(s.closeControlBeforeCancel(request, snapshot), cancelled)
 		}
-		return true, s.finishControlShutdownInterrupt(ctx, request, snapshot, command.CommandID)
+		return true, s.finishControlShutdownInterrupt(ctx, request, snapshot, command)
 	}
 	if command.Command == protocol.ControlCancel {
 		return true, s.finishControlCancel(ctx, request, snapshot, attempt, command.CommandID)
 	}
-	return true, s.finishControlShutdown(ctx, request, attempt, snapshot, command.CommandID)
+	return true, s.finishControlShutdown(ctx, request, attempt, snapshot, command)
 }
 
-func (s *ManagedSupervisor) finishControlShutdownInterrupt(ctx context.Context, request Request, snapshot *controlState, commandID string) error {
+func (s *ManagedSupervisor) finishControlShutdownInterrupt(ctx context.Context, request Request, snapshot *controlState, command protocol.ControlCommand) error {
 	if snapshot == nil {
-		return s.closeControlBeforeShutdown(request, snapshot, commandID)
+		return s.closeControlBeforeShutdown(request, snapshot, command.CommandID)
 	}
 	_, status, _ := snapshot.snapshot()
 	if status == protocol.StateReadyToStart {
-		return s.closeControlBeforeShutdown(request, snapshot, commandID)
+		return s.closeControlBeforeShutdown(request, snapshot, command.CommandID)
 	}
-	return s.finishControlShutdown(ctx, request, nil, snapshot, commandID)
+	return s.finishControlShutdown(ctx, request, nil, snapshot, command)
 }
 
 func (s *ManagedSupervisor) resolveStartAttemptError(ctx context.Context, request Request, snapshot *controlState, err error, restarting bool, restartFacts map[string]any, results <-chan controlResult) (bool, error) {
@@ -2061,21 +2061,25 @@ func (s *ManagedSupervisor) finishControlCancel(ctx context.Context, request Req
 // shutdownLatchedBehindOutputFault 判断 gate 故障是否只是宿主管道失效、而关闭已在路上：
 // 宿主崩溃时 stdout 与 stdin 一起失效，后端若恰好在输出日志，gate 会先于 EOF 观察到写失败；
 // 此时按增补 1 C13 结论第 4 条仍应优雅关闭，而不是把后端硬杀。
-func shutdownLatchedBehindOutputFault(receiver ControlReceiver, fault error) (string, bool) {
+func shutdownLatchedBehindOutputFault(receiver ControlReceiver, fault error) (protocol.ControlCommand, bool) {
 	if !backendErrorHasCode(fault, protocol.CodeOutputWriteFailed) {
-		return "", false
+		return protocol.ControlCommand{}, false
 	}
 	command, ok := terminalCommand(receiver)
 	if !ok || command.Command != protocol.ControlShutdown {
-		return "", false
+		return protocol.ControlCommand{}, false
 	}
-	return command.CommandID, true
+	return command, true
 }
 
 // finishControlShutdown 执行显式或隐式 shutdown 的优雅关闭。按增补 1 C13 结论第 4 条，
 // 进入关闭之后协议输出失败只记录、不中断：HTTP close、等待退出、Job 兜底与资源收口照常执行，
 // 首个输出错误最后才交给 CLI 映射为 OUTPUT_WRITE_FAILED；宿主崩溃时后端因此仍能优雅收尾。
-func (s *ManagedSupervisor) finishControlShutdown(ctx context.Context, request Request, attempt *controlAttempt, snapshot *controlState, commandID string) error {
+func (s *ManagedSupervisor) finishControlShutdown(ctx context.Context, request Request, attempt *controlAttempt, snapshot *controlState, command protocol.ControlCommand) error {
+	commandID := command.CommandID
+	if command.ShutdownTimeoutSeconds > 0 {
+		request.ShutdownTimeout = time.Duration(command.ShutdownTimeoutSeconds) * time.Second
+	}
 	details := map[string]any{}
 	if commandID != "" {
 		details["controlCommandId"] = commandID

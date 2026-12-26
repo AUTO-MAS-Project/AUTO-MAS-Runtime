@@ -266,6 +266,8 @@ child.stderr.on('data', (chunk) => {
 Python。** 各命令的完整语义、回显规则和无效命令的处理方式见
 [架构设计](doc/架构设计.md)。
 
+若 `hello.capabilities` 包含 `stdin.shutdown.timeout`，可在显式 `shutdown` 中附加整数 `shutdownTimeoutSeconds`（1～120），覆盖本次优雅关闭时限。省略时沿用启动参数。宿主等待监督进程退出时，还需为进程树清理、失败后的再次清理和后端事务移除各预留 30 秒，并留出接收终态的时间。
+
 ## 输出与退出码
 
 ### 人类可读输出

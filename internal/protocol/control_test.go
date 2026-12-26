@@ -15,6 +15,35 @@ import (
 	"time"
 )
 
+func TestControl_ShutdownTimeout(t *testing.T) {
+	for _, test := range []struct {
+		name, command, value string
+		want                 int
+	}{
+		{"min", "shutdown", "1", 1},
+		{"max", "shutdown", "120", 120},
+		{"null", "shutdown", "null", 0},
+		{"zero", "shutdown", "0", 0},
+		{"negative", "shutdown", "-1", 0},
+		{"over", "shutdown", "121", 0},
+		{"decimal", "shutdown", "1.5", 0},
+		{"string", "shutdown", "\"30\"", 0},
+		{"other", "status", "1", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			line := fmt.Sprintf(`{"protocol":1,"command":"%s","commandId":"01ARZ3NDEKTSV4RRFFQ69G5FAV","shutdownTimeoutSeconds":%s}`, test.command, test.value)
+			got, invalid := parseControlCommand([]byte(line))
+			if test.want == 0 {
+				if invalid["field"] != "shutdownTimeoutSeconds" || invalid["reason"] != "invalid_field" {
+					t.Fatalf("invalid = %v, want invalid_field for shutdownTimeoutSeconds", invalid)
+				}
+			} else if invalid != nil || got.ShutdownTimeoutSeconds != test.want {
+				t.Fatalf("got %v, %v, want timeout %d", got, invalid, test.want)
+			}
+		})
+	}
+}
+
 type controlContractHandler struct {
 	disposition ControlDisposition
 	prepareErr  error

@@ -954,9 +954,11 @@ func TestBackend_ShutdownTimeoutBudgetComesFromRequest(t *testing.T) {
 	tests := []struct {
 		name        string
 		timeout     time.Duration
+		override    int
 		exitOnClose bool
 		wantForced  bool
 	}{
+		{name: "command overrides request", timeout: 30 * time.Second, override: 120, exitOnClose: true},
 		{name: "budget outlasts backend exit", timeout: 30 * time.Second, exitOnClose: true},
 		{name: "budget expires before backend exit", timeout: 10 * time.Millisecond, wantForced: true},
 	}
@@ -978,8 +980,9 @@ func TestBackend_ShutdownTimeoutBudgetComesFromRequest(t *testing.T) {
 			}()
 			waitFor(t, f.emitter.running)
 			if err := mailbox.Submit(context.Background(), protocol.ControlCommand{
-				Command:   protocol.ControlShutdown,
-				CommandID: "shutdown-budget",
+				Command:                protocol.ControlShutdown,
+				CommandID:              "shutdown-budget",
+				ShutdownTimeoutSeconds: test.override,
 			}); err != nil {
 				t.Fatalf("Submit(shutdown) error = %v", err)
 			}
@@ -989,6 +992,9 @@ func TestBackend_ShutdownTimeoutBudgetComesFromRequest(t *testing.T) {
 			budget, calls := closer.observed()
 			if calls != 1 {
 				t.Fatalf("close calls = %d, want 1", calls)
+			}
+			if test.override > 0 {
+				test.timeout = time.Duration(test.override) * time.Second
 			}
 			// 预算按真实时钟从 WithTimeout 起算，观测值必然略小于配置值。
 			if budget <= 0 || budget > test.timeout {
@@ -1831,7 +1837,7 @@ func TestBackend_ShutdownSkipsCloseWhenBackendAlreadyExited(t *testing.T) {
 			request := f.request()
 			request.Port = 36163
 
-			if err := s.finishControlShutdown(t.Context(), request, attempt, snapshot, "01ARZ3NDEKTSV4RRFFQ69G5FAV"); err != nil {
+			if err := s.finishControlShutdown(t.Context(), request, attempt, snapshot, protocol.ControlCommand{Command: protocol.ControlShutdown, CommandID: "01ARZ3NDEKTSV4RRFFQ69G5FAV"}); err != nil {
 				t.Fatalf("finishControlShutdown() error = %v, want nil", err)
 			}
 			if got := closer.observedCalls(); got != test.wantCalls {

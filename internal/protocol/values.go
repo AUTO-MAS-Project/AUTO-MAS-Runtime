@@ -169,10 +169,11 @@ const (
 	// 接受、却一直没有公告的两条 stdin 控制命令。README 与架构文档都规定
 	// 「实际可用命令以 hello.capabilities 为准」，不公告等于让守规矩的调用方
 	// 永远不发 shutdown，优雅关闭退化成 Job 强杀。
-	CapabilityStdinShutdown    Capability = "stdin.shutdown"
-	CapabilityStdinStatus      Capability = "stdin.status"
-	CapabilityStdinActivate    Capability = "stdin.activate"
-	CapabilityCandidateSolveV1 Capability = "candidate.solve.v1"
+	CapabilityStdinShutdown        Capability = "stdin.shutdown"
+	CapabilityStdinShutdownTimeout Capability = "stdin.shutdown.timeout"
+	CapabilityStdinStatus          Capability = "stdin.status"
+	CapabilityStdinActivate        Capability = "stdin.activate"
+	CapabilityCandidateSolveV1     Capability = "candidate.solve.v1"
 )
 
 var knownCapabilities = []Capability{
@@ -180,6 +181,7 @@ var knownCapabilities = []Capability{
 	CapabilityStateV1,
 	CapabilityLogStream,
 	CapabilityStdinShutdown,
+	CapabilityStdinShutdownTimeout,
 	CapabilityStdinStatus,
 	CapabilityStdinActivate,
 	CapabilityStartupResources,
