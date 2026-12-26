@@ -181,7 +181,7 @@ func (r *Recovery) Recover(
 		}
 	}
 
-	paths, err := r.recoveryPaths(transaction.state.OperationID)
+	paths, err := deriveRecoveryPaths(r.layout, transaction.state.OperationID)
 	if err != nil {
 		return RecoveryResult{}, recoveryInternalError(err)
 	}
@@ -273,17 +273,64 @@ type recoveryPaths struct {
 	previous   string
 }
 
-func (r *Recovery) recoveryPaths(operationID string) (recoveryPaths, error) {
-	update, updateErr := r.layout.RepoUpdateDir(operationID)
-	previous, previousErr := r.layout.RepoPreviousDir(operationID)
+func deriveRecoveryPaths(layout *config.Layout, operationID string) (recoveryPaths, error) {
+	update, updateErr := layout.RepoUpdateDir(operationID)
+	previous, previousErr := layout.RepoPreviousDir(operationID)
 	if err := errors.Join(updateErr, previousErr); err != nil {
 		return recoveryPaths{}, fmt.Errorf("derive recovery paths: %w", err)
 	}
 	return recoveryPaths{
-		repository: r.layout.RepoDir(),
+		repository: layout.RepoDir(),
 		update:     update,
 		previous:   previous,
 	}, nil
+}
+
+// CloneRecoveryStore 只提供判断旧克隆事务归属所需的读取能力。
+type CloneRecoveryStore interface {
+	ReadTransaction(context.Context, state.TransactionKind) (state.TransactionSnapshot, error)
+}
+
+// CanReleaseInterruptedClone 判断旧同步是否只留下了孤立的克隆记录。
+// 调用方必须持有 mutation 租约、确认旧进程已退出，并在通过后按原快照删除记录。
+// 此检查不执行常规工作区恢复，不删除或换入任何目录。
+func CanReleaseInterruptedClone(
+	ctx context.Context, layout *config.Layout, tx state.TransactionState,
+	store CloneRecoveryStore, current state.EnvironmentState,
+	check func(context.Context) (CheckResult, error),
+) (bool, error) {
+	if ctx == nil || layout == nil || nilDependency(store) || check == nil {
+		return false, recoveryInternalError(errInvalidRecoveryRequest)
+	}
+	if tx.Command != "workspace sync" || tx.Stage != protocol.StageWorkspaceClone ||
+		state.ValidateTransaction(state.TransactionMutation, tx) != nil || current.Status != protocol.StateReadyToStart {
+		return false, nil
+	}
+	// 旧版先写 mutation 再写 update，收尾时顺序相反。有 update 时仍归常规恢复流程处理。
+	if _, err := store.ReadTransaction(ctx, state.TransactionUpdate); err == nil {
+		return false, nil
+	} else if !errors.Is(err, state.ErrNotFound) {
+		return false, mapStateWriteError(tx.Stage, err)
+	}
+	paths, err := deriveRecoveryPaths(layout, tx.OperationID)
+	if err != nil {
+		return false, mapStateWriteError(tx.Stage, err)
+	}
+	for _, path := range []string{paths.update, paths.previous} {
+		entry, err := filesystem.InspectManagedDirectory(ctx, layout, path)
+		if err != nil {
+			return false, mapStateWriteError(tx.Stage, err)
+		}
+		if entry.Exists {
+			return false, nil
+		}
+	}
+	active, err := check(ctx)
+	if err != nil {
+		return false, err
+	}
+	baseline := current.LastSuccessful
+	return active.Healthy && active.Version == baseline.Version && active.Commit == baseline.Commit, nil
 }
 
 type recoveryPathKind uint8

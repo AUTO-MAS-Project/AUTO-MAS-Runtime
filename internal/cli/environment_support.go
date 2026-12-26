@@ -78,14 +78,23 @@ func removeM5Transaction(
 	return nil
 }
 
-// recoverM5Transaction 在取得 mutation 租约后处理上次进程留下的单槽事务。
-// 只有 PID 已退出且 Mutex 已确认空闲时才允许恢复；危险阶段必须先把稳定状态
-// 失效为 environment_broken，再条件删除事务。M4 workspace 现场保留给其专用恢复器。
-func recoverM5Transaction(ctx context.Context, store environmentStateStore, layout *config.Layout) error {
-	return recoverPreparationTransaction(ctx, store, layout, false)
+// 普通修复不接管工作区事务。bootstrap 后续会恢复工作区，ensure 只能释放孤立的克隆记录。
+type recoveryMode struct {
+	bootstrap       bool
+	ensureWorkspace workspaceFactory
 }
 
-func recoverPreparationTransaction(ctx context.Context, store environmentStateStore, layout *config.Layout, workspaceFollows bool) error {
+// recoverM5Transaction 在取得 mutation 租约后处理上次进程留下的单槽事务。
+// 只有 PID 已退出且 Mutex 已确认空闲时才允许恢复；危险阶段必须先把稳定状态
+// 失效为 environment_broken，再条件删除事务。默认保留 workspace 现场。
+func recoverM5Transaction(ctx context.Context, store environmentStateStore, layout *config.Layout) error {
+	return recoverPreparationTransaction(ctx, store, layout, recoveryMode{})
+}
+
+func recoverPreparationTransaction(
+	ctx context.Context, store environmentStateStore, layout *config.Layout,
+	mode recoveryMode,
+) error {
 	if store == nil || layout == nil {
 		return stateStoreError(protocol.StageWorkspaceCleanup, errors.New("m5 state store is unavailable"))
 	}
@@ -109,21 +118,33 @@ func recoverPreparationTransaction(ctx context.Context, store environmentStateSt
 	}
 	switch inspection.Activity {
 	case state.ActivityStale:
-		cleanupContext, cancelCleanup := m5TransactionCleanupContext(ctx)
-		defer cancelCleanup()
 		owned, invalidatesEnvironment := classifyStaleM5Stage(transaction.Stage)
-		// 只有同一 mutation 租约内还会执行 workspace 恢复的 bootstrap 才能让出此记录。
-		// update.json 始终保留，目录的分类与恢复继续由 gitrepo 负责。
-		if workspaceFollows && transaction.Command == "workspace sync" {
-			switch transaction.Stage {
-			case protocol.StageWorkspaceCheck, protocol.StageWorkspaceClone, protocol.StageWorkspaceVerify,
-				protocol.StageWorkspaceSwap, protocol.StageWorkspaceCleanup:
-				owned = true
+		if !owned && transaction.Command == "workspace sync" {
+			// bootstrap 在同一租约内继续恢复工作区；ensure 必须先证明仅剩孤立记录。
+			owned = mode.bootstrap
+			if mode.ensureWorkspace != nil {
+				current, err := readEnvironmentOrUninitialized(ctx, store)
+				if err != nil {
+					return err
+				}
+				workspace, err := mode.ensureWorkspace(layout)
+				if err != nil {
+					return err
+				}
+				owned, err = gitrepo.CanReleaseInterruptedClone(ctx, layout, transaction, store, current, workspace.Check)
+				if err != nil {
+					return err
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 		}
 		if !owned {
 			return staleM5TransactionOwnershipError(transaction)
 		}
+		cleanupContext, cancelCleanup := m5TransactionCleanupContext(ctx)
+		defer cancelCleanup()
 		if invalidatesEnvironment {
 			if err := persistStaleM5BrokenState(cleanupContext, store, layout, transaction); err != nil {
 				return err

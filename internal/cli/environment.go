@@ -114,7 +114,8 @@ func environmentEnsureCommand(deps *deps) *cobra.Command {
 							returnErr = errors.Join(returnErr, mutationCloseError(closeErr))
 						}
 					}()
-					if err := recoverM5Transaction(ctx, store, deps.global.layout); err != nil {
+					mode := recoveryMode{ensureWorkspace: deps.options.workspaceFactory}
+					if err := recoverPreparationTransaction(ctx, store, deps.global.layout, mode); err != nil {
 						return sessionSuccess{}, err
 					}
 					initial, err := readEnvironmentOrUninitialized(ctx, store)
