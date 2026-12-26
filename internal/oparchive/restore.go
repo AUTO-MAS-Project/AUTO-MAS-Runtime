@@ -1,6 +1,7 @@
 package oparchive
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
@@ -49,7 +50,12 @@ func Restore(ctx context.Context, layout *config.Layout, root, id string, r Reco
 			}
 		}
 	}()
-	if _, _, err := inspect(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, staged); err != nil {
+	if _, _, err := checkArchive(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, func(z *zip.Reader) error {
+		if err := checkRestoreSpace(ctx, root, z); err != nil {
+			return err
+		}
+		return visit(z, staged)
+	}); err != nil {
 		return err
 	}
 	return workspace.install(ctx, staged, os.Rename)

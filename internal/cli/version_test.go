@@ -44,13 +44,15 @@ func TestVersionCommand_NDJSONDetails(t *testing.T) {
 	events := parseNDJSON(t, result.stdout)
 	caps, _ := events[0].object["capabilities"].([]any)
 	foundCandidateCap := false
-	foundOperationCap, foundLifecycleCap := false, false
+	foundOperationCap, foundLifecycleCap, foundRotationCap := false, false, false
 	for _, item := range caps {
 		switch item {
 		case string(protocol.CapabilityCandidateSolveV1):
 			foundCandidateCap = true
 		case string(protocol.CapabilityOperationHandoff):
 			foundOperationCap = true
+		case string(protocol.CapabilityPruneBackups):
+			foundRotationCap = true
 		case string(protocol.CapabilityOperationLifecycle):
 			foundLifecycleCap = true
 		}
@@ -58,6 +60,9 @@ func TestVersionCommand_NDJSONDetails(t *testing.T) {
 	wantCandidate := runtime.GOOS == "windows" || runtime.GOOS == "linux"
 	if foundCandidateCap != wantCandidate {
 		t.Errorf("hello capabilities = %v, want %s present = %v", caps, protocol.CapabilityCandidateSolveV1, wantCandidate)
+	}
+	if foundRotationCap != wantCandidate {
+		t.Errorf("unexpected operation rotation capability: %v", caps)
 	}
 	if foundLifecycleCap != wantCandidate {
 		t.Errorf("unexpected operation lifecycle capability: %v", caps)

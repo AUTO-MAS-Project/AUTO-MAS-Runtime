@@ -346,13 +346,27 @@ func checkRecord(id string, r Record) error {
 }
 
 func Verify(root, id string, r Record) error {
+	return verify(root, id, r, func(z *zip.Reader) error { return visit(z, "") })
+}
+
+// VerifyRecovery 在旧环境移动之前核验同批归档和解压所需空间。
+func VerifyRecovery(ctx context.Context, root, id string, r Record) error {
+	return verify(root, id, r, func(z *zip.Reader) error {
+		if err := checkRestoreSpace(ctx, root, z); err != nil {
+			return err
+		}
+		return visit(z, "")
+	})
+}
+
+func verify(root, id string, r Record, check func(*zip.Reader) error) error {
 	if _, err := archiveDir(root, id, false); err != nil {
 		return err
 	}
 	if err := checkRecord(id, r); err != nil {
 		return err
 	}
-	_, _, err := inspect(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, "")
+	_, _, err := checkArchive(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, check)
 	return err
 }
 
@@ -371,7 +385,12 @@ func VerifyAtStop(ctx context.Context, root, id string, r Record) error {
 	}
 	// 停稳备份由本进程写出并记录 SHA-256，复用的在线备份已经逐项读过。
 	// 复核相同字节、目录结构与三目录水位即可，无需再次解压到空设备。
-	_, watermark, err := checkArchive(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, validateEntries)
+	_, watermark, err := checkArchive(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, func(z *zip.Reader) error {
+		if err := validateEntries(z); err != nil {
+			return err
+		}
+		return checkRestoreSpace(ctx, root, z)
+	})
 	if err != nil {
 		return err
 	}
@@ -428,6 +447,9 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 			}
 		}
 		result.VerifiedAtStop = "rebacked_up"
+	}
+	if err := checkBackupSpace(ctx, root); err != nil {
+		return Record{}, err
 	}
 	tmp, err := os.CreateTemp(dir, ".operation-*.zip")
 	if err != nil {

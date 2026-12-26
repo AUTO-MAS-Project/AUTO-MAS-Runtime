@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,7 +23,7 @@ func retainCurrent(ctx context.Context, l *config.Layout, root string, m manifes
 	result["recoveryResult"] = "retained_current"
 	result["dataRestored"] = false
 	// 生命周期模式的停稳摘要描述拆卸后的数据，不能用来决定是否恢复原归档。
-	err := oparchive.Verify(root, id, m.Backup)
+	err := oparchive.VerifyRecovery(ctx, root, id, m.Backup)
 	if err != nil {
 		return nil, fail("RESTORE_FAILED", true, err)
 	}
@@ -108,6 +109,7 @@ func historicalBackup(ctx context.Context, l *config.Layout, root string, m mani
 	if best.BackupID == "" || m.RestoreBackupID != best.BackupID || m.RestoreBackupSHA256 != best.ArchiveSHA256 {
 		return nil, fail("BACKUP_INVALID", false, errors.New("backup unavailable or changed"))
 	}
+	maps.Copy(result, rotateBackups(ctx, l, root, m))
 	if err := oparchive.Restore(ctx, l, root, best.BackupID, best, a); err != nil {
 		var pending *oparchive.CleanupPending
 		if !errors.As(err, &pending) {
