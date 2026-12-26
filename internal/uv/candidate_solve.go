@@ -544,8 +544,8 @@ func classifyUVSolveFailure(result UVResult, runErr error, offline bool, httpSta
 	return "artifact_read_failed", true, "uv exit 1 without deterministic unsatisfiable proof"
 }
 
-// uv 0.12.3 的单区间提示（only pkg<=1.0 is available）可以跨行。
-var onlyAvailable = regexp.MustCompile(`(?i)\bonly\s+\S+\s+is\s+available\b`)
+// uv 0.12.3 的单区间提示可跨行，包名后的环境标记还可能包含空格。
+var onlyAvailable = regexp.MustCompile(`(?i)\bonly [^ {}]+(\{[^{}]*\}[^ ]*)? is available\b`)
 
 // “all versions of … depend on …” 仅描述当前索引可见的版本，不能证明其他源也无解。
 func indexDependentConflict(result UVResult) bool {
@@ -555,7 +555,8 @@ func indexDependentConflict(result UVResult) bool {
 			return true
 		}
 	}
-	return onlyAvailable.MatchString(diagnostic)
+	return onlyAvailable.MatchString(diagnostic) ||
+		(strings.Contains(diagnostic, "all of:") && strings.Contains(diagnostic, "depend on one of:"))
 }
 
 func (s *CandidateService) validateOp(ctx context.Context, operationID string, stage protocol.Stage) error {
