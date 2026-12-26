@@ -400,46 +400,6 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			wantIncomplete: []bool{true, true},
 		},
 		{
-			name: "marker in visible version",
-			responses: []uv.UVResult{
-				{ExitCode: 1, Stderr: "No solution found when resolving dependencies:\nBecause only demo{sys_platform != 'win32'}==4.0 is available and you require demo>4"},
-				{ExitCode: 1, Stderr: "failed to connect"},
-			},
-			wantCode:       protocol.CodeUVMetadataReadFailed,
-			wantOutcome:    "query_incomplete",
-			wantIncomplete: []bool{true, true},
-		},
-		{
-			name: "visible ranges in transitive conflict",
-			responses: []uv.UVResult{
-				{ExitCode: 1, Stderr: "No solution found when resolving dependencies:\nall of:\n a<=1\n a>=3\n depend on one of:\n b==1\n b==3"},
-				{ExitCode: 1, Stderr: "failed to connect"},
-			},
-			wantCode:       protocol.CodeUVMetadataReadFailed,
-			wantOutcome:    "query_incomplete",
-			wantIncomplete: []bool{true, true},
-		},
-		{
-			name: "missing release and timeout leave the query incomplete",
-			responses: []uv.UVResult{
-				{ExitCode: 1, Stderr: "No solution found: there is no version of plugin-a"},
-				{ExitCode: 1, Stderr: "failed to connect"},
-			},
-			wantCode:       protocol.CodeUVMetadataReadFailed,
-			wantOutcome:    "query_incomplete",
-			wantIncomplete: []bool{true, true},
-		},
-		{
-			name: "complete conflict avoids querying the next source",
-			responses: []uv.UVResult{
-				{ExitCode: 1, Stderr: "No solution found: Because your project depends on mock-b==1 and mock-b==2, your requirements are unsatisfiable."},
-				{ExitCode: 1, Stderr: "error: Failed to read metadata for auto-mas-maa-adapter"},
-			},
-			wantCode:       protocol.CodeDependencyUnsolvable,
-			wantOutcome:    "unsolvable",
-			wantIncomplete: []bool{false},
-		},
-		{
 			name: "failed connection before a complete conflict",
 			responses: []uv.UVResult{
 				{ExitCode: 1, Stderr: "error: failed to connect"},

@@ -120,10 +120,13 @@ func (e *engine) fetch(ctx context.Context, route Route, path string) (string, e
 	defer e.releaseSlot()
 	spec := e.describe(route, path)
 	if spec.digest == nil && (route != RoutePackages || e.cfg.PackageHistory == nil) {
-		e.probeSize(ctx, &spec)
-	}
-	if spec.digest == nil && spec.size > e.cfg.MaxUnregisteredBytes {
-		return "", errAllSourcesFailed
+		spec.size = e.probeSize(ctx, spec.key, e.snapshotUpstreams(route))
+		if spec.size > e.cfg.MaxUnregisteredBytes {
+			return "", errAllSourcesFailed
+		}
+		if spec.size > 0 {
+			e.tracker.addTotal(spec.size)
+		}
 	}
 	return e.download(ctx, spec)
 }
@@ -190,45 +193,27 @@ func displayName(path string) string {
 	return last
 }
 
-// probePackageSize 仅探测当前源，不用其他镜像的长度判断此源。HEAD 不可用时仍可尝试 GET。
-func (e *engine) probePackageSize(ctx context.Context, url string) int64 {
-	handle, outcome := e.open(ctx, http.MethodHead, url, nil)
-	if outcome != "" {
-		return 0
-	}
-	defer handle.close()
-	if handle.response.StatusCode == http.StatusOK && handle.response.ContentLength > 0 {
-		return handle.response.ContentLength
+// probeSize 仅以同一上游的 HEAD 判断长度。没有可用长度时仍允许 GET。
+func (e *engine) probeSize(ctx context.Context, key fileKey, upstreams []Upstream) int64 {
+	for _, upstream := range upstreams {
+		handle, outcome := e.open(ctx, http.MethodHead, upstream.Base+key.path, nil)
+		if outcome == OutcomeCancelled {
+			break
+		}
+		if outcome != "" {
+			continue
+		}
+		response := handle.response
+		handle.close()
+		if response.StatusCode != http.StatusOK {
+			continue
+		}
+		if !upstream.AcceptRange && strings.EqualFold(response.Header.Get("Accept-Ranges"), "bytes") {
+			e.markAcceptRange(key.route, upstream.Key)
+		}
+		return max(0, response.ContentLength)
 	}
 	return 0
-}
-
-// probeSize 对未登记文件 HEAD 首个可用上游，拿到 Content-Length 并入总量，并顺手更新该源的 Range 能力。
-func (e *engine) probeSize(ctx context.Context, spec *fileSpec) {
-	for _, upstream := range e.snapshotUpstreams(spec.key.route) {
-		handle, outcome := e.open(ctx, http.MethodHead, upstream.Base+spec.key.path, nil)
-		if outcome != "" {
-			if outcome == OutcomeCancelled {
-				return
-			}
-			continue
-		}
-		status := handle.response.StatusCode
-		length := handle.response.ContentLength
-		acceptRanges := strings.EqualFold(handle.response.Header.Get("Accept-Ranges"), "bytes")
-		handle.close()
-		if status != http.StatusOK {
-			continue
-		}
-		if acceptRanges && !upstream.AcceptRange {
-			e.markAcceptRange(spec.key.route, upstream.Key)
-		}
-		if length > 0 {
-			spec.size = length
-			e.tracker.addTotal(length)
-		}
-		return
-	}
 }
 
 // setUpstreams 替换路由的上游顺序；已被剔除（两次哈希不符）的源保持剔除，AcceptRange 保留已探知的值。
@@ -288,12 +273,15 @@ func (e *engine) markAcceptRange(route Route, key string) {
 	}
 }
 
-// nextUpstream 返回该路由中第一个本文件尚未失败的源。
-func (e *engine) nextUpstream(route Route, failed map[string]bool) (Upstream, bool) {
+// 包源按请求开始时的顺序尝试，其他路由跟随实时调速。两者都跳过已失败或被并发剔除的源。
+func (e *engine) nextUpstream(route Route, queue []Upstream, failed map[string]bool) (Upstream, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, upstream := range e.upstreams[route] {
-		if !failed[upstream.Key] {
+	if queue == nil {
+		queue = e.upstreams[route]
+	}
+	for _, upstream := range queue {
+		if !failed[upstream.Key] && e.strikes[route][upstream.Key] < 2 {
 			return upstream, true
 		}
 	}
@@ -364,23 +352,7 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 		queue = e.packageQueue(ctx, spec.key.route)
 	}
 	for ctx.Err() == nil {
-		var upstream Upstream
-		var ok bool
-		if ordered {
-			ok = len(queue) > 0
-			if ok {
-				upstream, queue = queue[0], queue[1:]
-				// 排队期间其他文件可能已触发该源的两次哈希错误。
-				e.mu.Lock()
-				evicted := e.strikes[spec.key.route][upstream.Key] >= 2
-				e.mu.Unlock()
-				if evicted {
-					continue
-				}
-			}
-		} else {
-			upstream, ok = e.nextUpstream(spec.key.route, plan.failed)
-		}
+		upstream, ok := e.nextUpstream(spec.key.route, queue, plan.failed)
 		if !ok {
 			break
 		}
@@ -465,7 +437,7 @@ func (e *engine) singleStream(
 	expected := spec.size
 	unregistered := spec.digest == nil && spec.key.route == RoutePackages && e.cfg.PackageHistory != nil
 	if unregistered {
-		expected = e.probePackageSize(ctx, url)
+		expected = e.probeSize(ctx, spec.key, []Upstream{upstream})
 		if expected > e.cfg.MaxUnregisteredBytes {
 			diagnoseAttempt(diagnostics, "size_limit", "response_size", 0, nil)
 			return 0, OutcomeNetwork
