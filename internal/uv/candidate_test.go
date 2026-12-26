@@ -351,6 +351,15 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			wantHTTP:       403,
 		},
 		{
+			name: "local tool error cannot be fixed by changing source",
+			responses: []uv.UVResult{
+				{ExitCode: 2, Stderr: "error: invalid CLI flag"},
+			},
+			wantCode:       protocol.CodeUVMetadataReadFailed,
+			wantOutcome:    "query_incomplete",
+			wantIncomplete: []bool{true},
+		},
+		{
 			name: "first complete conflict stops rotation",
 			responses: []uv.UVResult{
 				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies:\nBecause auto-mas-plugin-mumu==0.1.3 is excluded"},
@@ -368,7 +377,27 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			},
 			wantCode:       protocol.CodeDependencyUnsolvable,
 			wantOutcome:    "unsolvable",
-			wantIncomplete: []bool{false, false},
+			wantIncomplete: []bool{false, true},
+		},
+		{
+			name: "stale single range cannot override a real conflict",
+			responses: []uv.UVResult{
+				{ExitCode: 1, Stderr: "No solution found: Because only plugin-a<=1.0 is available and you require plugin-a>=2.0"},
+				{ExitCode: 1, Stderr: "No solution found: plugin-b requires incompatible dependencies"},
+			},
+			wantCode:       protocol.CodeDependencyUnsolvable,
+			wantOutcome:    "unsolvable",
+			wantIncomplete: []bool{true, false},
+		},
+		{
+			name: "missing release and timeout leave the query incomplete",
+			responses: []uv.UVResult{
+				{ExitCode: 1, Stderr: "No solution found: there is no version of plugin-a"},
+				{ExitCode: 1, Stderr: "failed to connect"},
+			},
+			wantCode:       protocol.CodeUVMetadataReadFailed,
+			wantOutcome:    "query_incomplete",
+			wantIncomplete: []bool{true, true},
 		},
 		{
 			name: "complete conflict avoids querying the next source",
