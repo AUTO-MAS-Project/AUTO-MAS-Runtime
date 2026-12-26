@@ -32,6 +32,8 @@ type mirrorBehavior struct {
 	hangAt int
 	// corrupt 为真时翻转第一个字节。
 	corrupt bool
+	// shortBody 让 GET 正常结束但少于 HEAD 声明的大小。
+	shortBody bool
 	// failRangesFrom 大于零时，起点不小于它的 Range 请求返回 500。
 	failRangesFrom int64
 	// gate 非 nil 时请求在写响应前阻塞到 gate 被关闭（或请求 ctx 结束）。
@@ -179,6 +181,9 @@ func (m *fakeMirror) handle(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	body := append([]byte(nil), data[start:end+1]...)
+	if behavior.shortBody && len(body) > 0 {
+		body = body[:len(body)-1]
+	}
 	if behavior.corrupt && len(body) > 0 {
 		body[0] ^= 0xff
 	}

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
 
@@ -330,6 +332,74 @@ func TestFetch_UnknownFileProbesSizeAndSkipsChecksum(t *testing.T) {
 	}
 	if got := mirror.count(pythonPath); got != 2 {
 		t.Errorf("python upstream requests = %d, want 2 (HEAD + GET, later requests served from staging)", got)
+	}
+}
+
+func TestOrderedUnregisteredRejectsEmptyAndWrongLength(t *testing.T) {
+	const path = wheelPath + ".metadata"
+	content := []byte("Metadata-Version: 2.1\n")
+	empty, short, good := newFakeMirror(t, false), newFakeMirror(t, false), newFakeMirror(t, false)
+	empty.put(path, nil)
+	short.put(path, content)
+	short.behave(path, mirrorBehavior{shortBody: true})
+	good.put(path, content)
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := packagesConfig(nil, empty, short, good)
+	for i, key := range []string{"pypi", "aliyun", "ustc"} {
+		cfg.Upstreams[RoutePackages][i].Key = key
+	}
+	cfg.PackageHistory = &mirror.PackageHistory{Layout: layout}
+	fixture := startFixture(t, fixtureOptions{cfg: cfg}, empty, short, good)
+	for range 2 {
+		_, body := fixture.get(t, relayPath(path))
+		if !bytes.Equal(body, content) || cfg.PackageHistory.Preferred(t.Context()) != "ustc" {
+			t.Fatalf("invalid package cached: %q", body)
+		}
+	}
+	if good.count(path) != 2 {
+		t.Fatalf("expected one HEAD and GET, got %v", good.recorded())
+	}
+}
+
+func TestOrderedDownloadSkipsEvictedSource(t *testing.T) {
+	first, bad, good := newFakeMirror(t, false), newFakeMirror(t, false), newFakeMirror(t, false)
+	paths := []string{"a.whl", "b.whl", "c.whl"}
+	content := testContent(64, 42)
+	var items []Item
+	for _, name := range paths {
+		path := "packages/" + name
+		items = append(items, itemFor(name, content))
+		bad.put(path, content)
+		bad.behave(path, mirrorBehavior{corrupt: true})
+		good.put(path, content)
+	}
+	gate, entered := make(chan struct{}), make(chan struct{}, 1)
+	first.behave("packages/a.whl", mirrorBehavior{gate: gate, entered: entered})
+	cfg := packagesConfig(items, first, bad, good)
+	cfg.PackageHistory = &mirror.PackageHistory{}
+	fixture := startFixture(t, fixtureOptions{cfg: cfg}, first, bad, good)
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	done := make(chan struct{})
+	go func() { defer close(done); fixture.get(t, "/packages/a.whl") }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first request never started")
+	}
+	for _, name := range paths[1:] {
+		if _, body := fixture.get(t, "/packages/"+name); !bytes.Equal(body, content) {
+			t.Fatalf("bad body for %s", name)
+		}
+	}
+	release()
+	<-done
+	if bad.count("packages/a.whl") != 0 || good.count("packages/a.whl") != 1 {
+		t.Fatal("evicted mirror was still used")
 	}
 }
 

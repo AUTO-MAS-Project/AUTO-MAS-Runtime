@@ -302,7 +302,7 @@ func (s *CandidateService) Solve(
 		httpStatus := solveHTTPStatus(uvRes)
 		status, incomplete, detail := classifyUVSolveFailure(uvRes, runErr, offline, httpStatus)
 		// 缺版本可能只是同步延迟。暂不把这份输出交给宿主生成冲突或级联移除建议。
-		if status == "unsolvable" && missingRelease(uvRes) {
+		if status == "unsolvable" && indexDependentConflict(uvRes) {
 			incomplete = true
 			missing++
 		}
@@ -317,7 +317,7 @@ func (s *CandidateService) Solve(
 		}
 	}
 
-	// 只有每个源都确认缺版本时才采纳首个诊断，网络失败不能证明缺包。
+	// 只有每个源都基于可见版本给出无解时才采纳首个诊断，网络失败不能证明冲突。
 	if missing > 0 && missing == len(sources) {
 		attempts[0].QueryIncomplete = false
 		outcome = "unsolvable"
@@ -547,9 +547,10 @@ func classifyUVSolveFailure(result UVResult, runErr error, offline bool, httpSta
 // uv 0.12.3 的单区间提示（only pkg<=1.0 is available）可以跨行。
 var onlyAvailable = regexp.MustCompile(`(?i)\bonly\s+\S+\s+is\s+available\b`)
 
-func missingRelease(result UVResult) bool {
-	diagnostic := strings.ToLower(result.Stderr + "\n" + result.Stdout)
-	for _, hint := range []string{"not found", "no version", "no matching distribution", "only the following versions", "only versions", "no wheels"} {
+// “all versions of … depend on …” 仅描述当前索引可见的版本，不能证明其他源也无解。
+func indexDependentConflict(result UVResult) bool {
+	diagnostic := strings.Join(strings.Fields(strings.ToLower(result.Stderr+"\n"+result.Stdout)), " ")
+	for _, hint := range []string{"not found", "no version", "no matching distribution", "only the following versions", "only versions", "all versions of ", "no wheels"} {
 		if strings.Contains(diagnostic, hint) {
 			return true
 		}

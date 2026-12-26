@@ -21,10 +21,25 @@ type sourceRecord struct {
 	LastSuccessfulSource string `json:"lastSuccessfulSource"`
 }
 
-func (h PackageHistory) read(ctx context.Context) string {
-	if h.Layout == nil {
-		return ""
+// withLock 避免锁住将被原子替换的 JSON。竞争时放弃本次缓存操作，不等待。
+func (h PackageHistory) withLock(ctx context.Context, fn func()) {
+	if h.Layout == nil || ctx.Err() != nil {
+		return
 	}
+	parent, err := filesystem.EnsureManagedDirectory(ctx, h.Layout, h.Layout.StateDir())
+	if err != nil {
+		return
+	}
+	defer parent.Close()
+	lock, err := filesystem.TryLockFile(h.Layout.PyPISourceFile() + ".lock")
+	if err != nil {
+		return
+	}
+	defer lock.Close()
+	fn()
+}
+
+func (h PackageHistory) readLocked(ctx context.Context) string {
 	path := h.Layout.PyPISourceFile()
 	if info, err := filesystem.InspectManagedFile(ctx, h.Layout, path); err != nil || !info.Exists {
 		return ""
@@ -47,7 +62,9 @@ func (h PackageHistory) Preferred(ctx context.Context) string {
 	if key, ok := h.Policy.Preferred(KindPackageIndex); ok {
 		return key
 	}
-	return h.read(ctx)
+	var preferred string
+	h.withLock(ctx, func() { preferred = h.readLocked(ctx) })
+	return preferred
 }
 
 // Order 在构造快照时重新读取共享记录，不更改锁或已固定的候选源。
@@ -79,11 +96,16 @@ func (h PackageHistory) Remember(ctx context.Context, key, indexURL string) {
 		return
 	}
 	source, ok := catalog.Source(KindPackageIndex, key)
-	if !ok || (indexURL != "" && strings.TrimRight(indexURL, "/") != strings.TrimRight(source.BaseURL(), "/")) || h.read(ctx) == key {
+	if !ok || (indexURL != "" && strings.TrimRight(indexURL, "/") != strings.TrimRight(source.BaseURL(), "/")) {
 		return
 	}
-	data, err := json.Marshal(sourceRecord{LastSuccessfulSource: key})
-	if err == nil {
-		_ = filesystem.WriteManagedFile(ctx, h.Layout, h.Layout.PyPISourceFile(), data)
-	}
+	h.withLock(ctx, func() {
+		if h.readLocked(ctx) == key {
+			return
+		}
+		data, err := json.Marshal(sourceRecord{LastSuccessfulSource: key})
+		if err == nil {
+			_ = filesystem.WriteManagedFile(ctx, h.Layout, h.Layout.PyPISourceFile(), data)
+		}
+	})
 }

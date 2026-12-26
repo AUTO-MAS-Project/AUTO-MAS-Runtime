@@ -1,4 +1,4 @@
-package cli
+package filesystem
 
 import (
 	"path/filepath"
@@ -7,11 +7,11 @@ import (
 
 func TestStartupLeaseReleasesWithoutUnlink(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "operation.lock")
-	first, err := openOperationLock(path)
+	first, err := TryLockFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second, e := openOperationLock(path); e == nil {
+	if second, e := TryLockFile(path); e == nil {
 		second.Close()
 		first.Close()
 		t.Fatal("duplicate lease")
@@ -19,7 +19,7 @@ func TestStartupLeaseReleasesWithoutUnlink(t *testing.T) {
 	if err = first.Close(); err != nil {
 		t.Fatal(err)
 	}
-	next, err := openOperationLock(path)
+	next, err := TryLockFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

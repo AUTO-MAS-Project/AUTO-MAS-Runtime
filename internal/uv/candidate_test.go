@@ -390,6 +390,16 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 			wantIncomplete: []bool{true, false},
 		},
 		{
+			name: "all versions refers to the visible index and a timeout cannot confirm conflict",
+			responses: []uv.UVResult{
+				{ExitCode: 1, Stderr: "No solution found when resolving dependencies:\nBecause all versions of mock-a\n depend on mock-b==2.0.0 and your project depends on mock-a, your requirements are unsatisfiable."},
+				{ExitCode: 1, Stderr: "failed to connect"},
+			},
+			wantCode:       protocol.CodeUVMetadataReadFailed,
+			wantOutcome:    "query_incomplete",
+			wantIncomplete: []bool{true, true},
+		},
+		{
 			name: "missing release and timeout leave the query incomplete",
 			responses: []uv.UVResult{
 				{ExitCode: 1, Stderr: "No solution found: there is no version of plugin-a"},
@@ -402,7 +412,7 @@ func TestCandidateService_SolveDistinguishesUnsolvableFromQueryIncomplete(t *tes
 		{
 			name: "complete conflict avoids querying the next source",
 			responses: []uv.UVResult{
-				{ExitCode: 1, Stderr: "error: No solution found when resolving dependencies"},
+				{ExitCode: 1, Stderr: "No solution found: Because your project depends on mock-b==1 and mock-b==2, your requirements are unsatisfiable."},
 				{ExitCode: 1, Stderr: "error: Failed to read metadata for auto-mas-maa-adapter"},
 			},
 			wantCode:       protocol.CodeDependencyUnsolvable,
