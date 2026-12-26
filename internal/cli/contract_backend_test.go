@@ -69,7 +69,7 @@ func TestBackendSupervise_AdvertisesEveryAcceptedControlCommand(t *testing.T) {
 			t.Errorf("hello capabilities = %#v, want %q for accepted control command %q", raw, capability, command)
 		}
 	}
-	for _, capability := range []protocol.Capability{protocol.CapabilityStateV1, protocol.CapabilityLogStream} {
+	for _, capability := range []protocol.Capability{protocol.CapabilityStateV1, protocol.CapabilityLogStream, protocol.CapabilityStdinShutdownTimeout} {
 		if !announced[string(capability)] {
 			t.Errorf("hello capabilities = %#v, want %q", raw, capability)
 		}

@@ -25,8 +25,6 @@ const (
 	// 关闭预算的取值范围与默认值按增补 1 C9 冻结；默认值待 AUTO-MAS 侧
 	// 实测「MaaFW 任务运行中收到 close」的耗时后再议，本任务只加开关。
 	backendShutdownTimeoutDefault = "5"
-	backendShutdownTimeoutMin     = 1
-	backendShutdownTimeoutMax     = 120
 	// 受监督端口按增补 1 C12：缺省随模式而定（managed 36163 / development 36164），
 	// 因此 flag 的默认值留空，由 parseBackendPort 在解析 --mode 之后给出。
 	backendPortManagedDefault     = health.DefaultPort
@@ -287,7 +285,7 @@ func parseBackendShutdownTimeout(raw string) (time.Duration, error) {
 	if err != nil {
 		return 0, reject(errors.New("backend shutdown timeout is not an integer"))
 	}
-	if seconds < backendShutdownTimeoutMin || seconds > backendShutdownTimeoutMax {
+	if seconds < protocol.ShutdownTimeoutMinSeconds || seconds > protocol.ShutdownTimeoutMaxSeconds {
 		return 0, reject(errors.New("backend shutdown timeout is out of range"))
 	}
 	return time.Duration(seconds) * time.Second, nil
@@ -340,6 +338,7 @@ func runBackendSuperviseSession(
 			string(protocol.CapabilityStateV1),
 			string(protocol.CapabilityLogStream),
 			string(protocol.CapabilityStdinShutdown),
+			string(protocol.CapabilityStdinShutdownTimeout),
 			string(protocol.CapabilityStdinStatus),
 			string(protocol.CapabilityStdinActivate),
 		}),

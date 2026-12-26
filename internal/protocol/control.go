@@ -21,6 +21,10 @@ const (
 	ControlStatus   ControlKind = "status"
 	ControlActivate ControlKind = "activate"
 
+	// ShutdownTimeoutMinSeconds 和 ShutdownTimeoutMaxSeconds 由 CLI 与控制通道共用。
+	ShutdownTimeoutMinSeconds = 1
+	ShutdownTimeoutMaxSeconds = 120
+
 	maxControlPayloadBytes  = 4096
 	controlReaderBufferSize = maxControlPayloadBytes + 2
 	controlLedgerCapacity   = 1024
@@ -29,9 +33,10 @@ const (
 
 // ControlCommand 是带协议版本的 stdin 控制请求。
 type ControlCommand struct {
-	Protocol  int         `json:"protocol"`
-	Command   ControlKind `json:"command"`
-	CommandID string      `json:"commandId"`
+	Protocol               int         `json:"protocol"`
+	Command                ControlKind `json:"command"`
+	CommandID              string      `json:"commandId"`
+	ShutdownTimeoutSeconds int         `json:"shutdownTimeoutSeconds,omitempty"`
 }
 
 // ControlDisposition 表示预处理后的命令能否被接受。
@@ -454,6 +459,13 @@ func parseControlCommand(line []byte) (ControlCommand, map[string]any) {
 		return ControlCommand{}, invalidFieldDetails("commandId")
 	}
 
+	if raw, ok := fields["shutdownTimeoutSeconds"]; ok {
+		if command.Command != ControlShutdown || json.Unmarshal(raw, &command.ShutdownTimeoutSeconds) != nil ||
+			command.ShutdownTimeoutSeconds < ShutdownTimeoutMinSeconds || command.ShutdownTimeoutSeconds > ShutdownTimeoutMaxSeconds {
+			return ControlCommand{}, invalidFieldDetails("shutdownTimeoutSeconds")
+		}
+	}
+
 	if command.Protocol != Version {
 		return ControlCommand{}, map[string]any{
 			"reason":           "unsupported_protocol",
@@ -546,7 +558,7 @@ func isJSONNull(value json.RawMessage) bool {
 
 func isControlField(field string) bool {
 	switch field {
-	case "protocol", "command", "commandId":
+	case "protocol", "command", "commandId", "shutdownTimeoutSeconds":
 		return true
 	default:
 		return false
