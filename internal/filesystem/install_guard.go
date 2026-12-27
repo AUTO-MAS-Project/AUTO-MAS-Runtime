@@ -10,9 +10,9 @@ import (
 
 // GuardInstallation 联合检查安装标记与系统锁。共存的 Runtime 子命令共享安装锁，
 // Electron 的 operation lease 另持独占操作锁。安装器退出或崩溃都不会清除未完成标记。
-func GuardInstallation(ctx context.Context, l *config.Layout, lease bool) (*os.File, error) {
-	// 无安装器的源码工作区不凭空创建安装锁，由宿主的启动租约建立首把锁。
-	if !lease {
+func GuardInstallation(ctx context.Context, l *config.Layout, createLock bool) (*os.File, error) {
+	// 无安装器的源码工作区不凭空创建安装锁，由启动租约或托管监督器建立首把锁。
+	if !createLock {
 		if _, err := os.Lstat(l.InstallLockFile()); errors.Is(err, os.ErrNotExist) {
 			return nil, checkInstallationMarker(l)
 		}

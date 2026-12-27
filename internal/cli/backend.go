@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -301,6 +300,8 @@ func runBackendSuperviseSession(
 ) (exitCode int) {
 	runtimeVersion, versionPanicked, versionPanicFrames := helloRuntimeVersionSafely(ctx, deps.options.versionSource)
 	telemetryState := newSessionTelemetryState(deps, command, stage, runtimeVersion, versionPanicked, versionPanicFrames)
+	var install sessionInstallGuard
+	defer install.close()
 	var emitter *protocol.Emitter
 	defer func() {
 		if recover() != nil {
@@ -348,18 +349,13 @@ func runBackendSuperviseSession(
 		return sessionSetupFailure(deps, err)
 	}
 	telemetryState.sessionStarted = true
-	if err := ctx.Err(); err != nil {
-		telemetryState.operationErr = err
-		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, err)
-		return exitCode
-	}
 	capability := command
 	if mode == backendModeDevelopment {
 		capability = command + " development"
 	}
-	if failure := platformCommandError(runtime.GOOS, runtime.GOARCH, capability, stage); failure != nil {
-		telemetryState.operationErr = failure
-		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, failure)
+	if err := install.begin(ctx, deps, capability, stage, mode == backendModeManaged); err != nil {
+		telemetryState.operationErr = err
+		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, err)
 		return exitCode
 	}
 	operationContext, cancel := context.WithCancel(ctx)
