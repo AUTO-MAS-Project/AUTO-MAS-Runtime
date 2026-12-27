@@ -684,7 +684,7 @@ func checkDiscard(ctx context.Context, l *config.Layout, m manifest) error {
 		(m.Candidate.StagedSourceDir != "" && m.Candidate.StagedSourceDir != prefix+"repo") {
 		return fail("INVALID_STAGE", false, errors.New("candidate belongs to another operation"))
 	}
-	if m.Backup.Lifecycle || m.ActivationPending || m.PreservedPrevious != nil || m.PreviousParked || m.RestoreBackupID != "" || m.ReplacedRevoked {
+	if m.Backup.Lifecycle || m.ActivationPending || m.PreservedPrevious != nil || m.PreviousParked || m.RestoreBackupID != "" {
 		return fail("INVALID_STAGE", false, errors.New("operation has preserved changes"))
 	}
 	prev, err := l.PreviousDir(m.OperationID)
