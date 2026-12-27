@@ -346,6 +346,18 @@ func (b *Bootstrapper) ensure(
 	}
 	observation, _ := ctx.Value(archiveObservationKey{}).(*ArchiveObservation)
 	cached := regularFile(archivePath)
+	var archiveLease *filesystem.DirectoryLease
+	var bundled *os.File
+	if !cached {
+		archiveLease, bundled, err = b.openBundledArchive(ctx, spec, observation)
+		if err != nil {
+			return "", wrapBootstrapError(protocol.StageUVVerify, err)
+		}
+		if bundled != nil {
+			defer bundled.Close()
+			archivePath, cached = bundled.Name(), true
+		}
+	}
 	if observation != nil {
 		observation.Cached = &cached
 	}
@@ -364,7 +376,9 @@ func (b *Bootstrapper) ensure(
 		}
 		archivePath = downloadResult.Path
 	}
-	archiveLease, err := filesystem.OpenManagedDirectory(ctx, b.layout, filepath.Dir(archivePath))
+	if archiveLease == nil {
+		archiveLease, err = filesystem.OpenManagedDirectory(ctx, b.layout, filepath.Dir(archivePath))
+	}
 	if err != nil {
 		return "", wrapBootstrapError(protocol.StageUVVerify, err)
 	}
@@ -375,7 +389,10 @@ func (b *Bootstrapper) ensure(
 			}
 		}
 	}()
-	if err := observation.measure("verify", func() error { return verifySHA256(ctx, archivePath, spec.SHA256) }); err != nil {
+	if bundled == nil {
+		err = observation.measure("verify", func() error { return verifySHA256(ctx, archivePath, spec.SHA256) })
+	}
+	if err != nil {
 		if errors.Is(err, errChecksumMismatch) {
 			if removeErr := invalidateDownloadCache(ctx, b.layout, archivePath); removeErr != nil {
 				err = errors.Join(err, removeErr)

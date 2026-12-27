@@ -240,3 +240,22 @@ func (l *Layout) OperationLockFile() string {
 	return filepath.Join(l.OperationsDir(), "operation.lock")
 }
 func (l *Layout) ActiveOperationFile() string { return filepath.Join(l.OperationsDir(), "active.json") }
+
+// InstallLockFile 返回与安装器、卸载器共享的目录互斥文件。
+func (l *Layout) InstallLockFile() string {
+	return filepath.Join(l.AppRoot(), ".auto-mas-install.lock")
+}
+
+// InstallingMarker 返回安装器发布的未完成标记。标记存在时即使锁已释放也不能接管。
+func (l *Layout) InstallingMarker() string { return filepath.Join(l.AppRoot(), ".auto-mas-installing") }
+
+// PreviousDir 返回换入前保存的同编号旧环境根目录。
+func (l *Layout) PreviousDir(id string) (string, error) {
+	if err := validateSegment(id); err != nil {
+		return "", fmt.Errorf("validate previous operation id: %w", err)
+	}
+	return filepath.Join(l.RuntimeDir(), "previous", id), nil
+}
+
+// BootstrapCacheDir 返回安装器在安装事务外发布的只读缓存目录。
+func (l *Layout) BootstrapCacheDir() string { return filepath.Join(l.RuntimeDir(), "bootstrap-cache") }

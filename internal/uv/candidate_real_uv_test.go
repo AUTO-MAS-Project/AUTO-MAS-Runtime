@@ -331,6 +331,7 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 	)
 	hostSdistBytes, hostSdistSHA := buildRealSdist(t, hostSdistName, "0.9.54", "HOST_SDIST = True\n")
 	var serveTampered atomic.Bool
+	var refuseWheel atomic.Bool
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -348,6 +349,11 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 			w.Header().Set("Content-Type", "application/octet-stream")
 			_, _ = w.Write(revokedWheel)
 		case "/good/packages/" + wheel014:
+			if refuseWheel.Load() {
+				t.Error("verified offline wheel was fetched from the network")
+				http.Error(w, "offline", http.StatusNotFound)
+				return
+			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			if serveTampered.Load() {
 				_, _ = w.Write(tamperedWheel)
@@ -581,6 +587,37 @@ func TestCandidateService_RealUVLocalSimpleEndToEnd(t *testing.T) {
 				t.Errorf("reported damaged files = %q, want the plugin %s", reported, name)
 			}
 		}
+
+		t.Run("bootstrap-cache", func(t *testing.T) {
+			// 排除上轮 uv 缓存命中，同时禁止从源下载已随包分发的 wheel。
+			if err := os.Rename(layout.UVCacheDir(), filepath.Join(layout.RuntimeDir(), "prior-cache")); err != nil {
+				t.Fatal(err)
+			}
+			cache := filepath.Join(layout.RuntimeDir(), "bootstrap-cache")
+			if err := os.MkdirAll(filepath.Join(cache, "wheels"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cache, "wheels", wheel014), goodWheel, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cache, ".ready"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			refuseWheel.Store(true)
+			defer refuseWheel.Store(false)
+			defer os.Remove(filepath.Join(cache, ".ready"))
+			prepared, err := env.PrepareCandidate(t.Context(), uv.CandidatePrepareRequest{OperationID: request.OperationID})
+			if err != nil || prepared.LockSHA256 != ev.LockSHA256 || len(prepared.Wheels) != 2 {
+				t.Fatalf("prepare with bundled wheel = %+v, error = %v", prepared, err)
+			}
+			verified, err := env.VerifyCandidate(t.Context(), uv.CandidateVerifyRequest{OperationID: request.OperationID, ExpectedDigest: prepared.CandidateDigest})
+			if err != nil || !verified.Verified || verified.InstalledDistCount != 2 {
+				t.Fatalf("verify with bundled wheel = %+v, error = %v", verified, err)
+			}
+			if after, err := os.ReadFile(filepath.Join(dir, "native.uv.lock")); err != nil || !bytes.Equal(locked, after) {
+				t.Fatalf("native lock changed: %v", err)
+			}
+		})
 	})
 
 	// 2. 真实 uv sync --frozen：构建 sdist 宿主依赖 + 安装 console_scripts 插件 wheel 并全量核验。

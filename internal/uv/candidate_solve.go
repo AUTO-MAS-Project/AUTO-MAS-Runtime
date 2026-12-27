@@ -394,9 +394,17 @@ func (s *CandidateService) Prepare(
 			return CandidatePrepareResult{}, candidatePythonError(err, request.OperationID, protocol.StageCandidatePrepare)
 		}
 	}
-	lockBytes, managed := managedLockCopy(plan.lockBytes, plan.selectedSource.SimpleURL)
+	installLock := plan.lockBytes
+	if dir := openBundle(ctx, s.layout, "wheels"); dir != nil {
+		defer dir.Close()
+		installLock = useBundledWheels(ctx, dir.Path(), plan)
+		if err := ctx.Err(); err != nil {
+			return CandidatePrepareResult{}, err
+		}
+	}
+	lockBytes, managed := managedLockCopy(installLock, plan.selectedSource.SimpleURL)
 	if s.syncFrozen == nil || request.MirrorPolicy.Offline() {
-		lockBytes = plan.lockBytes
+		lockBytes = installLock
 	}
 	if err := os.WriteFile(filepath.Join(prepareProjectDir, "uv.lock"), lockBytes, 0o600); err != nil {
 		return CandidatePrepareResult{}, newError(protocol.CodeDependencySyncFailed, protocol.StageCandidatePrepare, "无法复制原生锁至暂存目录", map[string]any{"operationId": request.OperationID}, err)

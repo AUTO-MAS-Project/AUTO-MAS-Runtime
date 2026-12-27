@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"strings"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/logging"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/telemetry"
@@ -129,6 +131,20 @@ func runOperationSession(
 		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, failure)
 		return exitCode
 	}
+	if needsInstallGuard(command) {
+		guard, guardErr := filesystem.GuardInstallation(ctx, deps.global.layout, command == "operation lease")
+		if guardErr != nil {
+			failure := &commandError{code: protocol.CodeMutationInProgress, stage: stage, message: "安装尚未完成，请稍后重试", cause: guardErr}
+			telemetryState.operationErr = failure
+			// 目录正由安装器管理，连失败诊断也不能写入此根。
+			deps.sessionLog.openAttempted = true
+			exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, failure)
+			return exitCode
+		}
+		if guard != nil {
+			defer guard.Close()
+		}
+	}
 	if telemetry.StartupSampleRequested() {
 		deps.archive = uv.NewArchiveObservation(deps.options.clock)
 		ctx = uv.WithArchiveObservation(ctx, deps.archive)
@@ -196,7 +212,7 @@ func runOperationSession(
 		}
 		// 独立终态 writer 记录命令收尾和业务日志建立前的错误。
 		failureCode, _, _, _ := classifyFailure(err, stage)
-		if sessionRecordsFailure(failureCode) && (deps.opLog.Get() != nil || deps.sessionLog != nil) {
+		if sessionRecordsFailure(command, failureCode) && (deps.opLog.Get() != nil || deps.sessionLog != nil) {
 			deps.opLog.Set(nil)
 			logContext, cancelLog := context.WithTimeout(context.WithoutCancel(ctx), m5TransactionCleanupTimeout)
 			defer cancelLog()
@@ -306,7 +322,7 @@ func emitSuccess(deps *deps, emitter *protocol.Emitter, stage protocol.Stage, su
 
 func emitFailure(deps *deps, emitter *protocol.Emitter, fallbackStage protocol.Stage, err error) (int, bool) {
 	code, stage, message, details := classifyFailure(err, fallbackStage)
-	if deps.sessionLog != nil && sessionRecordsFailure(code) {
+	if deps.sessionLog != nil && sessionRecordsFailure(deps.sessionLog.command, code) {
 		deps.sessionLog.observe(func() { deps.sessionLog.open() })
 	}
 	recordOperationFailure(deps, code, stage, message, details, err)
@@ -560,4 +576,11 @@ func recordOperationFailure(
 			writeStateFailureDiagnostic(deps.io, cause)
 		}
 	}
+}
+
+// needsInstallGuard 同时覆盖只读核验中附带的日志与状态初始化。
+// 纯进程身份查询供退出检查使用，不应依赖安装状态。
+func needsInstallGuard(command string) bool {
+	return sessionWritesLogs(command) || strings.HasPrefix(command, "candidate ") ||
+		(strings.HasPrefix(command, "operation ") && command != "operation identity")
 }

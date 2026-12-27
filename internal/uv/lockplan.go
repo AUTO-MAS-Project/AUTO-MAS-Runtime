@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,6 +67,7 @@ type lockArtifactEntry struct {
 }
 
 type wheelTarget struct {
+	bundledWheelPrefix           string
 	goos, goarch                 string
 	macOS                        macOSVersion
 	kernelRelease, kernelVersion string
@@ -78,6 +80,10 @@ type macOSVersion struct {
 // PlanLock 解析锁文本，从根项目（source 为 virtual / editable "."）的 dependencies 出发，
 // 按 marker 求值收集可达包，并为每个包选出本平台制品。
 func PlanLock(lock string, pythonVersion PythonVersion) (LockPlan, error) {
+	return planLock(lock, pythonVersion, "")
+}
+
+func planLock(lock string, pythonVersion PythonVersion, bundledWheelPrefix string) (LockPlan, error) {
 	target := wheelTarget{goos: runtime.GOOS, goarch: runtime.GOARCH}
 	if target.goos == "darwin" {
 		native, err := hostMacOSWheelTarget()
@@ -86,6 +92,7 @@ func PlanLock(lock string, pythonVersion PythonVersion) (LockPlan, error) {
 		}
 		target = native
 	}
+	target.bundledWheelPrefix = bundledWheelPrefix
 	return planLockFor(lock, pythonVersion, target)
 }
 
@@ -124,6 +131,12 @@ func planLockFor(lock string, pythonVersion PythonVersion, target wheelTarget) (
 			if _, duplicate := index.duplicateNames[entry.Name]; duplicate {
 				return LockPlan{}, fmt.Errorf("%w: unresolved macos package revision for %s", errLockPlan, entry.Name)
 			}
+		}
+		// 仅候选临时锁中已按平台核实的本地 wheel 不占中继传输量。普通锁仍只接受官方 URL。
+		if target.bundledWheelPrefix != "" && slices.ContainsFunc(entry.Wheels, func(w lockArtifactEntry) bool {
+			return strings.HasPrefix(w.URL, target.bundledWheelPrefix)
+		}) {
+			continue
 		}
 		artifact, ok, err := selectArtifactFor(entry, pythonVersion, target)
 		if err != nil {

@@ -71,7 +71,7 @@ func (s *sessionDiagnostics) RenderResult(event protocol.ResultEvent) error {
 	err := s.EventRenderer.RenderResult(event)
 	s.observe(func() {
 		s.ended = true
-		if (event.Success && sessionWritesLogs(s.command)) || (!event.Success && sessionRecordsFailure(protocol.Code(event.Code))) {
+		if (event.Success && sessionWritesLogs(s.command)) || (!event.Success && sessionRecordsFailure(s.command, protocol.Code(event.Code))) {
 			s.open()
 		}
 		s.finishStage(s.deps.options.clock())
@@ -126,7 +126,10 @@ func (s *sessionDiagnostics) changeStage(stage protocol.Stage) {
 	s.stage, s.stageStarted = stage, now
 }
 
-func sessionRecordsFailure(code protocol.Code) bool {
+func sessionRecordsFailure(command string, code protocol.Code) bool {
+	if command == "operation lease" && code == protocol.CodeMutationInProgress {
+		return false
+	}
 	switch code {
 	case protocol.CodeInvalidArgument, protocol.CodeInvalidVersion, protocol.CodeUnsupportedMode:
 		return false
