@@ -19,7 +19,7 @@ func operationCapabilities() []string {
 	if platformCommandError(runtime.GOOS, runtime.GOARCH, "operation swap", protocol.StageWorkspaceSwap) != nil {
 		return nil
 	}
-	return []string{string(protocol.CapabilityOperationHandoff), string(protocol.CapabilityOperationLifecycle), string(protocol.CapabilityPruneBackups)}
+	return []string{string(protocol.CapabilityOperationHandoff), string(protocol.CapabilityOperationLifecycle), string(protocol.CapabilityPruneBackups), string(protocol.CapabilityInstallGuard)}
 }
 
 func operationGroup(deps *deps) *cobra.Command {
@@ -59,7 +59,7 @@ func operationGroup(deps *deps) *cobra.Command {
 			if closeErr != nil {
 				return sessionSuccess{}, closeErr
 			}
-			if err := emitter.EmitState(protocol.StateEvent{Stage: protocol.StageWorkspaceVerify, Status: protocol.StateRunning, Message: "已获取交接锁", Details: map[string]any{"locked": true}}); err != nil {
+			if err := emitter.EmitState(protocol.StateEvent{Stage: protocol.StageWorkspaceVerify, Status: protocol.StateRunning, Message: "已获取交接锁", Details: state.OperationLeaseDetails(ctx)}); err != nil {
 				return sessionSuccess{}, err
 			}
 			// 宿主崩溃也会关闭匿名管道。文件本身无需删除。

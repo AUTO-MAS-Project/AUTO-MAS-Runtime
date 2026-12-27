@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,8 +14,10 @@ import (
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/backend"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
 )
 
 func TestBackendSupervise_RequiresExplicitManagedMode(t *testing.T) {
@@ -781,4 +784,109 @@ func TestBackendSupervise_ExplicitShutdownThenEOFIsIdempotent(t *testing.T) {
 	if !ok || details["controlCommandId"] != commandID {
 		t.Fatalf("result details = %#v, want controlCommandId=%q", events[len(events)-1].object["details"], commandID)
 	}
+}
+
+func TestBackendSupervise_InstallGuardPreservesStaleTransaction(t *testing.T) {
+	requireOperationTestPlatform(t)
+	for _, name := range []string{"unfinished", "exclusive lock"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			layout, err := config.NewLayout(root, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store, err := state.NewStore(t.Context(), layout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx, err := store.NewTransaction(state.TransactionBackend, state.TransactionInput{
+				OperationID: "01K9T1B000A1B2C3D4E5F6G7H8", Command: "backend supervise",
+				PID: 2147483647, TargetVersion: "v1.0.0", Stage: protocol.StageBackendRun,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.WriteTransaction(t.Context(), state.TransactionBackend, tx); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(layout.BackendStateFile())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "unfinished" {
+				if err := os.WriteFile(layout.InstallingMarker(), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				held, err := filesystem.TryLockFile(layout.InstallLockFile())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer held.Close()
+			}
+
+			// 保持 stdin 打开，避免宿主断开触发隐式关闭，掩盖恢复流程对旧事务的改动。
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			exit := Execute(ctx, []string{"--offline", "--output", "ndjson", "--app-root", root, "backend", "supervise", "--mode", "managed", "--port", "49629"},
+				IO{In: reader, Out: &stdout, Err: &stderr})
+			events := parseNDJSON(t, stdout.String())
+			code := eventString(events[len(events)-1], "code")
+			if exit != protocol.ExitCodeOperationConflict || code != string(protocol.CodeMutationInProgress) {
+				t.Errorf("exit = %d, code = %s, want installer conflict", exit, code)
+			}
+			if after, err := os.ReadFile(layout.BackendStateFile()); err != nil || !bytes.Equal(after, before) {
+				t.Errorf("stale transaction modified or removed: %v", err)
+			}
+			if _, err := os.Stat(layout.RuntimeLogDir()); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("unexpected log directory, stat error: %v", err)
+			}
+		})
+	}
+}
+
+func TestBackendSupervise_InstallGuardLifetime(t *testing.T) {
+	requireOperationTestPlatform(t)
+	root := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	received := make(chan protocol.ControlCommand, 1)
+	exit := Execute(t.Context(), []string{"--offline", "--output", "ndjson", "--app-root", root, "backend", "supervise", "--mode", "managed"},
+		IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr},
+		WithBackendFactory(func(_ context.Context, l *config.Layout, _ io.Writer, _ func() time.Time, _ mirror.Policy) (backendService, error) {
+			// 已在监督时，宿主仍能共享安装锁完成同根交接并发出关闭指令。
+			peer, err := filesystem.GuardInstallation(t.Context(), l, true)
+			if err != nil {
+				t.Fatalf("host lease cannot coexist with supervision: %v", err)
+			}
+			if err := peer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			checkLocked := func() {
+				if installer, err := filesystem.TryLockFile(l.InstallLockFile()); err == nil {
+					installer.Close()
+					t.Error("installer acquired exclusive lock while supervising")
+				}
+			}
+			checkLocked()
+			return backendServiceFunc(func(ctx context.Context, request backend.Request) error {
+				err := implicitShutdownService(received).Supervise(ctx, request)
+				checkLocked()
+				return err
+			}), nil
+		}))
+	if exit != 0 || len(received) != 1 {
+		t.Fatalf("shutdown failed: exit=%d, output=%q", exit, stdout.String())
+	}
+	installer, err := filesystem.TryLockFile(filepath.Join(root, ".auto-mas-install.lock"))
+	if err != nil {
+		t.Fatalf("installer blocked after shutdown: %v", err)
+	}
+	installer.Close()
 }

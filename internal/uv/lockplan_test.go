@@ -411,3 +411,36 @@ func TestLinuxPlanLock_GlibcAndPlatformPriority(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanLock_BundledWheelPreservesRemoteProgress(t *testing.T) {
+	// 真实回环用例的 HTML 索引没有大小，使用完整的 PyPI 元数据独立验证下载总量。
+	prefix := "file:///C:/app/runtime/bootstrap-cache/wheels/"
+	lock := lockHeader() + `
+[[package]]
+name = 'root'
+version = '1'
+source = { virtual = '.' }
+dependencies = [{name = 'a'}, {name = 'b'}]
+
+[[package]]
+name = 'a'
+version = '1'
+source = {registry = 'https://pypi.org/simple'}
+wheels = [{url = 'PREFIXa-1-py3-none-any.whl', hash = 'sha256:DIGEST', size = 15}]
+
+[[package]]
+name = 'b'
+version = '1'
+source = {registry = 'https://pypi.org/simple'}
+wheels = [{url = 'https://files.pythonhosted.org/packages/b-1-py3-none-any.whl', hash = 'sha256:DIGEST', size = 9}]
+`
+	lock = strings.NewReplacer("PREFIX", prefix, "DIGEST", strings.Repeat("5", 64)).Replace(lock)
+	version := PythonVersion{Major: 3, Minor: 12, Patch: 13}
+	if _, err := PlanLock(lock, version); err == nil {
+		t.Fatal("unrelated project accepted a local wheel")
+	}
+	plan, err := planLock(lock, version, prefix)
+	if err != nil || len(plan.Items) != 1 || plan.Items[0].Package != "b" || plan.TotalBytes != 9 {
+		t.Fatalf("unexpected relay plan: %+v, %v", plan, err)
+	}
+}

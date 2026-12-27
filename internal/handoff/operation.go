@@ -50,6 +50,8 @@ func lockFailure(err error) error {
 
 type manifest struct {
 	ActivationPending                        bool
+	PreviousParked                           bool
+	PreservedPrevious                        *json.RawMessage
 	ReplacedRevoked                          bool
 	SchemaVersion, HandoffProtocol           int
 	OperationID, Kind, Stage, Status, Writer string
@@ -185,10 +187,13 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		return nil, fail("INVALID_OPERATION", false, err)
 	}
 	if action == "discard-candidate" {
-		if m.Backup.Lifecycle || m.Status != "needs_repair" || (m.Stage != "preparing" && m.Stage != "backing_up" && m.Stage != "handoff_pending" && m.Stage != "draining_and_preparing") {
-			return nil, fail("INVALID_STAGE", false, errors.New("discard requires unapplied repair candidate"))
+		if err := checkDiscard(ctx, l, m); err != nil {
+			return nil, err
 		}
-		dir := filepath.Join(l.AppRoot(), "runtime", "candidates", id)
+		dir, err := l.CandidateDir(id)
+		if err != nil {
+			return nil, err
+		}
 		return cleanup(ctx, l, id, auditor, filesystem.DeleteHandoff, dir)
 	}
 	if action == "prune-backups" {
@@ -660,4 +665,46 @@ func backup(ctx context.Context, l *config.Layout, dataRoot string, m manifest, 
 	}
 	result["backup"] = b
 	return result, nil
+}
+
+// checkDiscard 在变更锁内复查候选归属。旧进程可能在文件移动或拆卸后、状态回写前中断，
+// 因此不能仅根据 active.json 的阶段字段决定是否可以清理。
+func checkDiscard(ctx context.Context, l *config.Layout, m manifest) error {
+	pendingUpdate := m.Kind == "full_upgrade" && m.Stage == "handoff_pending" && m.Status == "waiting_handoff"
+	if !pendingUpdate && m.Status != "needs_repair" && m.Status != "in_progress" {
+		return fail("INVALID_STAGE", false, errors.New("operation cannot be discarded"))
+	}
+	switch m.Stage {
+	case "preparing", "backing_up", "handoff_pending", "draining_and_preparing":
+	default:
+		return fail("INVALID_STAGE", false, errors.New("operation went past preparation"))
+	}
+	prefix := "runtime/candidates/" + m.OperationID + "/"
+	if (m.Candidate.VenvDir != "" && m.Candidate.VenvDir != prefix+"venv") ||
+		(m.Candidate.StagedSourceDir != "" && m.Candidate.StagedSourceDir != prefix+"repo") {
+		return fail("INVALID_STAGE", false, errors.New("candidate belongs to another operation"))
+	}
+	if m.Backup.Lifecycle || m.ActivationPending || m.PreservedPrevious != nil || m.PreviousParked || m.RestoreBackupID != "" {
+		return fail("INVALID_STAGE", false, errors.New("operation has preserved changes"))
+	}
+	prev, err := l.PreviousDir(m.OperationID)
+	if err != nil {
+		return err
+	}
+	saved, err := filesystem.InspectManagedDirectory(ctx, l, prev)
+	if err != nil {
+		return err
+	}
+	dir, err := l.OperationDir(m.OperationID)
+	if err != nil {
+		return err
+	}
+	lifecycle, err := filesystem.InspectManagedFile(ctx, l, filepath.Join(dir, "lifecycle.json"))
+	if err != nil {
+		return err
+	}
+	if saved.Exists || lifecycle.Exists {
+		return fail("INVALID_STAGE", false, errors.New("operation has preserved files"))
+	}
+	return nil
 }

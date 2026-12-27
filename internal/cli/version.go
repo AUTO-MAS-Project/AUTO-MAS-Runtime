@@ -83,6 +83,7 @@ func runVersion(
 			"bootstrapEnvironmentReuse": true,
 			"candidateSolve":            candidateSolve,
 			"operationHandoff":          operationHandoff,
+			"operationInstallGuard":     operationHandoff,
 		},
 	}, nil
 }

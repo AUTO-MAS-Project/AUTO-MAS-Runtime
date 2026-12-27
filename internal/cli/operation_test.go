@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/lock"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 )
@@ -146,5 +147,92 @@ func TestOperationLeaseCancellation(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("lease blocked on stdin")
+	}
+}
+
+func TestOperationLeaseInstallGuard(t *testing.T) {
+	requireOperationTestPlatform(t)
+	for _, name := range []string{".auto-mas-installing", ".auto-mas-install.lock"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, name)
+			if err := os.WriteFile(path, []byte("pending"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			unblock := func() error { return os.Remove(path) }
+			if name == ".auto-mas-install.lock" {
+				held, err := filesystem.TryLockFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				unblock = held.Close
+			}
+			run := func() (int, string) {
+				r := runCLI(t, t.Context(), "--output", "ndjson", "--app-root", root, "operation", "lease")
+				return r.exitCode, r.stdout
+			}
+			code, stdout := run()
+			entries, readErr := os.ReadDir(root)
+			if err := unblock(); err != nil {
+				t.Fatal(err)
+			}
+			if code != protocol.ExitCodeOperationConflict || readErr != nil || len(entries) != 1 || entries[0].Name() != name {
+				t.Fatalf("guard returned %d, root=%v (%v), output=%s", code, entries, readErr, stdout)
+			}
+			code, stdout = run()
+			events := parseNDJSON(t, stdout)
+			if code != 0 || len(events) < 3 || !slices.Contains(events[0].object["capabilities"].([]any), any("operation.installGuard.v1")) {
+				t.Fatalf("retry returned %d, output=%s", code, stdout)
+			}
+			details := events[1].object["details"].(map[string]any)
+			if details["locked"] != true || details["writerPid"] != float64(os.Getppid()) || details["writerStartedAt"] == nil {
+				t.Fatalf("missing owner identity: %v", details)
+			}
+		})
+	}
+}
+
+func TestOperationLeaseInstallGuardNestedCommands(t *testing.T) {
+	requireOperationTestPlatform(t)
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".auto-mas-installing"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"candidate", "verify", "--operation-id", "01K9T1B000A1B2C3D4E5F6G7H8"},
+		{"operation", "verify-takeover", "--operation-id", "01K9T1B000A1B2C3D4E5F6G7H8"},
+		{"operation", "discard-candidate", "--operation-id", "01K9T1B000A1B2C3D4E5F6G7H8"},
+		{"dependencies", "check"},
+		{"workspace", "check"},
+		{"environment", "check"},
+		{"doctor"},
+		{"cleanup"},
+	} {
+		r := runCLI(t, t.Context(), append([]string{"--offline", "--output", "ndjson", "--app-root", root}, args...)...)
+		entries, err := os.ReadDir(root)
+		if r.exitCode != protocol.ExitCodeOperationConflict || err != nil || len(entries) != 1 {
+			t.Fatalf("%v: expected installer conflict and no writes, got %d, %v, %v, %s", args, r.exitCode, entries, err, r.stdout)
+		}
+	}
+}
+
+func TestOperationLeaseInstallGuardAllowsProcessProbes(t *testing.T) {
+	requireOperationTestPlatform(t)
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".auto-mas-installing"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) int {
+		r := runCLI(t, t.Context(), append([]string{"--offline", "--output", "ndjson", "--app-root", root}, args...)...)
+		return r.exitCode
+	}
+	if code := run("version"); code != 0 {
+		t.Fatalf("version exit = %d", code)
+	}
+	if code := run("operation", "identity", "--pid", "2147483647"); code == 0 || code == protocol.ExitCodeOperationConflict {
+		t.Fatalf("process check exit = %d", code)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
+		t.Fatalf("unexpected process probe writes: %v, %v", entries, err)
 	}
 }

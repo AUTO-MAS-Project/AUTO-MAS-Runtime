@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/logging"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/telemetry"
@@ -80,6 +82,8 @@ func runOperationSession(
 ) (exitCode int) {
 	runtimeVersion, versionPanicked, versionPanicFrames := helloRuntimeVersionSafely(ctx, deps.options.versionSource)
 	telemetryState := newSessionTelemetryState(deps, command, stage, runtimeVersion, versionPanicked, versionPanicFrames)
+	var install sessionInstallGuard
+	defer install.close()
 	var emitter *protocol.Emitter
 	defer func() {
 		if recover() != nil {
@@ -119,14 +123,9 @@ func runOperationSession(
 	if ranker, rankerErr := newNetworkRanker(emitter, deps.opLog); rankerErr == nil {
 		deps.options.ranker.set(ranker)
 	}
-	if err := ctx.Err(); err != nil {
+	if err := install.begin(ctx, deps, command, stage, command == "operation lease"); err != nil {
 		telemetryState.operationErr = err
 		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, err)
-		return exitCode
-	}
-	if failure := platformCommandError(runtime.GOOS, runtime.GOARCH, command, stage); failure != nil {
-		telemetryState.operationErr = failure
-		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, failure)
 		return exitCode
 	}
 	if telemetry.StartupSampleRequested() {
@@ -196,7 +195,7 @@ func runOperationSession(
 		}
 		// 独立终态 writer 记录命令收尾和业务日志建立前的错误。
 		failureCode, _, _, _ := classifyFailure(err, stage)
-		if sessionRecordsFailure(failureCode) && (deps.opLog.Get() != nil || deps.sessionLog != nil) {
+		if !install.blocked && sessionRecordsFailure(command, failureCode) && (deps.opLog.Get() != nil || deps.sessionLog != nil) {
 			deps.opLog.Set(nil)
 			logContext, cancelLog := context.WithTimeout(context.WithoutCancel(ctx), m5TransactionCleanupTimeout)
 			defer cancelLog()
@@ -306,7 +305,7 @@ func emitSuccess(deps *deps, emitter *protocol.Emitter, stage protocol.Stage, su
 
 func emitFailure(deps *deps, emitter *protocol.Emitter, fallbackStage protocol.Stage, err error) (int, bool) {
 	code, stage, message, details := classifyFailure(err, fallbackStage)
-	if deps.sessionLog != nil && sessionRecordsFailure(code) {
+	if deps.sessionLog != nil && sessionRecordsFailure(deps.sessionLog.command, code) {
 		deps.sessionLog.observe(func() { deps.sessionLog.open() })
 	}
 	recordOperationFailure(deps, code, stage, message, details, err)
@@ -559,5 +558,42 @@ func recordOperationFailure(
 		if code == protocol.CodeStateWriteFailed {
 			writeStateFailureDiagnostic(deps.io, cause)
 		}
+	}
+}
+
+// sessionInstallGuard 供普通命令和独立监督会话共用。先注册释放，再注册终态处理，
+// 让监督、恢复、日志收口均在共享安装锁内完成。只读核验也可能打开诊断日志。
+type sessionInstallGuard struct {
+	file    *os.File
+	blocked bool
+}
+
+func (g *sessionInstallGuard) begin(ctx context.Context, deps *deps, capability string, stage protocol.Stage, createLock bool) error {
+	if err := ctx.Err(); err != nil {
+		// 尚未拿锁，取消也不能在安装目录生成诊断文件。
+		deps.sessionLog.openAttempted = true
+		return err
+	}
+	if failure := platformCommandError(runtime.GOOS, runtime.GOARCH, capability, stage); failure != nil {
+		return failure
+	}
+	file, err := filesystem.GuardInstallation(ctx, deps.global.layout, createLock)
+	if err == nil {
+		g.file = file
+		return nil
+	}
+	g.blocked = true
+	deps.sessionLog.openAttempted = true
+	// 版本与进程身份查询可供安装器探测，冲突时仍允许查询，但禁止写入任何失败日志。
+	if capability == "version" || capability == "operation identity" {
+		return nil
+	}
+	return &commandError{code: protocol.CodeMutationInProgress, stage: stage, message: "安装尚未完成，请稍后重试", cause: err}
+}
+
+func (g *sessionInstallGuard) close() {
+	if g.file != nil {
+		// 终态已经发出，关闭只读锁句柄不改变命令结果。
+		_ = g.file.Close()
 	}
 }

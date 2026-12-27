@@ -759,3 +759,78 @@ func makeUVArchive(t *testing.T) []byte {
 	}
 	return buffer.Bytes()
 }
+
+func TestBootstrap_OfflineBundle(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		ready, corrupt bool
+		downloads      int
+	}{
+		{"offline hit", true, false, 0},
+		{"incomplete", false, false, 1},
+		{"corrupt", true, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layout := newUVTestLayout(t)
+			payload := makeUVArchive(t)
+			spec := testArtifact(string(payload))
+			root := filepath.Join(layout.RuntimeDir(), "bootstrap-cache")
+			path := filepath.Join(root, "uv", spec.Name)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if tc.ready {
+				if err := os.WriteFile(filepath.Join(root, ".ready"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			body := payload
+			if tc.corrupt {
+				body = []byte("broken")
+			}
+			if err := os.WriteFile(path, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			downloader := &fakeDownloader{payload: payload}
+			publisher := &fakePublisher{}
+			service := newTestBootstrapper(t, layout, spec, downloader, &fakeVersionChecker{}, &fakeExtractor{}, publisher)
+			_, err := service.Ensure(t.Context(), testOperationID, testMirrorPolicy(t))
+			if err != nil || downloader.calls != tc.downloads || !publisher.result.MutationApplied {
+				t.Fatalf("downloaded %d times, want %d, published=%v, err=%v", downloader.calls, tc.downloads, publisher.result.MutationApplied, err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("modified bootstrap archive: %v", err)
+			}
+		})
+	}
+}
+
+func TestBootstrap_OfflineBundleRejectsUntrustedWheel(t *testing.T) {
+	dir := t.TempDir()
+	filename := "demo-1-py3-none-any.whl"
+	source := "https://files.pythonhosted.org/packages/" + filename
+	payload := []byte("locked")
+	digest := sha256.Sum256(payload)
+	path := filepath.Join(dir, filename)
+	if err := os.WriteFile(path, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	plan := validatedCandidatePlan{
+		lockBytes:    []byte("url = \"" + source + "\""),
+		lockedWheels: []LockedWheelRecord{{ArtifactKind: "wheel", Filename: filename, SHA256: hex.EncodeToString(digest[:]), URL: source, Size: int64(len(payload))}},
+	}
+	if got := string(useBundledWheels(t.Context(), dir, plan)); got != "url = \""+bundleURL(path)+"\"" {
+		t.Fatalf("unexpected installation copy: %q", got)
+	}
+	plan.lockedWheels[0].Size++
+	if got := useBundledWheels(t.Context(), dir, plan); !bytes.Equal(got, plan.lockBytes) {
+		t.Fatalf("used a wheel of incorrect size: %q", got)
+	}
+	plan.lockedWheels[0].Size--
+	if err := os.WriteFile(path, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := useBundledWheels(t.Context(), dir, plan); !bytes.Equal(got, plan.lockBytes) {
+		t.Fatalf("used a wheel of incorrect hash: %q", got)
+	}
+}

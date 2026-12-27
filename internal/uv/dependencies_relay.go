@@ -79,7 +79,11 @@ func (s *DependenciesService) syncWithRelay(
 	if s.relay == nil {
 		return DependenciesResult{}, false, nil
 	}
-	plan, planErr := PlanLock(lock, parsePythonVersionLoose(request.PythonVersion))
+	bundledWheelPrefix := ""
+	if request.callerVerifies {
+		bundledWheelPrefix = bundleURL(filepath.Join(s.layout.BootstrapCacheDir(), "wheels")) + "/"
+	}
+	plan, planErr := planLock(lock, parsePythonVersionLoose(request.PythonVersion), bundledWheelPrefix)
 	if planErr != nil {
 		if runtime.GOOS == "darwin" {
 			relayLogf(request.RelayLog, "warning", "macos lock planning unavailable, falling back to per-source rotation", map[string]any{"failureKind": "lock_plan_invalid"})

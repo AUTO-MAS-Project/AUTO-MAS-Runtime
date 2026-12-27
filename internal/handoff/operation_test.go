@@ -724,3 +724,84 @@ func TestOperationBackupRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInterruptedCandidateDiscard(t *testing.T) {
+	f := setup(t)
+	f.m.Stage = "preparing"
+	active := filepath.Join(f.l.VenvDir(), "version")
+	staged := filepath.Join(f.cand, "version")
+	put(t, filepath.Join(f.prev, "version"), "previous")
+	_, err := f.run(t, "discard-candidate")
+	requireCode(t, err, "INVALID_STAGE")
+	checkText(t, staged, "new")
+	checkText(t, filepath.Join(f.prev, "version"), "previous")
+	if err := os.Rename(filepath.Dir(f.prev), filepath.Join(f.l.RuntimeDir(), "saved")); err != nil {
+		t.Fatal(err)
+	}
+	result := f.success(t, "discard-candidate")
+	if _, err := os.Stat(f.cand); !errors.Is(err, os.ErrNotExist) || result["cleanupPending"] != false {
+		t.Fatalf("candidate not discarded: %v %v", err, result)
+	}
+	checkText(t, active, "old")
+}
+
+func TestInterruptedInstallerDiscard(t *testing.T) {
+	f := setup(t)
+	f.m.Stage = "handoff_pending"
+	f.m.Status = "waiting_handoff"
+	_, err := f.run(t, "discard-candidate")
+	requireCode(t, err, "INVALID_STAGE")
+	f.m.Kind = "full_upgrade"
+	kept := json.RawMessage(`{"venvDir":"runtime/previous/01K9T1B000A1B2C3D4E5F6G7H8/venv"}`)
+	f.m.PreservedPrevious = &kept
+	_, err = f.run(t, "discard-candidate")
+	requireCode(t, err, "INVALID_STAGE")
+	checkText(t, filepath.Join(f.cand, "version"), "new")
+	f.m.PreservedPrevious = nil
+	if result := f.success(t, "discard-candidate"); result["cleanupPending"] != false {
+		t.Fatal(result)
+	}
+	if _, err := os.Stat(f.cand); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("candidate not removed: %v", err)
+	}
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+}
+
+func TestInterruptedCandidateDiscardConflictingEvidence(t *testing.T) {
+	f := setup(t)
+	f.m.Stage = "preparing"
+	f.m.Candidate.VenvDir = "runtime/candidates/01K9T1B000A1B2C3D4E5F6G7H9/venv"
+	_, err := f.run(t, "discard-candidate")
+	requireCode(t, err, "INVALID_STAGE")
+	f.m.Candidate.VenvDir = ""
+	put(t, filepath.Join(f.l.OperationsDir(), opID, "lifecycle.json"), "{}")
+	_, err = f.run(t, "discard-candidate")
+	requireCode(t, err, "INVALID_STAGE")
+	checkText(t, filepath.Join(f.cand, "version"), "new")
+}
+
+func TestInterruptedInstallerDiscardAfterRevocationPreflight(t *testing.T) {
+	f := setup(t)
+	f.m.Kind = "full_upgrade"
+	f.m.Stage = "handoff_pending"
+	f.m.Status = "needs_repair"
+	f.m.ReplacedRevoked = true
+	f.m.PreviousParked = true
+	_, err := f.run(t, "discard-candidate")
+	requireCode(t, err, "INVALID_STAGE")
+	checkText(t, filepath.Join(f.cand, "version"), "new")
+
+	// 安装取消后，仅预检命中撤包。允许清理候选，不能改写现役环境或撤销撤包限制。
+	f.m.PreviousParked = false
+	if result := f.success(t, "discard-candidate"); result["cleanupPending"] != false {
+		t.Fatal(result)
+	}
+	if _, err := os.Stat(f.cand); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("candidate not discarded: %v", err)
+	}
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
+	record, err := load(t.Context(), f.l, opID)
+	if err != nil || !record.ReplacedRevoked {
+		t.Fatalf("revocation evidence lost: %v", err)
+	}
+}

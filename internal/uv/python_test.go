@@ -811,3 +811,49 @@ func nativePythonListFixture(input string) string {
 	}
 	return input
 }
+
+func TestPython_BundledMirror(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		results     []fakeRunnerResponse
+		relayStarts int
+	}{
+		{"available", []fakeRunnerResponse{{}}, 0},
+		{"uv rejected archive", []fakeRunnerResponse{{result: UVResult{ExitCode: 1}}, {}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := &fakeRelayFactory{session: &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}}
+			s, runner, project := pythonRelayFixture(t, factory, pythonRelayListOutput, tc.results)
+			root := s.layout.BootstrapCacheDir()
+			path := filepath.Join(root, "python", "20260807", "cpython-3.12.13+20260807-x86_64-pc-windows-msvc-install_only_stripped.tar.gz")
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("archive"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, ".ready"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := s.Prepare(t.Context(), PythonRequest{ProjectDir: project, MirrorPolicy: testMirrorPolicy(t)})
+			if err != nil || factory.starts != tc.relayStarts {
+				t.Fatalf("prepare: error = %v, relay starts = %d", err, factory.starts)
+			}
+			var installs []map[string]string
+			for _, call := range runner.calls {
+				if call.args[1] == "install" {
+					installs = append(installs, call.options.Environment)
+				}
+			}
+			if len(installs) != len(tc.results) || !strings.HasPrefix(installs[0][uvPythonInstallMirrorEnv], "file:///") || installs[0][uvOfflineEnv] != "1" {
+				t.Fatalf("unexpected first install: %v", installs)
+			}
+			if tc.relayStarts > 0 && (installs[1][uvPythonInstallMirrorEnv] != "http://127.0.0.1:39170/python" || installs[1][uvOfflineEnv] != "") {
+				t.Fatalf("unexpected fallback install: %v", installs)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != "archive" {
+				t.Fatalf("modified bootstrap archive: %v", err)
+			}
+		})
+	}
+}

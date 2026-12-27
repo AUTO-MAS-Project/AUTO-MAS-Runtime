@@ -236,13 +236,13 @@ func documentedCapabilities(t *testing.T) []protocol.Capability {
 		"协议版本 1 的能力标识固定如下",
 		"新增能力标识可以追加",
 	)
-	matches := regexp.MustCompile("(?m)^\\| `([a-z0-9.]+)` \\|").FindAllStringSubmatch(section, -1)
+	matches := regexp.MustCompile("(?m)^\\| `([A-Za-z0-9.]+)` \\|").FindAllStringSubmatch(section, -1)
 	capabilities := make([]protocol.Capability, 0, len(matches))
 	for _, match := range matches {
 		capabilities = append(capabilities, protocol.Capability(match[1]))
 	}
-	if len(capabilities) != 12 {
-		t.Fatalf("documented capability count = %d, want 12", len(capabilities))
+	if len(capabilities) != 13 {
+		t.Fatalf("documented capability count = %d, want 13", len(capabilities))
 	}
 	return capabilities
 }

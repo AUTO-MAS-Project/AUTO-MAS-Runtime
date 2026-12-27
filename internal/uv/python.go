@@ -275,20 +275,26 @@ func (s *PythonService) Prepare(ctx context.Context, request PythonRequest) (Pyt
 	}
 	var relaySummary *relay.Summary
 	relaySource := ""
-	if installResult, summary, handled, relayErr := s.installWithRelay(ctx, request, spec, installArgs, installOptions); handled {
-		if relayErr != nil {
-			return PythonResult{}, relayErr
-		}
-		_ = installResult
-		relaySummary = &summary
-		relaySource = dominantSource(summary)
-	} else {
-		installResult, err := s.network.run(ctx, s.runner, request.MirrorPolicy, mirror.KindPython, target, installArgs, installOptions)
-		if err != nil {
-			if isNetworkPolicyError(err) {
-				return PythonResult{}, err
+	bundled, err := s.installBundledPython(ctx, spec, installArgs, installOptions)
+	if err != nil {
+		return PythonResult{}, err
+	}
+	if !bundled {
+		if installResult, summary, handled, relayErr := s.installWithRelay(ctx, request, spec, installArgs, installOptions); handled {
+			if relayErr != nil {
+				return PythonResult{}, relayErr
 			}
-			return PythonResult{}, pythonInstallFailure(spec, installResult, err)
+			_ = installResult
+			relaySummary = &summary
+			relaySource = dominantSource(summary)
+		} else {
+			installResult, err := s.network.run(ctx, s.runner, request.MirrorPolicy, mirror.KindPython, target, installArgs, installOptions)
+			if err != nil {
+				if isNetworkPolicyError(err) {
+					return PythonResult{}, err
+				}
+				return PythonResult{}, pythonInstallFailure(spec, installResult, err)
+			}
 		}
 	}
 	findResult, err := s.runner.Run(ctx, []string{
