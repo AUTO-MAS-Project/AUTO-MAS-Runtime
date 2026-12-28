@@ -69,13 +69,14 @@ func TestQuiescentBackup_ChangesAfterOnlineSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeFile(t, root, "history/photos/attachment", "keep")
 	online.Executor = "python_online"
 	online.VerifiedAtStop = "pending"
 	reused, err := Backup(t.Context(), root, operationID, &online)
 	if err != nil || reused.VerifiedAtStop != "reused" || reused.ArchiveSHA256 != online.ArchiveSHA256 {
 		t.Fatalf("unchanged backup = %+v, %v", reused, err)
 	}
-	latest := map[string]string{"data/data.db-wal": "committed pages", "config/frontend_config.json": "last close", "history/photos/new": "new attachment"}
+	latest := map[string]string{"data/data.db-wal": "committed pages", "config/frontend_config.json": "last close", "data/history.db": "new index"}
 	for name, content := range latest {
 		writeFile(t, root, name, content)
 	}
@@ -126,6 +127,9 @@ func TestQuiescentBackup_ChangesAfterOnlineSnapshot(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "data/migrated")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("migration residue: %v", err)
 	}
+	if b, err := os.ReadFile(filepath.Join(root, "history/photos/attachment")); err != nil || string(b) != "keep" {
+		t.Fatalf("history changed: %q %v", b, err)
+	}
 	if _, err := os.Stat(filepath.Join(root, "history/empty")); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +150,7 @@ func TestRestore_RejectsInvalidArchiveBeforeSwitch(t *testing.T) {
 				t.Fatal(err)
 			}
 			z := zip.NewWriter(f)
-			for _, name := range []string{"config/", "data/", "history/", "config/a", extra} {
+			for _, name := range []string{"config/", "data/", "config/a", extra} {
 				hdr := zip.FileHeader{Name: name}
 				if name == "data/link" {
 					hdr.SetMode(os.ModeSymlink | 0777)
@@ -204,7 +208,7 @@ func TestInstall_SecondDirectoryFailureIsRetryable(t *testing.T) {
 		writeFile(t, staged, d+"/restored", "after")
 	}
 	fault := errors.New("injected second directory sharing violation")
-	err := workspace.install(t.Context(), staged, func(a, b string) error {
+	err := workspace.install(t.Context(), staged, directories, func(a, b string) error {
 		if a == filepath.Join(staged, "data") {
 			return fault
 		}
@@ -218,7 +222,7 @@ func TestInstall_SecondDirectoryFailureIsRetryable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := workspace.install(t.Context(), staged, os.Rename); err != nil {
+	if err := workspace.install(t.Context(), staged, directories, os.Rename); err != nil {
 		t.Fatal(err)
 	}
 	for _, d := range directories {
@@ -383,14 +387,14 @@ func TestSourceRecheck(t *testing.T) {
 			}
 			snapshot := make(sourceSnapshot)
 			z := zip.NewWriter(io.Discard)
-			got, err := scanSource(t.Context(), root, z, snapshot)
+			got, err := scanSource(t.Context(), root, z, snapshot, directories)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if err := z.Close(); err != nil {
 				t.Fatal(err)
 			}
-			rows := fmt.Sprintf("config/\ndata/\ndata/assets/\ndata/assets/file\x00%x\nhistory/\n", sha256.Sum256([]byte("one")))
+			rows := fmt.Sprintf("config/\ndata/\ndata/assets/\ndata/assets/file\x00%x\n", sha256.Sum256([]byte("one")))
 			if want := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(rows))); got != want {
 				t.Fatalf("watermark = %s, want %s", got, want)
 			}
@@ -481,5 +485,37 @@ func TestOnlineUnsupportedMethod(t *testing.T) {
 	}
 	if err := Verify(t.Context(), root, operationID, fresh); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRestore_LegacyDirectories(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "history/photo", "original")
+	r, err := Backup(t.Context(), root, operationID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Create(filepath.Join(root, r.ArchivePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.New()
+	z := zip.NewWriter(io.MultiWriter(file, hash))
+	_, err = scanSource(t.Context(), root, z, make(sourceSnapshot), legacyDirectories)
+	if err := errors.Join(err, z.Close(), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	r.ArchiveSHA256 = fmt.Sprintf("sha256:%x", hash.Sum(nil))
+	if err := Verify(t.Context(), root, operationID, r); err == nil {
+		t.Fatal("accepted undeclared history")
+	}
+	r.Directories = legacyDirectories
+	writeFile(t, root, "history/photo", "changed")
+	var audit restoreAudit
+	if err := Restore(t.Context(), restoreLayout(t, t.TempDir()), root, operationID, r, &audit); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "history/photo")); err != nil || string(b) != "original" {
+		t.Fatalf("legacy history: %q, %v", b, err)
 	}
 }

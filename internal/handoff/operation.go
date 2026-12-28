@@ -673,7 +673,7 @@ func backup(ctx context.Context, l *config.Layout, dataRoot string, m manifest, 
 	}
 	if first && emptyData(dataRoot) {
 		if _, e := os.Lstat(l.VenvDir()); errors.Is(e, os.ErrNotExist) {
-			result["backup"] = map[string]any{"executor": "none", "verifiedAtStop": "not_needed", "directories": []string{"config", "data", "history"}, "backupId": nil, "archivePath": nil, "archiveSha256": nil, "completedAt": nil, "restoreRequiredBeforeConfigLoad": false}
+			result["backup"] = map[string]any{"executor": "none", "verifiedAtStop": "not_needed", "directories": []string{"config", "data"}, "backupId": nil, "archivePath": nil, "archiveSha256": nil, "completedAt": nil, "restoreRequiredBeforeConfigLoad": false}
 			return result, nil
 		}
 	}

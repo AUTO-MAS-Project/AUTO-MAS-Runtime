@@ -42,7 +42,7 @@ func (s footprint) check(ctx context.Context, root string, copies uint64) error 
 
 func checkBackupSpace(ctx context.Context, root string) error {
 	var size footprint
-	err := walkSource(ctx, root, func(_, _ string, info fs.FileInfo) error {
+	err := walkSource(ctx, root, directories, func(_, _ string, info fs.FileInfo) error {
 		if info == nil {
 			return nil
 		}

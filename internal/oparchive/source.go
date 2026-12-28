@@ -21,7 +21,7 @@ type sourceEntry struct {
 type sourceSnapshot map[string]sourceEntry
 
 // 缺失的顶层目录沿用空目录水印，子项消失和重定向仍拒绝。
-func walkSource(ctx context.Context, root string, visit func(string, string, fs.FileInfo) error) error {
+func walkSource(ctx context.Context, root string, directories []string, visit func(string, string, fs.FileInfo) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -46,7 +46,7 @@ func walkSource(ctx context.Context, root string, visit func(string, string, fs.
 				return err
 			}
 			name := filepath.ToSlash(rel)
-			if !validName(name) {
+			if !validName(name, directories) {
 				return fmt.Errorf("unsafe source name %q", name)
 			}
 			info, err := entry.Info()
@@ -108,11 +108,11 @@ func readRow(ctx context.Context, filename, name string, info fs.FileInfo, z *zi
 }
 
 func scan(ctx context.Context, root string, z *zip.Writer) (string, error) {
-	return scanSource(ctx, root, z, make(sourceSnapshot))
+	return scanSource(ctx, root, z, make(sourceSnapshot), directories)
 }
 
-func scanSource(ctx context.Context, root string, z *zip.Writer, rows sourceSnapshot) (string, error) {
-	err := walkSource(ctx, root, func(filename, name string, info fs.FileInfo) error {
+func scanSource(ctx context.Context, root string, z *zip.Writer, rows sourceSnapshot, directories []string) (string, error) {
+	err := walkSource(ctx, root, directories, func(filename, name string, info fs.FileInfo) error {
 		// Windows 延迟查询目录 ID，必须在首次遍历时固定。
 		if info != nil && info.IsDir() && !os.SameFile(info, info) {
 			return ErrSourceChanged
@@ -141,7 +141,7 @@ func scanSource(ctx context.Context, root string, z *zip.Writer, rows sourceSnap
 
 func (rows sourceSnapshot) recheck(ctx context.Context, root string, cutoff time.Time) error {
 	count := 0
-	err := walkSource(ctx, root, func(filename, name string, info fs.FileInfo) error {
+	err := walkSource(ctx, root, directories, func(filename, name string, info fs.FileInfo) error {
 		count++
 		old, ok := rows[name]
 		if !ok {

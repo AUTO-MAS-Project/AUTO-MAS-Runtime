@@ -354,7 +354,7 @@ func TestIdleLockWithoutProcessProof(t *testing.T) {
 
 func TestQuiescentBackupRequiredAtSwap(t *testing.T) {
 	f := setup(t)
-	put(t, filepath.Join(f.data, "history", "last"), "late write")
+	put(t, filepath.Join(f.data, "data", "last"), "late write")
 	_, err := f.run(t, "swap")
 	requireCode(t, err, "BACKUP_INVALID_BEFORE_SWAP")
 	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "old")
@@ -765,7 +765,7 @@ func TestArchivePasses(t *testing.T) {
 			if err := z.SetComment(comment); err != nil {
 				t.Fatal(err)
 			}
-			for _, dir := range []string{"config", "data", "history"} {
+			for _, dir := range f.m.Backup.Directories {
 				if _, err := z.Create(dir + "/"); err != nil {
 					t.Fatal(err)
 				}
@@ -827,7 +827,7 @@ func TestArchivePasses(t *testing.T) {
 				put(t, filepath.Join(f.data, "config/file"), "dirty")
 				f.success(t, "recover")
 				checkText(t, filepath.Join(f.data, "config/file"), "config")
-				want = 3
+				want = 2
 			case "legacy":
 				f.m.Backup.Executor = "python_online"
 				f.m.Backup.VerifiedAtStop = "pending"

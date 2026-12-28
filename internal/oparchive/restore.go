@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
@@ -34,16 +35,17 @@ var ErrRestoreWorkspace = errors.New("restore workspace unavailable")
 
 // StagedRestore 在环境回退和数据换入之间保留同一份已校验的展开数据。
 type StagedRestore struct {
-	workspace restoreWorkspace
-	path      string
-	clean     func() error
+	workspace   restoreWorkspace
+	directories []string
+	path        string
+	clean       func() error
 }
 
 func (s *StagedRestore) Install(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.workspace.install(ctx, s.path, os.Rename)
+	return s.workspace.install(ctx, s.path, s.directories, os.Rename)
 }
 
 // Finish 合并清理错误。只有安装成功后才可报告 CleanupPending。
@@ -79,8 +81,8 @@ func StageRestore(ctx context.Context, layout *config.Layout, root, id string, r
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrRestoreWorkspace, err)
 	}
-	plan := &StagedRestore{workspace: workspace, path: staged, clean: clean}
-	if _, _, err := checkArchive(ctx, filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, func(z *zip.Reader) error {
+	plan := &StagedRestore{workspace: workspace, directories: slices.Clone(r.Directories), path: staged, clean: clean}
+	if _, _, err := checkArchive(ctx, filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, r.Directories, func(z *zip.Reader) error {
 		if err := checkRestoreSpace(ctx, root, z); err != nil {
 			return err
 		}
@@ -128,7 +130,7 @@ func (w restoreWorkspace) temporaryDirectory(ctx context.Context, prefix string)
 	}, nil
 }
 
-func (w restoreWorkspace) install(ctx context.Context, staged string, rename func(string, string) error) error {
+func (w restoreWorkspace) install(ctx context.Context, staged string, directories []string, rename func(string, string) error) error {
 	root := w.dataLayout.AppRoot()
 	old, clean, err := w.temporaryDirectory(ctx, ".operation-displaced-"+w.id+"-")
 	if err != nil {
