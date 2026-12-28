@@ -29,7 +29,7 @@ func Restore(ctx context.Context, layout *config.Layout, root, id string, r Reco
 	return staged.Install(ctx)
 }
 
-// ErrRestoreWorkspace 区分可重试的暂存写入失败与损坏的归档。
+// ErrRestoreWorkspace 标记暂存目录或文件写入失败，调用方根据具体原因决定能否重试。
 var ErrRestoreWorkspace = errors.New("restore workspace unavailable")
 
 // StagedRestore 在环境回退和数据换入之间保留同一份已校验的展开数据。

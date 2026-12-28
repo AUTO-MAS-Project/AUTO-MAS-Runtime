@@ -180,10 +180,6 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		return nil, lockFailure(err)
 	}
 	defer func() { err = errors.Join(err, lease.Lease().Close()) }()
-	var slot stopSlot
-	if action == "swap" || action == "backup-quiescent" || action == "verify-takeover" || action == "recover" {
-		slot = takeProof(l)
-	}
 	m, err := load(ctx, l, id)
 	if err != nil {
 		return nil, fail("INVALID_OPERATION", false, err)
@@ -220,7 +216,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	}
 	first := m.Kind == "first_run"
 	if action == "backup-quiescent" {
-		return backup(ctx, l, dataRoot, m, result, slot)
+		return backup(ctx, l, dataRoot, m, result)
 	}
 	rollback := action == "recover"
 	if rollback && m.Stage != "rolling_back" || !rollback && m.Stage != "swapping" {
@@ -242,7 +238,6 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 			return nil, fail("BACKUP_REQUIRED", false, errors.New("backup not verified at stop"))
 		}
 	}
-	var staged *oparchive.StagedRestore
 	if rollback {
 		maps.Copy(result, rotateBackups(ctx, l, dataRoot, m))
 		// 回退策略取决于旧目录的实际包。历史排除集中与旧目录无关的条目不妨碍正常回退。
@@ -266,22 +261,6 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		if retain {
 			return retainCurrent(ctx, l, dataRoot, m, auditor, result)
 		}
-		// 先把核验过的同一份数据展开。环境回退失败时仅清理暂存区。
-		staged, err = oparchive.StageRestore(ctx, l, dataRoot, id, m.Backup, auditor)
-		if errors.Is(err, oparchive.ErrRestoreWorkspace) {
-			return nil, fail("RESTORE_FAILED", true, err)
-		}
-		if err != nil {
-			return nil, fail("BACKUP_INVALID", false, err)
-		}
-		defer func() {
-			err = staged.Finish(err)
-			var pending *oparchive.CleanupPending
-			if errors.As(err, &pending) && result != nil {
-				result["cleanupPending"] = true
-				err = nil
-			}
-		}()
 		if m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad {
 			return nil, fail("INVALID_STAGE", false, errors.New("offline recovery requires a backup"))
 		}
@@ -291,10 +270,10 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	default:
 		return nil, fail("YANKS_INCOMPLETE", true, errors.New("revocation query incomplete"))
 	}
-	return activate(ctx, l, m, action, auditor, result, verifyCandidate, offline, dataRoot, staged, slot)
+	return activate(ctx, l, m, action, auditor, result, verifyCandidate, offline, dataRoot)
 }
 
-func activate(ctx context.Context, l *config.Layout, m manifest, action string, auditor filesystem.Auditor, result map[string]any, verifyCandidate VerifyCandidate, offline bool, dataRoot string, restore *oparchive.StagedRestore, slot stopSlot) (map[string]any, error) {
+func activate(ctx context.Context, l *config.Layout, m manifest, action string, auditor filesystem.Auditor, result map[string]any, verifyCandidate VerifyCandidate, offline bool, dataRoot string) (out map[string]any, err error) {
 	id := m.OperationID
 	first := m.Kind == "first_run"
 	rollback := action == "recover"
@@ -432,11 +411,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	if !rollback && !(first && m.Backup.Executor == "none") {
 		var err error
 		if unstarted {
-			var proof [32]byte
-			if action == "swap" && slot.proof != [32]byte{} && slot.lease != [16]byte{} && takeProof(l).lease == slot.lease {
-				proof = slot.proof
-			}
-			err = oparchive.VerifySwap(ctx, dataRoot, id, m.Backup, proof)
+			err = oparchive.VerifyAtStop(ctx, dataRoot, id, m.Backup)
 		} else if len(moves) > 0 && revoked == nil {
 			err = oparchive.VerifyRecovery(ctx, dataRoot, id, m.Backup)
 		} else {
@@ -499,6 +474,24 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	op, e := filesystem.New(ctx, l, auditor)
 	if e != nil {
 		return nil, e
+	}
+	// 状态、撤包结果和所有目录移动计划均已确认，首次移动前才解压并校验。
+	var restore *oparchive.StagedRestore
+	if rollback {
+		restore, err = oparchive.StageRestore(ctx, l, dataRoot, id, m.Backup, auditor)
+		if errors.Is(err, oparchive.ErrRestoreWorkspace) {
+			return nil, restoreFailure(err)
+		}
+		if err != nil {
+			return nil, fail("BACKUP_INVALID", false, err)
+		}
+		defer func() {
+			if cleanup := restore.Finish(err); err == nil && cleanup != nil {
+				out["cleanupPending"] = true
+			} else {
+				err = cleanup
+			}
+		}()
 	}
 	for _, move := range moves {
 		parent, e := filesystem.EnsureManagedDirectory(ctx, l, filepath.Dir(move.dst))
@@ -590,6 +583,16 @@ func emptyData(root string) bool {
 	return true
 }
 
+// 暂存失败沿用恢复错误码，只有释放空间、调整权限或解除占用后可重试。
+func restoreFailure(err error) error {
+	if !errors.Is(err, oparchive.ErrRestoreWorkspace) {
+		return fail("RESTORE_FAILED", true, err)
+	}
+	// Windows 的 ERROR_HANDLE_DISK_FULL 和 ERROR_DISK_FULL。
+	full := errors.Is(err, syscall.ENOSPC) || runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(39)) || errors.Is(err, syscall.Errno(112)))
+	return fail("RESTORE_FAILED", full || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EBUSY) || occupied(err), err)
+}
+
 func occupied(err error) bool {
 	return runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(32)) || errors.Is(err, syscall.Errno(33)))
 }
@@ -656,7 +659,7 @@ func cleanup(ctx context.Context, l *config.Layout, id string, auditor filesyste
 	return map[string]any{"cleanupPending": false}, nil
 }
 
-func backup(ctx context.Context, l *config.Layout, dataRoot string, m manifest, result map[string]any, slot stopSlot) (map[string]any, error) {
+func backup(ctx context.Context, l *config.Layout, dataRoot string, m manifest, result map[string]any) (map[string]any, error) {
 	id := m.OperationID
 	first := m.Kind == "first_run"
 	if m.Stage != "backing_up" && m.Stage != "handoff_pending" {
@@ -675,16 +678,9 @@ func backup(ctx context.Context, l *config.Layout, dataRoot string, m manifest, 
 	if online == nil || !online.Lifecycle {
 		maps.Copy(result, rotateBackups(ctx, l, dataRoot, m))
 	}
-	var stamp oparchive.StopStamp
-	if slot.lease != [16]byte{} {
-		stamp = oparchive.CaptureStop(ctx, dataRoot, id, online != nil)
-	}
 	b, e := oparchive.Backup(ctx, dataRoot, id, online)
 	if e != nil {
 		return nil, fail("BACKUP_FAILED", true, e)
-	}
-	if proof := stamp.Bind(dataRoot, b); proof != [32]byte{} {
-		slot.publish(l, proof)
 	}
 	result["backup"] = b
 	return result, nil

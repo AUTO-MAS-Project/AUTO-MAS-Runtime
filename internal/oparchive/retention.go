@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 )
 
-// VerifyRetained 仅供已停稳的历史记录使用。相同 SHA-256 绑定已验证过的归档字节。
+// VerifyRetained 对已停稳的历史记录核验 SHA-256 和归档目录结构，不重复解压内容。
 func VerifyRetained(ctx context.Context, root string, r Record) error {
 	return verify(ctx, root, r.BackupID, r, nil)
 }

@@ -744,7 +744,7 @@ func TestArchivePasses(t *testing.T) {
 			return io.NopCloser(r)
 		})
 	})
-	for _, action := range []string{"recover", "retain", "legacy", "rotation", "stage-write"} {
+	for _, action := range []string{"recover", "retain", "legacy", "rotation", "stage-write", "invalid-status", "no-restore", "yanks", "invalid-plan"} {
 		t.Run(action, func(t *testing.T) {
 			f := setup(t)
 			p := filepath.Join(f.data, f.m.Backup.ArchivePath)
@@ -790,11 +790,34 @@ func TestArchivePasses(t *testing.T) {
 			decompressions.Store(0)
 			want := int32(0)
 			switch action {
+			case "invalid-status", "no-restore", "yanks", "invalid-plan":
+				f.m.Stage = "rolling_back"
+				wantCode := "INVALID_STAGE"
+				switch action {
+				case "invalid-status":
+					f.m.Status = "needs_repair"
+				case "no-restore":
+					f.m.Backup.RestoreRequiredBeforeConfigLoad = false
+				case "yanks":
+					f.m.FailureEvidence.T02YanksStatus = "unknown"
+					wantCode = "YANKS_INCOMPLETE"
+				case "invalid-plan":
+					if err := os.Rename(f.cand, f.cand+".gone"); err != nil {
+						t.Fatal(err)
+					}
+					wantCode = "ENVIRONMENT_MISMATCH"
+				}
+				_, err := f.run(t, "recover")
+				requireCode(t, err, wantCode)
 			case "stage-write":
 				f.m.Stage = "rolling_back"
 				put(t, filepath.Join(f.data, "config/file"), "dirty")
 				_, err := f.run(t, "recover")
 				requireCode(t, err, "RESTORE_FAILED")
+				var failure *Failure
+				if !errors.As(err, &failure) || failure.Retryable {
+					t.Fatalf("path too long should not be retryable: %v", err)
+				}
 				checkText(t, filepath.Join(f.data, "config/file"), "dirty")
 				return
 			case "recover", "retain":

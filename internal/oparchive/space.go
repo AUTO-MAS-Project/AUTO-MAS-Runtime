@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
-	"path/filepath"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/doctor"
 )
@@ -43,30 +42,17 @@ func (s footprint) check(ctx context.Context, root string, copies uint64) error 
 
 func checkBackupSpace(ctx context.Context, root string) error {
 	var size footprint
-	for _, dir := range directories {
-		base := filepath.Join(root, dir)
-		err := filepath.WalkDir(base, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				if path == base && errors.Is(err, fs.ErrNotExist) {
-					return nil
-				}
-				return err
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if entry.IsDir() {
-				return size.add(0)
-			}
-			info, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			return size.add(uint64(info.Size()))
-		})
-		if err != nil {
-			return err
+	err := walkSource(ctx, root, func(_, _ string, info fs.FileInfo) error {
+		if info == nil {
+			return nil
 		}
+		if info.IsDir() {
+			return size.add(0)
+		}
+		return size.add(uint64(info.Size()))
+	})
+	if err != nil {
+		return err
 	}
 	return size.check(ctx, root, 2)
 }

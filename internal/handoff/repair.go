@@ -26,7 +26,7 @@ func retainCurrent(ctx context.Context, l *config.Layout, root string, m manifes
 	if err := oparchive.Restore(ctx, l, root, id, m.Backup, a); err != nil {
 		var pending *oparchive.CleanupPending
 		if !errors.As(err, &pending) {
-			return nil, fail("RESTORE_FAILED", true, err)
+			return nil, restoreFailure(err)
 		}
 		result["cleanupPending"] = true
 	}
@@ -109,7 +109,7 @@ func historicalBackup(ctx context.Context, l *config.Layout, root string, m mani
 	if err := oparchive.Restore(ctx, l, root, best.BackupID, best, a); err != nil {
 		var pending *oparchive.CleanupPending
 		if !errors.As(err, &pending) {
-			return nil, fail("RESTORE_FAILED", true, err)
+			return nil, restoreFailure(err)
 		}
 		result["cleanupPending"] = true
 	}
