@@ -107,10 +107,6 @@ func readRow(ctx context.Context, filename, name string, info fs.FileInfo, z *zi
 	return fmt.Sprintf("%s\x00%x\n", name, h.Sum(nil)), nil
 }
 
-func scan(ctx context.Context, root string, z *zip.Writer) (string, error) {
-	return scanSource(ctx, root, z, make(sourceSnapshot), directories)
-}
-
 func scanSource(ctx context.Context, root string, z *zip.Writer, rows sourceSnapshot, directories []string) (string, error) {
 	err := walkSource(ctx, root, directories, func(filename, name string, info fs.FileInfo) error {
 		// Windows 延迟查询目录 ID，必须在首次遍历时固定。
@@ -139,7 +135,7 @@ func scanSource(ctx context.Context, root string, z *zip.Writer, rows sourceSnap
 	return fmt.Sprintf("sha256:%x", h.Sum(nil)), nil
 }
 
-func (rows sourceSnapshot) recheck(ctx context.Context, root string, cutoff time.Time) error {
+func (rows sourceSnapshot) recheck(ctx context.Context, root string, cutoff time.Time, directories []string) error {
 	count := 0
 	err := walkSource(ctx, root, directories, func(filename, name string, info fs.FileInfo) error {
 		count++

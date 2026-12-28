@@ -223,7 +223,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		return nil, fail("INVALID_STAGE", false, errors.New("incorrect operation stage"))
 	}
 	if first && m.Backup.Executor == "none" {
-		if rollback || m.Backup.VerifiedAtStop != "not_needed" || !emptyData(dataRoot) {
+		if rollback || m.Backup.VerifiedAtStop != "not_needed" || !emptyData(dataRoot, m.Backup.Directories) {
 			return nil, fail("BACKUP_REQUIRED", false, errors.New("invalid first_run exemption"))
 		}
 	} else {
@@ -569,8 +569,12 @@ var digest = regexp.MustCompile("^sha256:[0-9a-f]{64}$")
 
 var commit = regexp.MustCompile("^[0-9a-f]{40}$")
 
-func emptyData(root string) bool {
-	for _, name := range []string{"config", "data", "history"} {
+func emptyData(root string, requested []string) bool {
+	roots, err := oparchive.Directories(requested)
+	if err != nil {
+		return false
+	}
+	for _, name := range roots {
 		entries, err := os.ReadDir(filepath.Join(root, name))
 		if name == "config" && len(entries) == 1 && entries[0].Name() == "frontend_config.json" && entries[0].Type().IsRegular() {
 			b, e := filesystem.ReadExternalFile(context.Background(), filepath.Join(root, name, entries[0].Name()), filesystem.MaxStateFileBytes)
@@ -671,20 +675,20 @@ func backup(ctx context.Context, l *config.Layout, dataRoot string, m manifest, 
 	if m.Stage != "backing_up" && m.Stage != "handoff_pending" {
 		return nil, fail("INVALID_STAGE", false, errors.New("backup outside handoff"))
 	}
-	if first && emptyData(dataRoot) {
+	roots, err := oparchive.Directories(m.Backup.Directories)
+	if err != nil {
+		return nil, fail("BACKUP_FAILED", false, err)
+	}
+	if first && emptyData(dataRoot, roots) {
 		if _, e := os.Lstat(l.VenvDir()); errors.Is(e, os.ErrNotExist) {
-			result["backup"] = map[string]any{"executor": "none", "verifiedAtStop": "not_needed", "directories": []string{"config", "data"}, "backupId": nil, "archivePath": nil, "archiveSha256": nil, "completedAt": nil, "restoreRequiredBeforeConfigLoad": false}
+			result["backup"] = map[string]any{"executor": "none", "verifiedAtStop": "not_needed", "directories": roots, "backupId": nil, "archivePath": nil, "archiveSha256": nil, "completedAt": nil, "restoreRequiredBeforeConfigLoad": false}
 			return result, nil
 		}
 	}
-	var online *oparchive.Record
-	if m.Backup.Executor == "python_online" {
-		online = &m.Backup
-	}
-	if online == nil || !online.Lifecycle {
+	if m.Backup.Executor != "python_online" || !m.Backup.Lifecycle {
 		maps.Copy(result, rotateBackups(ctx, l, dataRoot, m))
 	}
-	b, e := oparchive.Backup(ctx, dataRoot, id, online)
+	b, e := oparchive.Backup(ctx, dataRoot, id, &m.Backup)
 	if e != nil {
 		return nil, fail("BACKUP_FAILED", true, e)
 	}

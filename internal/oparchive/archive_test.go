@@ -430,7 +430,7 @@ func TestSourceRecheck(t *testing.T) {
 				item.row = ""
 				snapshot["data/assets/file"] = item
 			}
-			err = snapshot.recheck(t.Context(), root, cutoff)
+			err = snapshot.recheck(t.Context(), root, cutoff, directories)
 			if (err == nil) != (change == "stable") {
 				t.Fatalf("recheck %s = %v", change, err)
 			}
@@ -518,4 +518,34 @@ func TestRestore_LegacyDirectories(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(root, "history/photo")); err != nil || string(b) != "original" {
 		t.Fatalf("legacy history: %q, %v", b, err)
 	}
+}
+
+func TestLegacyScopeSurvivesCreationReuseAndRebackup(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "history/photo", "old")
+	r, err := Backup(t.Context(), root, operationID, &Record{Executor: "runtime_startup", Directories: legacyDirectories})
+	if err != nil || len(r.Directories) != 3 {
+		t.Fatalf("created: %+v, %v", r, err)
+	}
+	r.Executor = "python_online"
+	r.VerifiedAtStop = "pending"
+	reused, err := Backup(t.Context(), root, operationID, &r)
+	if err != nil || reused.VerifiedAtStop != "reused" || len(reused.Directories) != 3 {
+		t.Fatalf("reuse: %+v, %v", reused, err)
+	}
+	writeFile(t, root, "history/photo", "new")
+	fresh, err := Backup(t.Context(), root, operationID, &r)
+	if err != nil || fresh.VerifiedAtStop != "rebacked_up" || len(fresh.Directories) != 3 {
+		t.Fatalf("rebackup: %+v, %v", fresh, err)
+	}
+	if err := VerifyAtStop(t.Context(), root, operationID, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Backup(t.Context(), root, operationID, &Record{Directories: []string{"config", "other"}}); err == nil {
+		t.Fatal("accepted arbitrary root")
+	}
+}
+
+func scan(ctx context.Context, root string, z *zip.Writer) (string, error) {
+	return scanSource(ctx, root, z, make(sourceSnapshot), directories)
 }

@@ -298,9 +298,10 @@ func TestFirstRunExemptionRequiresEmptyUserData(t *testing.T) {
 		t.Fatal(err)
 	}
 	put(t, filepath.Join(f.data, "history", "old.txt"), "old")
+	put(t, filepath.Join(f.data, "data", "history.db"), "index")
 	_, err := f.run(t, "swap")
 	requireCode(t, err, "BACKUP_REQUIRED")
-	if err := os.Remove(filepath.Join(f.data, "history", "old.txt")); err != nil {
+	if err := os.Remove(filepath.Join(f.data, "data", "history.db")); err != nil {
 		t.Fatal(err)
 	}
 	f.success(t, "swap")
@@ -902,5 +903,18 @@ func TestRestoreFailure_Cancellation(t *testing.T) {
 		if !errors.Is(err, cause) || errors.As(err, &failure) {
 			t.Errorf("got %v, want cancellation without a handoff failure", err)
 		}
+	}
+}
+
+func TestEmptyDataUsesRequestedScope(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "history"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "history", "log"), []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !emptyData(root, nil) || !emptyData(root, []string{"config", "data"}) || emptyData(root, []string{"config", "data", "history"}) || emptyData(root, []string{"unexpected"}) {
+		t.Fatal("first run scope mismatch")
 	}
 }

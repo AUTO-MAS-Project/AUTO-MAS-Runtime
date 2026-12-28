@@ -359,7 +359,35 @@ func VerifyAtStop(ctx context.Context, root, id string, r Record) error {
 	return nil
 }
 
-func Backup(ctx context.Context, root, id string, online *Record) (Record, error) {
+// Directories 只接受两种已发布的范围。旧 Electron 显式要求三目录，未声明时使用新默认值。
+func Directories(requested []string) ([]string, error) {
+	switch {
+	case requested == nil, slices.Equal(requested, directories):
+		return slices.Clone(directories), nil
+	case slices.Equal(requested, legacyDirectories):
+		return slices.Clone(legacyDirectories), nil
+	default:
+		return nil, errors.New("invalid backup directories")
+	}
+}
+
+func Backup(ctx context.Context, root, id string, request *Record) (Record, error) {
+	var requested []string
+	var online *Record
+	if request != nil {
+		requested = request.Directories
+		switch request.Executor {
+		case "python_online":
+			online = request
+		case "runtime_startup", "none", "":
+		default:
+			return Record{}, errors.New("invalid backup executor")
+		}
+	}
+	roots, err := Directories(requested)
+	if err != nil {
+		return Record{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return Record{}, err
 	}
@@ -367,14 +395,11 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	if err != nil {
 		return Record{}, err
 	}
-	result := Record{Executor: "runtime_startup", BackupID: id, ArchivePath: archiveName(id), Directories: slices.Clone(directories), VerifiedAtStop: "created_quiescent", RestoreRequiredBeforeConfigLoad: true}
+	result := Record{Executor: "runtime_startup", BackupID: id, ArchivePath: archiveName(id), Directories: roots, VerifiedAtStop: "created_quiescent", RestoreRequiredBeforeConfigLoad: true}
 	dest := filepath.Join(root, result.ArchivePath)
 	if online != nil {
 		if err := checkRecord(id, *online); err != nil {
 			return Record{}, err
-		}
-		if online.Executor != "python_online" {
-			return Record{}, errors.New("invalid online executor")
 		}
 		result = *online
 		// 执行后的变更只能与旧端最后刷盘的清单比较，禁止重备覆盖原归档。
@@ -399,9 +424,8 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 			}
 		}
 		result.VerifiedAtStop = "rebacked_up"
-		result.Directories = slices.Clone(directories)
 	}
-	if err := checkBackupSpace(ctx, root); err != nil {
+	if err := checkBackupSpace(ctx, root, roots); err != nil {
 		return Record{}, err
 	}
 	tmp, err := os.CreateTemp(dir, ".operation-*.zip")
@@ -414,7 +438,7 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	z.RegisterCompressor(zip.Deflate, func(w io.Writer) (io.WriteCloser, error) { return flate.NewWriter(w, flate.BestSpeed) })
 	cutoff := time.Now().Add(-2 * time.Second)
 	snapshot := make(sourceSnapshot)
-	captured, err := scanSource(ctx, root, z, snapshot, directories)
+	captured, err := scanSource(ctx, root, z, snapshot, roots)
 	if err == nil {
 		err = z.SetComment(captured)
 	}
@@ -422,7 +446,7 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	if err != nil {
 		return Record{}, err
 	}
-	if err := snapshot.recheck(ctx, root, cutoff); err != nil {
+	if err := snapshot.recheck(ctx, root, cutoff, roots); err != nil {
 		return Record{}, err
 	}
 	// 发布前仍检查目录、重名和数据库伴随文件。换入前 VerifyAtStop 复核原字节的 SHA-256。
@@ -430,7 +454,7 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	if err != nil {
 		return Record{}, err
 	}
-	if err = errors.Join(validateEntries(&archive.Reader, directories), archive.Close()); err != nil {
+	if err = errors.Join(validateEntries(&archive.Reader, roots), archive.Close()); err != nil {
 		return Record{}, err
 	}
 	result.ArchiveSHA256 = fmt.Sprintf("sha256:%x", archiveHash.Sum(nil))
