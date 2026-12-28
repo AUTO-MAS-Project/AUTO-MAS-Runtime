@@ -22,6 +22,13 @@ type sourceSnapshot map[string]sourceEntry
 
 // 缺失的顶层目录沿用空目录水印，子项消失和重定向仍拒绝。
 func walkSource(ctx context.Context, root string, visit func(string, string, fs.FileInfo) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	flags, err := sourceVolumeFlags(root)
+	if err != nil {
+		return err
+	}
 	for _, dir := range directories {
 		base := filepath.Join(root, dir)
 		err := filepath.WalkDir(base, func(filename string, entry fs.DirEntry, err error) error {
@@ -48,6 +55,10 @@ func walkSource(ctx context.Context, root string, visit func(string, string, fs.
 			}
 			if !info.IsDir() && (!info.Mode().IsRegular() || name == dir) {
 				return fmt.Errorf("unexpected source type %q", name)
+			}
+			info, err = sourceInfoForVolume(flags, filename, info)
+			if err != nil {
+				return err
 			}
 			return visit(filename, name, info)
 		})

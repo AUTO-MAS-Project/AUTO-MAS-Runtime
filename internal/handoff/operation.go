@@ -479,6 +479,9 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	var restore *oparchive.StagedRestore
 	if rollback {
 		restore, err = oparchive.StageRestore(ctx, l, dataRoot, id, m.Backup, auditor)
+		if err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if errors.Is(err, oparchive.ErrRestoreWorkspace) {
 			return nil, restoreFailure(err)
 		}
@@ -585,6 +588,9 @@ func emptyData(root string) bool {
 
 // 暂存失败沿用恢复错误码，只有释放空间、调整权限或解除占用后可重试。
 func restoreFailure(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	if !errors.Is(err, oparchive.ErrRestoreWorkspace) {
 		return fail("RESTORE_FAILED", true, err)
 	}

@@ -740,8 +740,7 @@ func TestArchivePasses(t *testing.T) {
 	const method = 50001
 	registerProbe.Do(func() {
 		zip.RegisterDecompressor(method, func(r io.Reader) io.ReadCloser {
-			decompressions.Add(1)
-			return io.NopCloser(r)
+			return io.NopCloser(&probeReader{Reader: r})
 		})
 	})
 	for _, action := range []string{"recover", "retain", "legacy", "rotation", "stage-write", "invalid-status", "no-restore", "yanks", "invalid-plan"} {
@@ -863,6 +862,20 @@ func TestArchivePasses(t *testing.T) {
 	}
 }
 
+// 探测压缩方法会打开再关闭条目，首次读取才实际解压。
+type probeReader struct {
+	io.Reader
+	started bool
+}
+
+func (r *probeReader) Read(p []byte) (int, error) {
+	if !r.started {
+		decompressions.Add(1)
+		r.started = true
+	}
+	return r.Reader.Read(p)
+}
+
 type probeWriter struct{ io.Writer }
 
 func (probeWriter) Close() error { return nil }
@@ -879,5 +892,15 @@ func TestRecoveryBeforeMove(t *testing.T) {
 	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
 	if paths, err := filepath.Glob(filepath.Join(f.data, ".operation-restore-*")); err != nil || len(paths) != 0 {
 		t.Fatalf("restore residue = %v, %v", paths, err)
+	}
+}
+
+func TestRestoreFailure_Cancellation(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		err := restoreFailure(fmt.Errorf("%w: %w", oparchive.ErrRestoreWorkspace, cause))
+		var failure *Failure
+		if !errors.Is(err, cause) || errors.As(err, &failure) {
+			t.Errorf("got %v, want cancellation without a handoff failure", err)
+		}
 	}
 }

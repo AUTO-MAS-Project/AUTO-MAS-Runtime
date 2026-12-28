@@ -152,6 +152,17 @@ func validateEntries(z *zip.Reader) error {
 		if !validName(n) || folded[key] || !validType {
 			return fmt.Errorf("unsafe or duplicate archive entry %q", f.Name)
 		}
+		// 常规归档只用 Store 和 Deflate。其它方法请 zip.Reader 确认有解码器，
+		// 不读取内容，避免把当前 Runtime 无法还原的 ZIP 当成恢复点。
+		if !dir && f.Method != zip.Store && f.Method != zip.Deflate {
+			reader, err := f.Open()
+			if err != nil {
+				return fmt.Errorf("open archive entry %q: %w", n, err)
+			}
+			if err := reader.Close(); err != nil {
+				return err
+			}
+		}
 		seen[n] = dir
 		folded[key] = true
 	}
