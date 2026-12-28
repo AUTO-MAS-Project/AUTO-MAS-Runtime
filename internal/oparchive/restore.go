@@ -21,44 +21,79 @@ func (e *CleanupPending) Unwrap() error { return e.Cause }
 
 // Restore 每次重试都重放整批已校验数据，即使上次在两次改名之间中断。
 func Restore(ctx context.Context, layout *config.Layout, root, id string, r Record, auditor filesystem.Auditor) (err error) {
-	root = filepath.Clean(root)
-	if _, err := archiveDir(root, id, false); err != nil {
+	staged, err := StageRestore(ctx, layout, root, id, r, auditor)
+	if err != nil {
 		return err
 	}
-	if err := checkRecord(id, r); err != nil {
+	defer func() { err = staged.Finish(err) }()
+	return staged.Install(ctx)
+}
+
+// ErrRestoreWorkspace 区分可重试的暂存写入失败与损坏的归档。
+var ErrRestoreWorkspace = errors.New("restore workspace unavailable")
+
+// StagedRestore 在环境回退和数据换入之间保留同一份已校验的展开数据。
+type StagedRestore struct {
+	workspace restoreWorkspace
+	path      string
+	clean     func() error
+}
+
+func (s *StagedRestore) Install(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	return s.workspace.install(ctx, s.path, os.Rename)
+}
+
+// Finish 合并清理错误。只有安装成功后才可报告 CleanupPending。
+func (s *StagedRestore) Finish(err error) error {
+	if cleanup := s.clean(); cleanup != nil {
+		if err == nil {
+			return &CleanupPending{Cause: cleanup}
+		}
+		return errors.Join(err, cleanup)
+	}
+	return err
+}
+
+// StageRestore 在改动任何现役目录前完成摘要、空间、路径和解压校验。
+func StageRestore(ctx context.Context, layout *config.Layout, root, id string, r Record, auditor filesystem.Auditor) (*StagedRestore, error) {
+	root = filepath.Clean(root)
+	if _, err := archiveDir(root, id, false); err != nil {
+		return nil, err
+	}
+	if err := checkRecord(id, r); err != nil {
+		return nil, err
 	}
 	operator, err := filesystem.New(ctx, layout, auditor)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("%w: %w", ErrRestoreWorkspace, err)
 	}
 	dataLayout, err := config.NewLayout(root, root)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("%w: %w", ErrRestoreWorkspace, err)
 	}
 	workspace := restoreWorkspace{dataLayout, operator, id}
 	staged, clean, err := workspace.temporaryDirectory(ctx, ".operation-restore-"+id+"-")
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("%w: %w", ErrRestoreWorkspace, err)
 	}
-	defer func() {
-		if e := clean(); e != nil {
-			if err == nil {
-				err = &CleanupPending{Cause: e}
-			} else {
-				err = errors.Join(err, e)
-			}
-		}
-	}()
-	if _, _, err := checkArchive(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, func(z *zip.Reader) error {
+	plan := &StagedRestore{workspace: workspace, path: staged, clean: clean}
+	if _, _, err := checkArchive(ctx, filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, func(z *zip.Reader) error {
 		if err := checkRestoreSpace(ctx, root, z); err != nil {
 			return err
 		}
-		return visit(z, staged)
-	}); err != nil {
+		err := visit(ctx, z, staged)
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			return fmt.Errorf("%w: %w", ErrRestoreWorkspace, err)
+		}
 		return err
+	}); err != nil {
+		return nil, plan.Finish(err)
 	}
-	return workspace.install(ctx, staged, os.Rename)
+	return plan, nil
 }
 
 type restoreWorkspace struct {
@@ -81,7 +116,7 @@ func (w restoreWorkspace) temporaryDirectory(ctx context.Context, prefix string)
 		return "", nil, fmt.Errorf("inspect restore directory %q: %w", dir, filesystem.ErrIdentityChanged)
 	}
 	return dir, func() error {
-		_, err := w.operator.RemoveTree(ctx, filesystem.DeleteRequest{
+		_, err := w.operator.RemoveTree(context.WithoutCancel(ctx), filesystem.DeleteRequest{
 			Kind:             filesystem.DeleteOperationRestore,
 			Target:           dir,
 			OperationID:      w.id,

@@ -23,11 +23,7 @@ func retainCurrent(ctx context.Context, l *config.Layout, root string, m manifes
 	result["recoveryResult"] = "retained_current"
 	result["dataRestored"] = false
 	// 生命周期模式的停稳摘要描述拆卸后的数据，不能用来决定是否恢复原归档。
-	err := oparchive.VerifyRecovery(ctx, root, id, m.Backup)
-	if err != nil {
-		return nil, fail("RESTORE_FAILED", true, err)
-	}
-	if err = oparchive.Restore(ctx, l, root, id, m.Backup, a); err != nil {
+	if err := oparchive.Restore(ctx, l, root, id, m.Backup, a); err != nil {
 		var pending *oparchive.CleanupPending
 		if !errors.As(err, &pending) {
 			return nil, fail("RESTORE_FAILED", true, err)
@@ -96,7 +92,7 @@ func historicalBackup(ctx context.Context, l *config.Layout, root string, m mani
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if oparchive.Verify(root, item.backup.BackupID, item.backup) != nil {
+		if oparchive.Verify(ctx, root, item.backup.BackupID, item.backup) != nil {
 			continue
 		}
 		best = item.backup

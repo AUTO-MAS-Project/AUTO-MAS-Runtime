@@ -3,13 +3,17 @@ package oparchive
 import (
 	"archive/zip"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
@@ -344,7 +348,7 @@ func TestOperationSpace(t *testing.T) {
 	if !errors.Is(err, ErrInsufficientSpace) {
 		t.Fatalf("backup: %v", err)
 	}
-	if err := Verify(root, operationID, r); err != nil {
+	if err := Verify(t.Context(), root, operationID, r); err != nil {
 		t.Fatal(err)
 	}
 	layout := restoreLayout(t, root)
@@ -363,5 +367,69 @@ func TestOperationSpace(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "data/image.png")); err != nil || string(b) != "full" {
 		t.Fatalf("recovery after freeing space: %q %v", b, err)
+	}
+}
+
+func TestSourceRecheck(t *testing.T) {
+	for _, change := range []string{"same-tick", "add", "delete", "replace", "stable", "redirect"} {
+		t.Run(change, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, root, "data/assets/file", "one")
+			dir := filepath.Join(root, "data/assets")
+			p := filepath.Join(dir, "file")
+			stamp := time.Unix(1700000000, 0)
+			if err := os.Chtimes(p, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := make(sourceSnapshot)
+			z := zip.NewWriter(io.Discard)
+			got, err := scanSource(t.Context(), root, z, snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := z.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rows := fmt.Sprintf("config/\ndata/\ndata/assets/\ndata/assets/file\x00%x\nhistory/\n", sha256.Sum256([]byte("one")))
+			if want := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(rows))); got != want {
+				t.Fatalf("watermark = %s, want %s", got, want)
+			}
+			cutoff := stamp.Add(time.Second)
+			switch change {
+			case "same-tick":
+				cutoff = stamp
+				writeFile(t, root, "data/assets/file", "two")
+				if err := os.Chtimes(p, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			case "add":
+				if err := os.Mkdir(filepath.Join(dir, "added"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "delete":
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+			case "replace", "redirect":
+				old := filepath.Join(root, "old")
+				if err := os.Rename(dir, old); err != nil {
+					t.Fatal(err)
+				}
+				if change == "replace" {
+					writeFile(t, root, "data/assets/file", "one")
+				} else {
+					replaceWithDirectoryLink(t, old, dir)
+				}
+			case "stable":
+				// 已验证的旧条目不会重新读取内容或比较行摘要。
+				item := snapshot["data/assets/file"]
+				item.row = ""
+				snapshot["data/assets/file"] = item
+			}
+			err = snapshot.recheck(t.Context(), root, cutoff)
+			if (err == nil) != (change == "stable") {
+				t.Fatalf("recheck %s = %v", change, err)
+			}
+		})
 	}
 }

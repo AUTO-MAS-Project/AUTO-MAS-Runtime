@@ -1,11 +1,18 @@
 package handoff
 
 import (
+	"archive/zip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -720,7 +727,134 @@ func TestOperationBackupRotation(t *testing.T) {
 	if _, err := os.Stat(paths["6"]); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("old restore point not retired: %v", err)
 	}
-	if err := oparchive.Verify(f.data, opID, f.m.Backup); err != nil {
+	if err := oparchive.Verify(t.Context(), f.data, opID, f.m.Backup); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// 独立压缩方法只透传字节，统计实际解压次数，不依赖耗时或文件缓存。
+var registerProbe sync.Once
+var decompressions atomic.Int32
+
+func TestArchivePasses(t *testing.T) {
+	const method = 50001
+	registerProbe.Do(func() {
+		zip.RegisterDecompressor(method, func(r io.Reader) io.ReadCloser {
+			decompressions.Add(1)
+			return io.NopCloser(r)
+		})
+	})
+	for _, action := range []string{"recover", "retain", "legacy", "rotation", "stage-write"} {
+		t.Run(action, func(t *testing.T) {
+			f := setup(t)
+			p := filepath.Join(f.data, f.m.Backup.ArchivePath)
+			old, err := zip.OpenReader(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			comment := old.Comment
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.Create(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := sha256.New()
+			z := zip.NewWriter(io.MultiWriter(file, h))
+			z.RegisterCompressor(method, func(w io.Writer) (io.WriteCloser, error) { return probeWriter{w}, nil })
+			if err := z.SetComment(comment); err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []string{"config", "data", "history"} {
+				if _, err := z.Create(dir + "/"); err != nil {
+					t.Fatal(err)
+				}
+				name := dir + "/file"
+				if action == "stage-write" && dir == "data" {
+					// 归档可读，但目标卷无法创建超长的单个文件名。
+					name = dir + "/" + strings.Repeat("x", 256)
+				}
+				w, err := z.CreateHeader(&zip.FileHeader{Name: name, Method: method})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.WriteString(w, dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := errors.Join(z.Close(), file.Close()); err != nil {
+				t.Fatal(err)
+			}
+			f.m.Backup.ArchiveSHA256 = fmt.Sprintf("sha256:%x", h.Sum(nil))
+			decompressions.Store(0)
+			want := int32(0)
+			switch action {
+			case "stage-write":
+				f.m.Stage = "rolling_back"
+				put(t, filepath.Join(f.data, "config/file"), "dirty")
+				_, err := f.run(t, "recover")
+				requireCode(t, err, "RESTORE_FAILED")
+				checkText(t, filepath.Join(f.data, "config/file"), "dirty")
+				return
+			case "recover", "retain":
+				if action == "retain" {
+					f.m.Kind = "full_upgrade"
+				}
+				f.m.Stage = "rolling_back"
+				put(t, filepath.Join(f.data, "config/file"), "dirty")
+				f.success(t, "recover")
+				checkText(t, filepath.Join(f.data, "config/file"), "config")
+				want = 3
+			case "legacy":
+				f.m.Backup.Executor = "python_online"
+				f.m.Backup.VerifiedAtStop = "pending"
+				r, err := oparchive.Backup(t.Context(), f.data, opID, &f.m.Backup)
+				if err != nil || r.VerifiedAtStop != "reused" {
+					t.Fatalf("reuse = %+v, %v", r, err)
+				}
+			case "rotation":
+				f.m.Stage, f.m.Status = "completed", "ready"
+				for _, suffix := range []string{"1", "2"} {
+					prior := f.m
+					prior.OperationID = opID[:25] + suffix
+					prior.Backup, err = oparchive.Backup(t.Context(), f.data, prior.OperationID, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					prior.Backup.CompletedAt = "2020-01-01T00:00:0" + suffix + "Z"
+					b, err := json.Marshal(prior)
+					if err != nil {
+						t.Fatal(err)
+					}
+					put(t, filepath.Join(f.l.OperationsDir(), "history", prior.OperationID+".json"), string(b))
+				}
+				if got := rotateBackups(t.Context(), f.l, f.data, f.m)["removedBackups"]; got != 1 {
+					t.Fatalf("removed = %v", got)
+				}
+			}
+			if got := decompressions.Load(); got != want {
+				t.Fatalf("decompressed %d entries, want %d", got, want)
+			}
+		})
+	}
+}
+
+type probeWriter struct{ io.Writer }
+
+func (probeWriter) Close() error { return nil }
+
+func TestRecoveryBeforeMove(t *testing.T) {
+	f := setup(t)
+	f.success(t, "swap")
+	f.m.Stage = "rolling_back"
+	put(t, filepath.Join(f.data, f.m.Backup.ArchivePath), "broken")
+	put(t, filepath.Join(f.data, "config/file"), "live")
+	_, err := f.run(t, "recover")
+	requireCode(t, err, "BACKUP_INVALID")
+	checkText(t, filepath.Join(f.data, "config/file"), "live")
+	checkText(t, filepath.Join(f.l.VenvDir(), "version"), "new")
+	if paths, err := filepath.Glob(filepath.Join(f.data, ".operation-restore-*")); err != nil || len(paths) != 0 {
+		t.Fatalf("restore residue = %v, %v", paths, err)
 	}
 }

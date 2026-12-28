@@ -56,6 +56,8 @@ func operationGroup(deps *deps) *cobra.Command {
 				return sessionSuccess{}, &commandError{code: protocol.CodeMutationInProgress, stage: protocol.StageWorkspaceVerify, message: "无法独占交接锁，请退出其他启动进程后重试", cause: err}
 			}
 			defer lock.Close()
+			releaseProof := handoff.HoldStopProof(layout)
+			defer releaseProof()
 			if closeErr != nil {
 				return sessionSuccess{}, closeErr
 			}

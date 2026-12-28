@@ -91,6 +91,18 @@ func archiveDir(root, id string, create bool) (string, error) {
 	return dir, nil
 }
 
+type cancelReader struct {
+	cancel func() error
+	r      io.Reader
+}
+
+func (r cancelReader) Read(b []byte) (int, error) {
+	if err := r.cancel(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(b)
+}
+
 func digest(r io.Reader) (string, error) {
 	h := sha256.New()
 	if _, err := io.Copy(h, r); err != nil {
@@ -125,80 +137,6 @@ func windowsDevice(part string) bool {
 		return len(suffix) == 1 && strings.ContainsRune("123456789¹²³", suffix[0])
 	}
 	return false
-}
-
-// scan reads physical files, including SQLite sidecars, under the caller's exclusion of writers.
-// Its sorted rows have the same encoding as the Python snapshot watermark.
-func scan(ctx context.Context, root string, z *zip.Writer) (string, error) {
-	rows := map[string]string{}
-	for _, dir := range directories {
-		err := filepath.WalkDir(filepath.Join(root, dir), func(filename string, entry fs.DirEntry, err error) error {
-			if cancelErr := ctx.Err(); cancelErr != nil {
-				return cancelErr
-			}
-			rel, relErr := filepath.Rel(root, filename)
-			if relErr != nil {
-				return relErr
-			}
-			name := filepath.ToSlash(rel)
-			missing := name == dir && errors.Is(err, fs.ErrNotExist)
-			if err != nil && !missing {
-				return err
-			}
-			if !validName(name) {
-				return fmt.Errorf("unsafe source name %q", name)
-			}
-			if missing || entry.IsDir() {
-				rows[name] = name + "/\n"
-				if z != nil {
-					_, err := z.Create(name + "/")
-					return err
-				}
-				return nil
-			}
-			if !entry.Type().IsRegular() || name == dir {
-				return fmt.Errorf("unexpected source type %q", name)
-			}
-			f, err := os.Open(filepath.Join(root, filepath.FromSlash(name)))
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			h := sha256.New()
-			var out io.Writer = h
-			if z != nil {
-				info, err := f.Stat()
-				if err != nil {
-					return err
-				}
-				header := &zip.FileHeader{Name: name, Method: zip.Deflate}
-				header.SetMode(info.Mode().Perm())
-				w, err := z.CreateHeader(header)
-				if err != nil {
-					return err
-				}
-				out = io.MultiWriter(h, w)
-			}
-			if _, err := io.Copy(out, f); err != nil {
-				return err
-			}
-			rows[name] = fmt.Sprintf("%s\x00%x\n", name, h.Sum(nil))
-			return nil
-		})
-		if err != nil {
-			return "", err
-		}
-	}
-	names := make([]string, 0, len(rows))
-	for name := range rows {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	h := sha256.New()
-	for _, name := range names {
-		io.WriteString(h, rows[name])
-	}
-	return fmt.Sprintf("sha256:%x", h.Sum(nil)), nil
 }
 
 // validateEntries 在读取或解压内容之前校验整个归档命名空间。
@@ -239,11 +177,11 @@ func validateEntries(z *zip.Reader) error {
 	return nil
 }
 
-func visit(z *zip.Reader, dest string) error {
-	if err := validateEntries(z); err != nil {
-		return err
-	}
+func visit(ctx context.Context, z *zip.Reader, dest string) error {
 	for _, f := range z.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		n := filepath.Join(dest, filepath.FromSlash(f.Name))
 		if f.Mode().IsDir() {
 			if dest != "" {
@@ -253,14 +191,14 @@ func visit(z *zip.Reader, dest string) error {
 			}
 			continue
 		}
-		if err := consume(f, n, dest != ""); err != nil {
+		if err := consume(ctx, f, n, dest != ""); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func consume(f *zip.File, name string, extract bool) error {
+func consume(ctx context.Context, f *zip.File, name string, extract bool) error {
 	r, err := f.Open()
 	if err != nil {
 		return err
@@ -274,22 +212,18 @@ func consume(f *zip.File, name string, extract bool) error {
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(w, r)
+		_, err = io.Copy(w, cancelReader{ctx.Err, r})
 		if err == nil {
 			err = w.Sync()
 		}
 		return errors.Join(err, w.Close())
 	}
-	_, err = io.Copy(io.Discard, r)
+	_, err = io.Copy(io.Discard, cancelReader{ctx.Err, r})
 	return err
 }
 
-func inspect(filename, want, dest string) (sum, comment string, err error) {
-	return checkArchive(filename, want, func(z *zip.Reader) error { return visit(z, dest) })
-}
-
-// 归档哈希和目录校验使用同一个打开的文件。历史备份筛选和实际还原还会逐项读出内容。
-func checkArchive(filename, want string, check func(*zip.Reader) error) (sum, comment string, err error) {
+// 摘要与目录校验使用同一个句柄。只有显式核验和恢复需要解压条目。
+func checkArchive(ctx context.Context, filename, want string, check func(*zip.Reader) error) (sum, comment string, err error) {
 	info, err := os.Lstat(filename)
 	if err != nil {
 		return "", "", err
@@ -302,22 +236,31 @@ func checkArchive(filename, want string, check func(*zip.Reader) error) (sum, co
 		return "", "", err
 	}
 	defer f.Close()
-	info, err = f.Stat()
+	opened, err := f.Stat()
 	if err != nil {
 		return "", "", err
 	}
-	sum, err = digest(f)
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return "", "", errors.New("archive changed while opening")
+	}
+	z, err := zip.NewReader(f, opened.Size())
+	if err != nil {
+		return "", "", err
+	}
+	if err := validateEntries(z); err != nil {
+		return "", "", err
+	}
+	sum, err = digest(cancelReader{ctx.Err, f})
 	if err != nil {
 		return "", "", err
 	}
 	if want != "" && want != sum {
 		return "", "", errors.New("archive SHA-256 mismatch")
 	}
-	z, err := zip.NewReader(f, info.Size())
-	if err != nil {
-		return "", "", err
+	if check != nil {
+		err = check(z)
 	}
-	return sum, z.Comment, check(z)
+	return sum, z.Comment, err
 }
 
 func checkRecord(id string, r Record) error {
@@ -345,28 +288,28 @@ func checkRecord(id string, r Record) error {
 	return nil
 }
 
-func Verify(root, id string, r Record) error {
-	return verify(root, id, r, func(z *zip.Reader) error { return visit(z, "") })
+func Verify(ctx context.Context, root, id string, r Record) error {
+	return verify(ctx, root, id, r, func(z *zip.Reader) error { return visit(ctx, z, "") })
 }
 
 // VerifyRecovery 在旧环境移动之前核验同批归档和解压所需空间。
 func VerifyRecovery(ctx context.Context, root, id string, r Record) error {
-	return verify(root, id, r, func(z *zip.Reader) error {
+	return verify(ctx, root, id, r, func(z *zip.Reader) error {
 		if err := checkRestoreSpace(ctx, root, z); err != nil {
 			return err
 		}
-		return visit(z, "")
+		return visit(ctx, z, "")
 	})
 }
 
-func verify(root, id string, r Record, check func(*zip.Reader) error) error {
+func verify(ctx context.Context, root, id string, r Record, check func(*zip.Reader) error) error {
 	if _, err := archiveDir(root, id, false); err != nil {
 		return err
 	}
 	if err := checkRecord(id, r); err != nil {
 		return err
 	}
-	_, _, err := checkArchive(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, check)
+	_, _, err := checkArchive(ctx, filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, check)
 	return err
 }
 
@@ -383,12 +326,9 @@ func VerifyAtStop(ctx context.Context, root, id string, r Record) error {
 	if r.VerifiedAtStop == "pending" {
 		return errors.New("backup has not been verified at stop")
 	}
-	// 停稳备份由本进程写出并记录 SHA-256，复用的在线备份已经逐项读过。
+	// 停稳备份由本进程写出并记录 SHA-256，复用的在线备份已由旧端逐项校验。
 	// 复核相同字节、目录结构与三目录水位即可，无需再次解压到空设备。
-	_, watermark, err := checkArchive(filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, func(z *zip.Reader) error {
-		if err := validateEntries(z); err != nil {
-			return err
-		}
+	_, watermark, err := checkArchive(ctx, filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, func(z *zip.Reader) error {
 		return checkRestoreSpace(ctx, root, z)
 	})
 	if err != nil {
@@ -433,7 +373,7 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 			}
 			return result, nil
 		}
-		_, watermark, err := inspect(dest, online.ArchiveSHA256, "")
+		_, watermark, err := checkArchive(ctx, dest, online.ArchiveSHA256, nil)
 		if err == nil && watermark != "" {
 			current, err := scan(ctx, root, nil)
 			if err != nil {
@@ -459,7 +399,9 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	archiveHash := sha256.New()
 	z := zip.NewWriter(io.MultiWriter(tmp, archiveHash))
 	z.RegisterCompressor(zip.Deflate, func(w io.Writer) (io.WriteCloser, error) { return flate.NewWriter(w, flate.BestSpeed) })
-	captured, err := scan(ctx, root, z)
+	cutoff := time.Now().Add(-2 * time.Second)
+	snapshot := make(sourceSnapshot)
+	captured, err := scanSource(ctx, root, z, snapshot)
 	if err == nil {
 		err = z.SetComment(captured)
 	}
@@ -467,12 +409,8 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	if err != nil {
 		return Record{}, err
 	}
-	current, err := scan(ctx, root, nil)
-	if err != nil {
+	if err := snapshot.recheck(ctx, root, cutoff); err != nil {
 		return Record{}, err
-	}
-	if current != captured {
-		return Record{}, errors.New("source changed during quiescent backup")
 	}
 	// 发布前仍检查目录、重名和数据库伴随文件。换入前 VerifyAtStop 复核原字节的 SHA-256。
 	archive, err := zip.OpenReader(tmp.Name())
