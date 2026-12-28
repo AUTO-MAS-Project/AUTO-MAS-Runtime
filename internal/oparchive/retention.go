@@ -8,6 +8,11 @@ import (
 	"path/filepath"
 )
 
+// VerifyRetained 对已停稳的历史记录核验 SHA-256 和归档目录结构，不重复解压内容。
+func VerifyRetained(ctx context.Context, root string, r Record) error {
+	return verify(ctx, root, r.BackupID, r, nil)
+}
+
 // RemoveExpired 仅在固定备份目录移除与结案记录匹配的单个归档。
 func RemoveExpired(ctx context.Context, root string, r Record) error {
 	dir, err := archiveDir(root, r.BackupID, false)
@@ -38,7 +43,7 @@ func RemoveExpired(ctx context.Context, root string, r Record) error {
 	if statErr != nil || !os.SameFile(before, info) {
 		return errors.Join(fs.ErrInvalid, statErr, file.Close())
 	}
-	sum, readErr := digest(file)
+	sum, readErr := digest(cancelReader{ctx.Err, file})
 	if err := errors.Join(readErr, file.Close(), ctx.Err()); err != nil {
 		return err
 	}

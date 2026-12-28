@@ -261,10 +261,6 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 		if retain {
 			return retainCurrent(ctx, l, dataRoot, m, auditor, result)
 		}
-		// 保留现役时 retainCurrent 已核对同批备份。仅在换回旧环境之前做独立的完整核验。
-		if err := oparchive.VerifyRecovery(ctx, dataRoot, id, m.Backup); err != nil {
-			return nil, fail("BACKUP_INVALID", false, err)
-		}
 		if m.Status != "in_progress" || !m.Backup.RestoreRequiredBeforeConfigLoad {
 			return nil, fail("INVALID_STAGE", false, errors.New("offline recovery requires a backup"))
 		}
@@ -277,7 +273,7 @@ func Run(ctx context.Context, l *config.Layout, dataRoot, id, action string, aud
 	return activate(ctx, l, m, action, auditor, result, verifyCandidate, offline, dataRoot)
 }
 
-func activate(ctx context.Context, l *config.Layout, m manifest, action string, auditor filesystem.Auditor, result map[string]any, verifyCandidate VerifyCandidate, offline bool, dataRoot string) (map[string]any, error) {
+func activate(ctx context.Context, l *config.Layout, m manifest, action string, auditor filesystem.Auditor, result map[string]any, verifyCandidate VerifyCandidate, offline bool, dataRoot string) (out map[string]any, err error) {
 	id := m.OperationID
 	first := m.Kind == "first_run"
 	rollback := action == "recover"
@@ -419,7 +415,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		} else if len(moves) > 0 && revoked == nil {
 			err = oparchive.VerifyRecovery(ctx, dataRoot, id, m.Backup)
 		} else {
-			err = oparchive.Verify(dataRoot, id, m.Backup)
+			err = oparchive.Verify(ctx, dataRoot, id, m.Backup)
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -479,6 +475,27 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 	if e != nil {
 		return nil, e
 	}
+	// 状态、撤包结果和所有目录移动计划均已确认，首次移动前才解压并校验。
+	var restore *oparchive.StagedRestore
+	if rollback {
+		restore, err = oparchive.StageRestore(ctx, l, dataRoot, id, m.Backup, auditor)
+		if err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, oparchive.ErrRestoreWorkspace) {
+			return nil, restoreFailure(err)
+		}
+		if err != nil {
+			return nil, fail("BACKUP_INVALID", false, err)
+		}
+		defer func() {
+			if cleanup := restore.Finish(err); err == nil && cleanup != nil {
+				out["cleanupPending"] = true
+			} else {
+				err = cleanup
+			}
+		}()
+	}
 	for _, move := range moves {
 		parent, e := filesystem.EnsureManagedDirectory(ctx, l, filepath.Dir(move.dst))
 		if e != nil {
@@ -501,7 +518,7 @@ func activate(ctx context.Context, l *config.Layout, m manifest, action string, 
 		return map[string]any{"oldBackendExited": true, "nextStage": "preparing", "previousParked": true}, nil
 	}
 	if rollback {
-		if e := oparchive.Restore(ctx, l, dataRoot, id, m.Backup, auditor); e != nil {
+		if e := restore.Install(ctx); e != nil {
 			var pending *oparchive.CleanupPending
 			if !errors.As(e, &pending) {
 				return nil, fail("RESTORE_FAILED", true, e)
@@ -567,6 +584,19 @@ func emptyData(root string) bool {
 		}
 	}
 	return true
+}
+
+// 暂存失败沿用恢复错误码，只有释放空间、调整权限或解除占用后可重试。
+func restoreFailure(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if !errors.Is(err, oparchive.ErrRestoreWorkspace) {
+		return fail("RESTORE_FAILED", true, err)
+	}
+	// Windows 的 ERROR_HANDLE_DISK_FULL 和 ERROR_DISK_FULL。
+	full := errors.Is(err, syscall.ENOSPC) || runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(39)) || errors.Is(err, syscall.Errno(112)))
+	return fail("RESTORE_FAILED", full || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EBUSY) || occupied(err), err)
 }
 
 func occupied(err error) bool {

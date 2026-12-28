@@ -3,13 +3,17 @@ package oparchive
 import (
 	"archive/zip"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
@@ -344,7 +348,7 @@ func TestOperationSpace(t *testing.T) {
 	if !errors.Is(err, ErrInsufficientSpace) {
 		t.Fatalf("backup: %v", err)
 	}
-	if err := Verify(root, operationID, r); err != nil {
+	if err := Verify(t.Context(), root, operationID, r); err != nil {
 		t.Fatal(err)
 	}
 	layout := restoreLayout(t, root)
@@ -363,5 +367,119 @@ func TestOperationSpace(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "data/image.png")); err != nil || string(b) != "full" {
 		t.Fatalf("recovery after freeing space: %q %v", b, err)
+	}
+}
+
+func TestSourceRecheck(t *testing.T) {
+	for _, change := range []string{"same-tick", "add", "delete", "replace", "stable", "redirect"} {
+		t.Run(change, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, root, "data/assets/file", "one")
+			dir := filepath.Join(root, "data/assets")
+			p := filepath.Join(dir, "file")
+			stamp := time.Unix(1700000000, 0)
+			if err := os.Chtimes(p, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := make(sourceSnapshot)
+			z := zip.NewWriter(io.Discard)
+			got, err := scanSource(t.Context(), root, z, snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := z.Close(); err != nil {
+				t.Fatal(err)
+			}
+			rows := fmt.Sprintf("config/\ndata/\ndata/assets/\ndata/assets/file\x00%x\nhistory/\n", sha256.Sum256([]byte("one")))
+			if want := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(rows))); got != want {
+				t.Fatalf("watermark = %s, want %s", got, want)
+			}
+			cutoff := stamp.Add(time.Second)
+			switch change {
+			case "same-tick":
+				cutoff = stamp
+				writeFile(t, root, "data/assets/file", "two")
+				if err := os.Chtimes(p, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+			case "add":
+				if err := os.Mkdir(filepath.Join(dir, "added"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "delete":
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+			case "replace", "redirect":
+				old := filepath.Join(root, "old")
+				if err := os.Rename(dir, old); err != nil {
+					t.Fatal(err)
+				}
+				if change == "replace" {
+					writeFile(t, root, "data/assets/file", "one")
+				} else {
+					replaceWithDirectoryLink(t, old, dir)
+				}
+			case "stable":
+				// 已验证的旧条目不会重新读取内容或比较行摘要。
+				item := snapshot["data/assets/file"]
+				item.row = ""
+				snapshot["data/assets/file"] = item
+			}
+			err = snapshot.recheck(t.Context(), root, cutoff)
+			if (err == nil) != (change == "stable") {
+				t.Fatalf("recheck %s = %v", change, err)
+			}
+		})
+	}
+}
+
+func TestOnlineUnsupportedMethod(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "data/file", "hello")
+	r, err := Backup(t.Context(), root, operationID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Executor = "python_online"
+	r.VerifiedAtStop = "pending"
+	watermark, err := scan(t.Context(), root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Create(filepath.Join(root, r.ArchivePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.New()
+	z := zip.NewWriter(io.MultiWriter(file, hash))
+	if err := z.SetComment(watermark); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range directories {
+		if _, err := z.Create(dir + "/"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// ZIP 方法 12 为 BZIP2，标准库 archive/zip 未注册其解码器。
+	if _, err := z.CreateRaw(&zip.FileHeader{Name: "data/file", Method: 12}); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(z.Close(), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	r.ArchiveSHA256 = fmt.Sprintf("sha256:%x", hash.Sum(nil))
+	lifecycle := r
+	lifecycle.Lifecycle = true
+	lifecycle.PostDigest = watermark
+	if _, err := Backup(t.Context(), root, operationID, &lifecycle); !errors.Is(err, zip.ErrAlgorithm) {
+		t.Errorf("lifecycle: got %v, want unsupported compression", err)
+	}
+	fresh, err := Backup(t.Context(), root, operationID, &r)
+	if err != nil || fresh.VerifiedAtStop != "rebacked_up" {
+		t.Fatalf("legacy: got %s, %v, want rebacked_up", fresh.VerifiedAtStop, err)
+	}
+	if err := Verify(t.Context(), root, operationID, fresh); err != nil {
+		t.Fatal(err)
 	}
 }

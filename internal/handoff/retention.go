@@ -81,7 +81,7 @@ func rotateBackups(ctx context.Context, l *config.Layout, root string, active ma
 		}
 		r := it.backup
 		if kept < 2 {
-			if oparchive.Verify(root, r.BackupID, r) == nil {
+			if it.eligible && oparchive.VerifyRetained(ctx, root, r) == nil {
 				kept++
 			}
 			continue
