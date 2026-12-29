@@ -328,13 +328,13 @@ func TestPackageHistory_ProbeCoverageFollowsPolicy(t *testing.T) {
 	}
 	var probes []ProbeResult
 	for _, source := range restricted.Sources() {
-		probes = append(probes, ProbeResult{Source: source, OK: true, BytesPerSecond: 1 << 20})
+		probes = append(probes, ProbeResult{Source: source, OK: true, BytesPerSecond: 1 << 20, AcceptRanges: source.Key() == "tencent"})
 	}
 	snapshot := only.RecordProbe(t.Context(), probes)
 	if !only.Plans(t.Context(), restricted).HasRecentProbe || h.Plans(t.Context(), full).HasRecentProbe {
 		t.Fatal("mirror-only snapshot incorrectly applied to a different source list")
 	}
-	// 老版本摘要缺少 Range 标志，仍然能证明该源已测过。
+	// 成功但没有 Range 标志的旧摘要需要补测。明确不支持的 false 则是完整记录。
 	state := snapshot.Sources["aliyun"]
 	state.AcceptRanges = nil
 	snapshot.Sources["aliyun"] = state
@@ -343,8 +343,9 @@ func TestPackageHistory_ProbeCoverageFollowsPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	writePackageHistory(t, only, string(data))
-	if !only.Plans(t.Context(), restricted).HasRecentProbe {
-		t.Fatal("missing Range flag invalidated recent probe coverage")
+	plans := only.Plans(t.Context(), restricted)
+	if plans.HasRecentProbe || plans.AcceptRanges["aliyun"] || !plans.AcceptRanges["tencent"] {
+		t.Fatalf("unknown Range should trigger a probe without losing known capabilities: recent=%v, ranges=%v", plans.HasRecentProbe, plans.AcceptRanges)
 	}
 }
 

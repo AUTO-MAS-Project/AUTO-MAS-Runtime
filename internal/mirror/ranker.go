@@ -194,7 +194,7 @@ func (r *Ranker) Results(kind Kind, policy Policy) []ProbeResult {
 	return r.cache.measurements(key, round.generation)
 }
 
-// ProbeTime 为依赖同步的健康记录提供与进程探测缓存相同的时钟。
+// ProbeTime 是包源测量的时钟。独立读写同一份 PackageHistory 时也应使用这个时钟。
 func (r *Ranker) ProbeTime() time.Time {
 	return r.cache.now()
 }
@@ -208,13 +208,14 @@ func PackageProbeTarget(path string) ProbeTarget {
 	return ProbeTarget{Kind: KindPackageIndex, Path: path, WindowBytes: DefaultProbeWindowBytes}
 }
 
-// ProbePackages 执行有界制品探测。测速与缓存锁互不重叠，写入失败时保留本轮实测顺序。
+// ProbePackages 执行有界制品探测。测量、健康记录与排序统一使用 ProbeTime，不修改调用方的 h.Clock。
+// 测速与缓存锁互不重叠，写入失败时保留本轮实测顺序。
 func (r *Ranker) ProbePackages(ctx context.Context, h PackageHistory, path string) (PackagePlans, error) {
 	target := PackageProbeTarget(path)
 	return r.packagePlans(ctx, h, &target)
 }
 
-// CachedPackages 供没有可规划制品的依赖同步复用实测顺序，不为此发起网络请求。
+// CachedPackages 按 ProbeTime 复用实测顺序，不发起网络请求或更新健康记录。
 func (r *Ranker) CachedPackages(ctx context.Context, h PackageHistory) (PackagePlans, error) {
 	return r.packagePlans(ctx, h, nil)
 }
@@ -228,9 +229,7 @@ func (r *Ranker) packagePlans(ctx context.Context, h PackageHistory, target *Pro
 	if base.Offline() {
 		return h.Plans(ctx, base), nil
 	}
-	if h.Clock == nil {
-		h.Clock = r.ProbeTime
-	}
+	h.Clock = r.ProbeTime
 	ranked, results, err := r.rank(ctx, h.Policy, base, target)
 	if err != nil {
 		return PackagePlans{}, err

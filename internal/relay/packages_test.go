@@ -53,3 +53,37 @@ func TestPackageUpstreams_RangePerSource(t *testing.T) {
 		}
 	}
 }
+
+func TestPackageUpstreams_RangeSurvivesCooldown(t *testing.T) {
+	h := relayPackageHistory(t)
+	now := time.Unix(1, 0)
+	h.Clock = func() time.Time { return now }
+	catalog, err := mirror.DefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := mirror.BuildPlan(catalog, h.Policy, mirror.KindPackageIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probes []mirror.ProbeResult
+	for _, src := range base.Sources() {
+		probes = append(probes, mirror.ProbeResult{
+			Source: src, OK: true, BytesPerSecond: 1 << 20,
+			AcceptRanges: src.Key() == "aliyun" || src.Key() == "pypi",
+		})
+	}
+	h.RecordProbe(t.Context(), probes)
+	h.RecordFailure(t.Context(), "pypi", "", "timeout")
+	plans := h.Plans(t.Context(), base)
+	if !plans.HasRecentProbe || plans.Artifacts.Sources()[0].Key() == "pypi" {
+		t.Fatal("cooldown should demote pypi without triggering a full probe")
+	}
+	// 常驻中继只在启动时装入这份快照，冷却到期没有新的 SetUpstreams。
+	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(plans)}
+	now = now.Add(2 * time.Minute)
+	got := e.rangeSources(t.Context(), RoutePackages, newChunkPlan(h.Clock))
+	if len(got) != 2 || got[0].Key != "aliyun" || got[1].Key != "pypi" {
+		t.Fatalf("lost Range capability after cooldown: %+v", got)
+	}
+}

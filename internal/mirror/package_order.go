@@ -31,7 +31,7 @@ func (h PackageHistory) packagePlans(base Plan, snapshot PackageSnapshot, ranked
 	plans := PackagePlans{State: make(map[string]PackageSourceState), AcceptRanges: make(map[string]bool)}
 	now := h.now()
 	pin, _ := h.Policy.Preferred(KindPackageIndex)
-	// 已探测的失败源也算覆盖。只有缺测或没有健康源时才需要重测整组。
+	// 失败源也算已测。成功记录需区分旧版未知与明确不支持 Range。
 	covered, healthy := true, false
 	for _, src := range base.sources {
 		state, ok := snapshot.Sources[src.key]
@@ -42,18 +42,22 @@ func (h PackageHistory) packagePlans(base Plan, snapshot PackageSnapshot, ranked
 			covered = false
 			continue
 		}
-		if state.BytesPerSecond > 0 && !now.Before(state.CooldownUntil) {
-			healthy = true
-			if state.AcceptRanges != nil && *state.AcceptRanges {
-				plans.AcceptRanges[src.key] = true
-			}
+		if state.BytesPerSecond <= 0 {
+			continue
 		}
+		if state.AcceptRanges == nil {
+			covered = false
+			continue
+		}
+		// 冷却只调整优先级。常驻中继到期时不会重新装载 Range 能力。
+		healthy = healthy || !now.Before(state.CooldownUntil)
+		plans.AcceptRanges[src.key] = *state.AcceptRanges
 	}
 	plans.HasRecentProbe = covered && healthy
 	// 与实测排序配套的进程探测优先于磁盘摘要，失败或不支持时也要覆盖旧值。
 	for _, probe := range probes {
 		key := probe.Source.Key()
-		plans.AcceptRanges[key] = probe.OK && probe.AcceptRanges && !now.Before(plans.State[key].CooldownUntil)
+		plans.AcceptRanges[key] = probe.OK && probe.AcceptRanges
 	}
 	plans.Metadata = orderPackages(base, snapshot, now, pin, true)
 	if len(probes) == 0 {

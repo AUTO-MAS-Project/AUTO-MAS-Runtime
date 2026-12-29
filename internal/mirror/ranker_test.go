@@ -238,13 +238,23 @@ func TestRanker_PackageCacheOwnsClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 调用方可能为独立工作区注入不同的墙钟。切换工作区不应误删共享的进程缓存。
-	h := PackageHistory{Clock: func() time.Time { return clock.Now().Add(time.Hour) }}
-	for i, history := range []PackageHistory{h, {}, h, {}} {
+	// 测量、持久化和复读用同一时基，避免调用方墙钟偏移导致刚测出的记录被判为未来或过期。
+	h := testPackageHistory(t)
+	h.Clock = func() time.Time { return clock.Now().Add(-time.Hour) }
+	ahead := h
+	ahead.Clock = func() time.Time { return clock.Now().Add(time.Hour) }
+	for i, history := range []PackageHistory{h, {}, ahead, {}} {
 		plans, err := r.ProbePackages(t.Context(), history, "demo.whl")
 		if err != nil || plans.Artifacts.Sources()[0].Key() != "aliyun" || p.probeCalls() != 1 {
 			t.Fatalf("caller %d changed process cache, probes=%d, want 1, err=%v", i, p.probeCalls(), err)
 		}
+		if !plans.HasRecentProbe || !plans.State["aliyun"].ProbedAt.Equal(clock.Now()) {
+			t.Errorf("caller %d invalidated a fresh measurement: %+v", i, plans.State["aliyun"])
+		}
+	}
+	cached, err := r.CachedPackages(t.Context(), h)
+	if err != nil || !cached.HasRecentProbe || !cached.State["aliyun"].ProbedAt.Equal(clock.Now()) {
+		t.Fatalf("cached history used caller clock: %+v, err=%v", cached.State["aliyun"], err)
 	}
 	clock.Advance(DefaultProbeCacheTTL)
 	if _, err := r.ProbePackages(t.Context(), h, "demo.whl"); err != nil || p.probeCalls() != 2 {
@@ -283,6 +293,9 @@ func TestRanker_PackageCacheKeepsViewsSeparate(t *testing.T) {
 	plans, err = r.CachedPackages(t.Context(), h)
 	if err != nil || plans.Artifacts.Sources()[0].Key() != "aliyun" || p.probeCalls() != 1 {
 		t.Fatalf("cooldown lost live runner-up: %s, probes=%d err=%v", planKeys(plans.Artifacts), p.probeCalls(), err)
+	}
+	if !plans.AcceptRanges["tencent"] {
+		t.Fatal("cooldown erased the live probe's Range capability")
 	}
 	now = now.Add(14 * time.Minute)
 	plans, err = r.CachedPackages(t.Context(), h)
