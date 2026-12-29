@@ -179,6 +179,47 @@ func containsSubstring(value, substring string) bool {
 	})()
 }
 
+func TestProductionEnvironment_CandidateOnlyPlansMetadata(t *testing.T) {
+	layout := newUVTestLayout(t)
+	ranker, err := mirror.NewRanker(mustDefaultCatalog(t), mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		t.Error("candidate solve triggered an artifact probe")
+		return nil, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 同一环境的上一轮同步可能已登记制品目标。
+	ranker.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget("packages/test.whl"))
+	env, err := NewProductionEnvironment(layout, WithProductionRanker(ranker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := env.candidateService()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := mirror.NewPolicy(mirror.PolicySpec{MirrorOnly: true, Preferred: map[mirror.Kind]string{mirror.KindPackageIndex: "tencent"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := mirror.PackageHistory{Layout: layout, Policy: policy}
+	h.RecordFailure(t.Context(), "tencent", "", "timeout")
+	sources, offline, err := service.resolveSources(t.Context(), SolverInput{}, policy, "")
+	if err != nil || offline || len(sources) != 5 || sources[0].Key != "tencent" {
+		t.Fatalf("sources=%+v, offline=%v, err=%v", sources, offline, err)
+	}
+	for _, s := range sources {
+		if s.Key == "pypi" {
+			t.Fatal("mirror-only returned pypi")
+		}
+	}
+	input := SolverInput{Sources: []SolverSource{{Key: "first", SimpleURL: "https://first.example/simple"}, {Key: "tencent", SimpleURL: "https://second.example/simple"}}}
+	sources, _, err = service.resolveSources(t.Context(), input, policy, "")
+	if err != nil || len(sources) != 2 || sources[0] != input.Sources[0] || sources[1] != input.Sources[1] {
+		t.Fatalf("explicit order changed: %+v, %v", sources, err)
+	}
+}
+
 // TestProductionEnvironment_PlannerOptionValidation 锁定生产适配器只接受非空 planner，且不传时构造照旧。
 func TestProductionEnvironment_PlannerOptionValidation(t *testing.T) {
 	t.Parallel()

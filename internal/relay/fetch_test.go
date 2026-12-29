@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
@@ -331,6 +332,113 @@ func TestFetch_UnknownFileProbesSizeAndSkipsChecksum(t *testing.T) {
 	}
 	if got := mirror.count(pythonPath); got != 2 {
 		t.Errorf("python upstream requests = %d, want 2 (HEAD + GET, later requests served from staging)", got)
+	}
+}
+
+func relayPackageHistory(t *testing.T) *mirror.PackageHistory {
+	t.Helper()
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := mirror.NewPolicy(mirror.PolicySpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &mirror.PackageHistory{Layout: layout, Policy: policy}
+}
+
+func TestFetch_SlowPackageStream(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		registered, backup bool
+	}{
+		{"registered", true, true}, {"unregistered", false, true}, {"only source", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := testContent(900<<10, 7)
+			first, backup := newFakeMirror(t, false), newFakeMirror(t, false)
+			first.put(wheelPath, data)
+			backup.put(wheelPath, data)
+			cfg := packagesConfig(nil, first)
+			cfg.Upstreams[RoutePackages][0].Key = "pypi"
+			if tc.backup {
+				cfg.Upstreams[RoutePackages] = append(cfg.Upstreams[RoutePackages], packagesUpstream(backup, "aliyun"))
+			}
+			if tc.registered {
+				cfg.Items = []Item{itemFor(wheelPath[len("packages/"):], data)}
+			}
+			h := relayPackageHistory(t)
+			h.Remember(t.Context(), "ustc", "")
+			cfg.PackageHistory = h
+			f := startFixture(t, fixtureOptions{cfg: cfg}, first, backup)
+			f.clock.setStep(time.Second)
+			response, got := f.get(t, relayPath(wheelPath))
+			if response.StatusCode != http.StatusOK || !bytes.Equal(got, data) {
+				t.Fatalf("status %d bytes %d, want complete wheel", response.StatusCode, len(got))
+			}
+			state := h.Snapshot(t.Context())
+			if state.LastSuccessfulSource != "ustc" || state.Sources["pypi"].LastFailureKind != "slow" {
+				t.Fatalf("slow response promoted or not cooled: %+v", state)
+			}
+			want := "pypi"
+			if tc.backup {
+				want = "aliyun"
+				if state.Sources[want].LastFailureKind != "slow" || backup.countAll() == 0 || len(f.logs.outcomes("pypi")) != 1 || f.logs.outcomes("pypi")[0] != "slow_source" {
+					t.Fatalf("expected slow fallback, got %+v, %v", state, f.logs.outcomes("pypi"))
+				}
+			}
+			if s := f.server.Summary(); s.Files != 1 || s.BySource[want] != int64(len(data)) || len(s.Failures) != 0 {
+				t.Fatalf("summary %+v, want one successful file from %s", s, want)
+			}
+		})
+	}
+}
+
+func TestFetch_UnregisteredProgress(t *testing.T) {
+	bad, good := newFakeMirror(t, false), newFakeMirror(t, false)
+	bad.put(bigWheel, testContent(96<<10, 7))
+	bad.behave(bigWheel, mirrorBehavior{cutAt: 12 << 10})
+	data := testContent(48<<10, 6)
+	good.put(bigWheel, data)
+	f := startFixture(t, fixtureOptions{cfg: packagesConfig(nil, bad, good)}, bad, good)
+	f.clock.setStep(time.Second)
+	response, got := f.get(t, relayPath(bigWheel))
+	if response.StatusCode != http.StatusOK || !bytes.Equal(got, data) {
+		t.Fatalf("body = %d bytes, status = %d", len(got), response.StatusCode)
+	}
+	reports := f.progress.snapshot()
+	if len(reports) < 2 || reports[0].Total != 96<<10 || reports[len(reports)-1].Total != int64(len(data)) {
+		t.Fatalf("HEAD sizes must follow the current source without double counting: %+v", reports)
+	}
+}
+
+func TestFetch_UnregisteredPackagePerSourceLength(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		history *mirror.PackageHistory
+	}{
+		{"without history", nil}, {"with history", &mirror.PackageHistory{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			large, valid := newFakeMirror(t, true), newFakeMirror(t, true)
+			large.put(bigWheel, testContent(256<<10, 5))
+			want := testContent(128<<10, 7)
+			valid.put(bigWheel, want)
+			cfg := chunkedConfig(nil, large, valid)
+			cfg.PackageHistory = tc.history
+			cfg.MaxUnregisteredBytes = int64(len(want))
+			fixture := startFixture(t, fixtureOptions{cfg: cfg}, large, valid)
+			response, got := fixture.get(t, relayPath(bigWheel))
+			if response.StatusCode != http.StatusOK || !bytes.Equal(got, want) {
+				t.Fatalf("status %d bytes %d, want validated backup", response.StatusCode, len(got))
+			}
+			a, b := large.recorded(), valid.recorded()
+			if len(a) != 1 || a[0].method != "HEAD" || len(b) != 2 || b[0].method != "HEAD" || b[1].method != "GET" || b[1].rangeSpec != "" {
+				t.Fatalf("upstream attempts = %v / %v, want per-source HEAD and one whole GET", a, b)
+			}
+		})
 	}
 }
 

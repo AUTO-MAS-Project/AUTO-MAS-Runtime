@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 )
 
 const bigWheel = "packages/ab/cd/4567/big-2.0-cp312-cp312-win_amd64.whl"
@@ -29,7 +31,7 @@ func rangeStart(t *testing.T, spec string) int64 {
 }
 
 func TestFetch_ChunksAcrossRangeSources(t *testing.T) {
-	content := testContent(256<<10, 7)
+	content := testContent(8<<20, 7)
 	item := itemFor(bigWheel[len("packages/"):], content)
 	mirrors := make([]*fakeMirror, 0, 4)
 	gates := make([]chan struct{}, 0, 4)
@@ -42,7 +44,9 @@ func TestFetch_ChunksAcrossRangeSources(t *testing.T) {
 		mirrors = append(mirrors, mirror)
 		gates = append(gates, gate)
 	}
-	fixture := startFixture(t, fixtureOptions{cfg: chunkedConfig([]Item{item}, mirrors...)}, mirrors...)
+	cfg := packagesConfig([]Item{item}, mirrors...)
+	cfg.PackageHistory = &mirror.PackageHistory{}
+	fixture := startFixture(t, fixtureOptions{cfg: cfg}, mirrors...)
 
 	results := fixture.getAsync(relayPath(bigWheel))
 	// barrier：四个 worker 各自拿到第一片并到达上游后才放行，保证每个源都至少服务一片。
@@ -87,6 +91,46 @@ func TestFetch_ChunksAcrossRangeSources(t *testing.T) {
 	final := fixture.progress.snapshot()
 	if len(final) == 0 || final[len(final)-1].Received != int64(len(content)) || final[len(final)-1].Source == "" {
 		t.Errorf("final progress = %+v, want received=%d with a source", final, len(content))
+	}
+}
+
+func TestFetch_ChunkChecksumRetriesIndividually(t *testing.T) {
+	content := testContent(128<<10, 71)
+	bad, good := newFakeMirror(t, true), newFakeMirror(t, true)
+	paths := []string{bigWheel, wheelPath}
+	var items []Item
+	for _, path := range paths {
+		items = append(items, itemFor(strings.TrimPrefix(path, "packages/"), content))
+		bad.put(path, content)
+		good.put(path, content)
+	}
+	cfg := chunkedConfig(items, bad, good)
+	cfg.PackageHistory = relayPackageHistory(t)
+	cfg.Upstreams[RoutePackages][0].Key = "pypi"
+	cfg.Upstreams[RoutePackages][1].Key = "aliyun"
+	f := startFixture(t, fixtureOptions{cfg: cfg}, bad, good)
+	for i, path := range paths {
+		entered, gate := make(chan struct{}, 2), make(chan struct{})
+		bad.behave(path, mirrorBehavior{entered: entered, gate: gate, corrupt: true})
+		good.behave(path, mirrorBehavior{entered: entered, gate: gate})
+		results := f.getAsync(relayPath(path))
+		awaitSignal(t, entered, "first contributor")
+		awaitSignal(t, entered, "second contributor")
+		close(gate)
+		got := awaitResult(t, results, "single source retry")
+		if got.err != nil || got.status != http.StatusOK || !bytes.Equal(got.body, content) {
+			t.Fatalf("attempt %d: status=%d size=%d err=%v", i, got.status, len(got.body), got.err)
+		}
+		if n := len(f.server.fetcher.(*engine).snapshotUpstreams(RoutePackages)); n != 2-i {
+			t.Fatalf("after %d verified mismatches %d upstreams remain", i+1, n)
+		}
+	}
+	state := cfg.PackageHistory.Snapshot(t.Context())
+	if len(state.Sources) != 0 || state.LastSuccessfulSource != "aliyun" {
+		t.Fatalf("checksum mismatch persisted: %+v", state)
+	}
+	if summary := f.server.Summary(); summary.BySource["pypi"] != 0 || summary.BySource["aliyun"] != 2*int64(len(content)) {
+		t.Fatalf("credited invalid bytes: %+v", summary)
 	}
 }
 

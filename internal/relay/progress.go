@@ -93,9 +93,10 @@ func (t *tracker) discard(key fileKey, source string, count int64) {
 	}
 }
 
-// reset 在换源从头取时清掉该文件的进行中字节。
-func (t *tracker) reset(key fileKey) {
+// reset 在换源从头取时一并撤销本次未登记制品的测长，下一源可能返回不同的长度。
+func (t *tracker) reset(key fileKey, temporarySize int64) {
 	t.mu.Lock()
+	t.total -= temporarySize
 	t.inflight[key] = 0
 	delete(t.perSource, key)
 	t.mu.Unlock()

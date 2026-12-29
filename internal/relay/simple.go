@@ -8,10 +8,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // maxSimpleBody 限制索引页体积：真实索引页最多几 MB，超出即视为上游异常。
 const maxSimpleBody = 64 << 20
+
+// 索引首包超时尽快换源，收到正文后沿用普通失速预算。
+const simpleFirstByteTimeout = 3 * time.Second
 
 var errSimpleBodyTooLarge = errors.New("simple index body exceeds limit")
 
@@ -44,17 +48,18 @@ func (e *engine) serveSimple(
 			return
 		}
 		if outcome != "" {
-			e.finishAttempt(&attempt, outcome, startedAt)
+			e.finishAttempt(ctx, RouteSimple, &attempt, outcome, startedAt)
 			attempts = append(attempts, attempt)
 			e.log("warning", "relay simple index attempt failed", attemptLogFields(attempt, RouteSimple, name))
 			continue
 		}
+		if !validProjectIndex(body) {
+			attempt.FailureKind = "invalid_index"
+			e.finishAttempt(ctx, RouteSimple, &attempt, OutcomeNetwork, startedAt)
+			attempts = append(attempts, attempt)
+			continue
+		}
 		if h := e.cfg.PackageHistory; h != nil {
-			if !validProjectIndex(body) {
-				attempt.Outcome = OutcomeNetwork
-				attempts = append(attempts, attempt)
-				continue
-			}
 			h.Remember(ctx, upstream.Key, "")
 		}
 		if upstream.RewriteFrom != "" {
@@ -104,7 +109,7 @@ func (e *engine) fetchIndex(
 	headers map[string]string,
 	diagnostics ...*AttemptOutcome,
 ) ([]byte, string, Outcome) {
-	handle, outcome := e.open(ctx, http.MethodGet, upstream.Base+name, headers, diagnostics...)
+	handle, outcome := e.open(ctx, RouteSimple, http.MethodGet, upstream.Base+name, headers, diagnostics...)
 	if outcome != "" {
 		return nil, "", outcome
 	}
@@ -119,7 +124,7 @@ func (e *engine) fetchIndex(
 		return nil, "", OutcomeNetwork
 	}
 	var buffer bytes.Buffer
-	_, outcome = e.readBody(ctx, handle, &limitedWriter{writer: &buffer, remaining: maxSimpleBody}, 0, func(int64) {}, diagnostics...)
+	_, outcome = e.readBody(ctx, handle, &limitedWriter{writer: &buffer, remaining: maxSimpleBody}, 0, nil, diagnostics...)
 	if outcome != "" {
 		return nil, "", outcome
 	}

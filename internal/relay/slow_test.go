@@ -24,9 +24,13 @@ func TestFetch_SlowChunkSourceIsDemoted(t *testing.T) {
 	// 断言的字节归属才是确定的。
 	fastGate := make(chan struct{})
 	fast.behave(bigWheel, mirrorBehavior{gate: fastGate})
-	releaseFast := gateOnSourceProgress("a", 1024, fastGate)
+	releaseFast := gateOnSourceProgress("pypi", 1024, fastGate)
+	cfg := chunkedConfig([]Item{item}, slow, fast)
+	cfg.PackageHistory = relayPackageHistory(t)
+	cfg.Upstreams[RoutePackages][0].Key = "pypi"
+	cfg.Upstreams[RoutePackages][1].Key = "aliyun"
 	fixture := startFixture(t, fixtureOptions{
-		cfg:  chunkedConfig([]Item{item}, slow, fast),
+		cfg:  cfg,
 		deps: Deps{Progress: releaseFast},
 	}, slow, fast)
 	// 虚拟时钟每读一次前进 1 秒：判慢的最小在飞时长（1.5 s）在两次读取之后即满足；真实时间不参与。
@@ -42,15 +46,19 @@ func TestFetch_SlowChunkSourceIsDemoted(t *testing.T) {
 	if got := slow.count(bigWheel); got != 1 {
 		t.Errorf("slow mirror requests = %d, want exactly the one chunk it stalled on", got)
 	}
+	state := cfg.PackageHistory.Snapshot(t.Context())
+	if state.Sources["pypi"].LastFailureKind != "slow" || state.LastSuccessfulSource != "aliyun" {
+		t.Fatalf("demotion not reflected in package state: %+v", state)
+	}
 	summary := fixture.server.Summary()
 	if summary.Files != 1 || summary.Bytes != int64(len(content)) || len(summary.Failures) != 0 {
 		t.Fatalf("summary = %+v, want one complete file without failures", summary)
 	}
-	if summary.BySource["a"] != 1024 {
-		t.Errorf("slow source credited %d bytes, want the 1024 it delivered before demotion", summary.BySource["a"])
+	if summary.BySource["pypi"] != 1024 {
+		t.Errorf("slow source credited %d bytes, want the 1024 it delivered before demotion", summary.BySource["pypi"])
 	}
-	if summary.BySource["b"] != int64(len(content))-1024 {
-		t.Errorf("fast source credited %d bytes, want the remainder", summary.BySource["b"])
+	if summary.BySource["aliyun"] != int64(len(content))-1024 {
+		t.Errorf("fast source credited %d bytes, want the remainder", summary.BySource["aliyun"])
 	}
 	// 判慢发生在快源完成两片之后（不是收尾）：慢源片的剩余范围（它停住的位置 + 1 KiB 起）回队后位于栈顶，
 	// 快源随后几个请求里就有它（被取消的 worker 要过几个调度点才回队，允许到第 7 个请求，
@@ -76,10 +84,10 @@ func TestFetch_SlowChunkSourceIsDemoted(t *testing.T) {
 		t.Fatal("server fetcher is not the engine")
 	}
 	order := engine.snapshotUpstreams(RoutePackages)
-	if len(order) != 2 || order[0].Key != "b" || order[1].Key != "a" {
+	if len(order) != 2 || order[0].Key != "aliyun" || order[1].Key != "pypi" {
 		t.Fatalf("upstream order after demotion = %+v, want the slow source moved last", order)
 	}
-	if got := fixture.logs.outcomes("a"); len(got) != 0 {
+	if got := fixture.logs.outcomes("pypi"); len(got) != 0 {
 		t.Errorf("slow source recorded failure outcomes %v, want none (demotion is not a failure)", got)
 	}
 }

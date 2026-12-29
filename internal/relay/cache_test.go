@@ -20,7 +20,7 @@ func cacheFixture(t *testing.T, mirror *fakeMirror) *testFixture {
 func TestServer_ClientCacheHeaders(t *testing.T) {
 	mirror := newFakeMirror(t, true)
 	mirror.put("packages/"+cachedWheel, testContent(4096, 1))
-	mirror.put("simple/x/", []byte("<html></html>"))
+	mirror.put("simple/x/", []byte(`<a href="../../packages/`+cachedWheel+`">x</a>`))
 	mirror.put("python/20260807/x.tar.gz", testContent(64, 2))
 	tests := []struct {
 		name        string

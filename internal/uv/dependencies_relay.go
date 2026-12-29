@@ -87,11 +87,17 @@ func (s *DependenciesService) syncWithRelay(
 		}
 		relayLogf(request.RelayLog, "warning", "relay lock planning unavailable; uv retains frozen verification", map[string]any{"failureKind": "lock_plan_invalid"})
 	}
+	if planErr == nil && s.intel != nil && plan.Largest.Path != "" {
+		s.intel.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget(plan.Largest.Path))
+	}
 	sourcePlan, err := s.buildPackageIndexPlan(ctx, request.MirrorPolicy)
 	if err != nil {
 		return DependenciesResult{}, true, err
 	}
-	upstreams := relayUpstreams(sourcePlan, s.results(mirror.KindPackageIndex))
+	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
+	probes := s.results(mirror.KindPackageIndex)
+	history.RecordProbe(ctx, probes)
+	upstreams := relay.PackageUpstreams(history.Plans(ctx, sourcePlan), probes)
 	if len(upstreams[relay.RoutePackages]) == 0 {
 		return DependenciesResult{}, false, nil
 	}
@@ -100,7 +106,7 @@ func (s *DependenciesService) syncWithRelay(
 		items = append(items, relay.Item{Path: artifact.Path, Size: artifact.Size, SHA256: artifact.SHA256})
 	}
 	session, err := s.relay(ctx, relay.Config{
-		PackageHistory: &mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy},
+		PackageHistory: &history,
 		StagingDir:     s.layout.RelayStagingDir(),
 		Upstreams:      upstreams,
 		Items:          items,
@@ -221,38 +227,6 @@ func (s *DependenciesService) results(kind mirror.Kind) []mirror.ProbeResult {
 		return nil
 	}
 	return s.intel.Results(kind)
-}
-
-// relayUpstreams 把包索引源顺序翻译成中继的 packages 与 simple 两条路由上游（增补 2 C17 第 1 条）。
-func relayUpstreams(plan mirror.Plan, probes []mirror.ProbeResult) map[relay.Route][]relay.Upstream {
-	acceptRanges := make(map[string]bool, len(probes))
-	for _, probe := range probes {
-		acceptRanges[probe.Source.Key()] = probe.OK && probe.AcceptRanges
-	}
-	sources := plan.Sources()
-	packages := make([]relay.Upstream, 0, len(sources))
-	simple := make([]relay.Upstream, 0, len(sources))
-	for _, source := range sources {
-		rewrite, ok := source.PackageIndexRewrite()
-		if !ok {
-			continue
-		}
-		packages = append(packages, relay.Upstream{
-			Key:         source.Key(),
-			Base:        rewrite.PackagesBase(),
-			AcceptRange: acceptRanges[source.Key()],
-		})
-		simple = append(simple, relay.Upstream{
-			Key:         source.Key(),
-			Base:        rewrite.SimpleBase() + "/",
-			AcceptRange: acceptRanges[source.Key()],
-			RewriteFrom: rewrite.PackagesBase(),
-		})
-	}
-	return map[relay.Route][]relay.Upstream{
-		relay.RoutePackages: packages,
-		relay.RouteSimple:   simple,
-	}
 }
 
 // dominantSource 返回贡献字节最多的源 key；没有字节记录时返回 relay。

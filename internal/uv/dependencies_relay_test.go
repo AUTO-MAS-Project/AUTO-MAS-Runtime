@@ -165,6 +165,52 @@ func TestDependencies_SyncUsesRelayAndSingleAttempt(t *testing.T) {
 	fixture.assertNoStagingLeftovers(t)
 }
 
+func TestDependencies_RelayOrders(t *testing.T) {
+	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39172"}
+	f := newRelayFixture(t, &fakeRelayFactory{session: session})
+	var targets []mirror.ProbeTarget
+	ranker, err := mirror.NewRanker(f.service.catalog, mirror.WithRankerProbeFunc(func(_ context.Context, plan mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		targets = append(targets, target)
+		var probes []mirror.ProbeResult
+		for _, source := range plan.Sources() {
+			rate := int64(512 << 10)
+			if source.Key() == "aliyun" {
+				rate = 4 << 20
+			}
+			probes = append(probes, mirror.ProbeResult{Source: source, OK: true, BytesPerSecond: rate, TTFB: time.Millisecond, AcceptRanges: source.Key() != "tencent"})
+		}
+		return probes, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.plan, f.service.intel = ranker.PlanFunc(), ranker
+	if _, err = f.service.Sync(t.Context(), f.request(t, mirror.PolicySpec{})); err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || len(session.config.Items) != 1 || targets[0].Path != session.config.Items[0].Path || targets[0].Kind != mirror.KindPackageIndex || targets[0].WindowBytes != 256<<10 {
+		t.Fatalf("lock probes=%+v, items=%+v", targets, session.config.Items)
+	}
+	packages, simple := session.config.Upstreams[relay.RoutePackages], session.config.Upstreams[relay.RouteSimple]
+	if len(packages) != 6 || len(simple) != 6 || packages[0].Key != "aliyun" || simple[0].Key != "pypi" {
+		t.Fatalf("packages=%+v, simple=%+v", packages, simple)
+	}
+	for _, u := range packages {
+		if u.AcceptRange != (u.Key != "tencent") || !strings.HasSuffix(u.Base, "/packages/") {
+			t.Errorf("package upstream=%+v", u)
+		}
+	}
+	for _, u := range simple {
+		if u.AcceptRange || u.RewriteFrom == "" || !strings.HasSuffix(u.Base, "/simple/") {
+			t.Errorf("simple upstream=%+v", u)
+		}
+	}
+	if state := session.config.PackageHistory.Snapshot(t.Context()); state.Sources["aliyun"].BytesPerSecond != 4<<20 {
+		t.Fatalf("probe state=%+v", state)
+	}
+	f.assertRepositoryUntouched(t)
+}
+
 func TestDependencies_RelayLimitsConcurrentDownloads(t *testing.T) {
 	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39172"}
 	fixture := newRelayFixture(t, &fakeRelayFactory{session: session})

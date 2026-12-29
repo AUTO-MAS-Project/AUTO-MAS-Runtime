@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
@@ -134,6 +135,87 @@ func TestSimple_FallsBackToNextUpstream(t *testing.T) {
 	}
 }
 
+func TestSimple_HealthAndFirstByteBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		behavior mirrorBehavior
+		expire   int
+		want     string
+	}{
+		{"headers", mirrorBehavior{gate: make(chan struct{})}, 1, "timeout"},
+		{"first byte", mirrorBehavior{hang: true}, 2, "timeout"},
+		{"rate limited", mirrorBehavior{status: 429}, 0, "http_429"},
+		{"unavailable", mirrorBehavior{status: 503}, 0, "http_5xx"},
+		{"missing", mirrorBehavior{status: 404}, 0, ""},
+		{"invalid index", mirrorBehavior{}, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad, good := newFakeMirror(t, true), newFakeMirror(t, true)
+			bad.put(simplePath, []byte("<html>proxy error</html>"))
+			bad.behave(simplePath, tc.behavior)
+			good.put(simplePath, simpleHTML(good.url()+"/packages/"))
+			cfg := simpleConfig(bad, good)
+			cfg.PackageHistory = relayPackageHistory(t)
+			cfg.Upstreams[RouteSimple][0].Key = "pypi"
+			cfg.Upstreams[RouteSimple][1].Key = "aliyun"
+			// 同一请求按响应头、首字节顺序创建定时器，直接触发指定的一只。
+			n := 0
+			timers := func(delay time.Duration) timer {
+				n++
+				if n != tc.expire {
+					return newRuntimeTimer(delay)
+				}
+				if delay != 3*time.Second {
+					t.Errorf("budget = %v, want 3s", delay)
+				}
+				fired := &fakeTimer{c: make(chan time.Time, 1)}
+				fired.fire()
+				return fired
+			}
+			f := startFixture(t, fixtureOptions{cfg: cfg, internals: internals{timers: timers}}, bad, good)
+			response, body := f.do(t, http.MethodGet, relayPath(simplePath), nil)
+			if response.StatusCode != http.StatusOK || !validProjectIndex(body) || good.countAll() != 1 {
+				t.Fatalf("index response = %d, backup calls = %d", response.StatusCode, good.countAll())
+			}
+			for _, m := range []*fakeMirror{bad, good} {
+				for _, req := range m.recorded() {
+					if req.rangeSpec != "" || req.method != http.MethodGet {
+						t.Fatalf("index used %+v", req)
+					}
+				}
+			}
+			state := cfg.PackageHistory.Snapshot(t.Context())
+			if got := state.Sources["pypi"].LastFailureKind; got != tc.want || state.LastSuccessfulSource != "aliyun" {
+				t.Fatalf("state = %+v, want failure %q and a valid backup", state, tc.want)
+			}
+		})
+	}
+}
+
+func TestSimple_OfficialReturnsAfterCooldown(t *testing.T) {
+	h := relayPackageHistory(t)
+	now := time.Now()
+	h.Clock = func() time.Time { return now }
+	h.RecordFailure(t.Context(), "pypi", "", "timeout")
+	catalog, err := mirror.DefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := mirror.BuildPlan(catalog, h.Policy, mirror.KindPackageIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 启动时官方在冷却组。常驻中继不能等下次重启才恢复撤包核验优先级。
+	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(h.Plans(t.Context(), base), nil)}
+	if got := e.packageQueue(t.Context(), RouteSimple); got[0].Key == "pypi" {
+		t.Fatalf("cooled source first: %+v", got)
+	}
+	now = now.Add(2 * time.Minute)
+	if got := e.packageQueue(t.Context(), RouteSimple); got[0].Key != "pypi" {
+		t.Fatalf("official did not recover: %+v", got)
+	}
+}
+
 func TestSimple_RemembersOnlyValidResponsesAndRereadsHistory(t *testing.T) {
 	root := t.TempDir()
 	layout, err := config.NewLayout(root, root)
@@ -161,10 +243,18 @@ func TestSimple_RemembersOnlyValidResponsesAndRereadsHistory(t *testing.T) {
 	if history.Preferred(t.Context()) != "aliyun" || next.countAll() != 0 {
 		t.Fatal("did not stop at the first valid index")
 	}
+	// 制品或求解刚成功也不能跳过未冷却的官方索引，只有短期故障才下调。
 	get()
 	history.Remember(t.Context(), "tencent", "")
+	official.put(simplePath, simpleHTML(official.url()+"/packages/"))
 	get()
-	if official.countAll() != 1 || first.countAll() != 2 || next.countAll() != 1 {
+	if official.countAll() != 3 || first.countAll() != 2 || next.countAll() != 0 {
+		t.Fatalf("history displaced official metadata: %d/%d/%d", official.countAll(), first.countAll(), next.countAll())
+	}
+	history.RecordFailure(t.Context(), "pypi", "", "timeout")
+	history.RecordFailure(t.Context(), "aliyun", "", "slow")
+	get()
+	if official.countAll() != 3 || first.countAll() != 2 || next.countAll() != 1 {
 		t.Fatalf("request counts = %d/%d/%d", official.countAll(), first.countAll(), next.countAll())
 	}
 }

@@ -164,7 +164,7 @@ func (s *DependenciesService) syncWithMirrors(
 
 	state := mirrorSyncState{}
 	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
-	plan = history.Order(ctx, plan)
+	plan = history.OrderArtifacts(ctx, plan)
 	rotationResult, rotationErr := s.rotator.Run(
 		ctx,
 		plan,

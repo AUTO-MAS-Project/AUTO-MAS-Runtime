@@ -36,44 +36,70 @@ func (h PackageHistory) Plans(ctx context.Context, base Plan) PackagePlans {
 	}
 	order := func(metadata bool) Plan {
 		sources := base.Sources()
-		slices.SortStableFunc(sources, func(a, b Source) int {
-			sa, sb := plans.State[a.key], plans.State[b.key]
-			if d := cmp.Or(
-				prefer(a.key == pin, b.key == pin),
-				prefer(!now.Before(sa.CooldownUntil), !now.Before(sb.CooldownUntil)),
-				prefer(metadata && a.official, metadata && b.official),
-			); d != 0 {
-				return d
-			}
-			// 过期探测不参与比较。探测文件缺失只影响制品顺序，不下调元数据。
-			if !sa.recent(now) {
-				sa = PackageSourceState{}
-			}
-			if !sb.recent(now) {
-				sb = PackageSourceState{}
-			}
-			if d := prefer(sa.BytesPerSecond > 0, sb.BytesPerSecond > 0); d != 0 {
-				return d
-			}
-			if !metadata && sa.BytesPerSecond == 0 {
-				if d := prefer(sa.ProbedAt.IsZero(), sb.ProbedAt.IsZero()); d != 0 {
-					return d
-				}
-			}
-			if metadata && sa.TTFBMs != sb.TTFBMs {
-				return cmp.Compare(sa.TTFBMs, sb.TTFBMs)
-			}
-			return cmp.Or(
-				cmp.Compare(sb.BytesPerSecond, sa.BytesPerSecond),
-				cmp.Compare(sa.TTFBMs, sb.TTFBMs),
-				prefer(a.key == snapshot.LastSuccessfulSource, b.key == snapshot.LastSuccessfulSource),
-			)
-		})
+		slices.SortStableFunc(sources, packageComparator(snapshot, now, pin, metadata))
 		return newPlan(base.kind, sources)
 	}
 	plans.Metadata = order(true)
 	plans.Artifacts = order(false)
 	return plans
+}
+
+// UpstreamOrder 供常驻中继在请求开始时重读健康状态。相同条件保留各路由自己的
+// 现有排名，避免一条路由刚完成的请求改变另一条路由的顺序。
+func (h PackageHistory) UpstreamOrder(ctx context.Context, metadata bool) func(a, b string) int {
+	snapshot := h.Snapshot(ctx)
+	snapshot.LastSuccessfulSource = ""
+	pin, _ := h.Policy.Preferred(KindPackageIndex)
+	compare := packageComparator(snapshot, h.now(), pin, metadata)
+	catalog, err := DefaultCatalog()
+	if err != nil {
+		return func(a, b string) int { return 0 }
+	}
+	lookup := func(key string) Source {
+		if src, ok := catalog.Source(KindPackageIndex, key); ok {
+			return src
+		}
+		return Source{key: key}
+	}
+	return func(a, b string) int {
+		return compare(lookup(a), lookup(b))
+	}
+}
+
+func packageComparator(snapshot PackageSnapshot, now time.Time, pin string, metadata bool) func(a, b Source) int {
+	return func(a, b Source) int {
+		sa, sb := snapshot.Sources[a.key], snapshot.Sources[b.key]
+		if d := cmp.Or(
+			prefer(a.key == pin, b.key == pin),
+			prefer(!now.Before(sa.CooldownUntil), !now.Before(sb.CooldownUntil)),
+			prefer(metadata && a.official, metadata && b.official),
+		); d != 0 {
+			return d
+		}
+		// 过期探测不参与比较。探测文件缺失只影响制品顺序，不下调元数据。
+		if !sa.recent(now) {
+			sa = PackageSourceState{}
+		}
+		if !sb.recent(now) {
+			sb = PackageSourceState{}
+		}
+		if d := prefer(sa.BytesPerSecond > 0, sb.BytesPerSecond > 0); d != 0 {
+			return d
+		}
+		if !metadata && sa.BytesPerSecond == 0 {
+			if d := prefer(sa.ProbedAt.IsZero(), sb.ProbedAt.IsZero()); d != 0 {
+				return d
+			}
+		}
+		if metadata && sa.TTFBMs != sb.TTFBMs {
+			return cmp.Compare(sa.TTFBMs, sb.TTFBMs)
+		}
+		return cmp.Or(
+			cmp.Compare(sb.BytesPerSecond, sa.BytesPerSecond),
+			cmp.Compare(sa.TTFBMs, sb.TTFBMs),
+			prefer(a.key == snapshot.LastSuccessfulSource, b.key == snapshot.LastSuccessfulSource),
+		)
+	}
 }
 
 func (s PackageSourceState) recent(now time.Time) bool {

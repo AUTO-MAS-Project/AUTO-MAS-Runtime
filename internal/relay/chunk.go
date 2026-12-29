@@ -283,11 +283,12 @@ func (p *chunkPlan) credit(key string, count int64) {
 }
 
 // rangeSources 返回该路由中支持 Range 且本文件尚未失败的源；有非慢源时不再分派给本文件内已判慢的源。
-func (e *engine) rangeSources(route Route, plan *chunkPlan) []Upstream {
+func (e *engine) rangeSources(ctx context.Context, route Route, plan *chunkPlan) []Upstream {
+	upstreams := e.packageQueue(ctx, route)
 	var sources, fast []Upstream
 	plan.mu.Lock()
 	failed, slow := plan.failed, plan.slow
-	for _, upstream := range e.snapshotUpstreams(route) {
+	for _, upstream := range upstreams {
 		if !upstream.AcceptRange || failed[upstream.Key] {
 			continue
 		}
@@ -309,7 +310,8 @@ func (e *engine) tryChunked(ctx context.Context, spec fileSpec, part string, pla
 	if spec.size < e.cfg.ChunkThreshold || spec.size <= 0 {
 		return false
 	}
-	if len(e.rangeSources(spec.key.route, plan)) < 2 {
+	sources := e.rangeSources(ctx, spec.key.route, plan)
+	if len(sources) < 2 {
 		return false
 	}
 	file, err := os.OpenFile(part, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600)
@@ -339,11 +341,7 @@ func (e *engine) tryChunked(ctx context.Context, spec fileSpec, part string, pla
 		plan.pending[i], plan.pending[j] = plan.pending[j], plan.pending[i]
 	}
 
-	for plan.remaining() > 0 && ctx.Err() == nil {
-		sources := e.rangeSources(spec.key.route, plan)
-		if len(sources) == 0 {
-			break
-		}
+	for len(sources) > 0 && ctx.Err() == nil {
 		if len(sources) > e.cfg.MaxChunksPerFile {
 			sources = sources[:e.cfg.MaxChunksPerFile]
 		}
@@ -356,9 +354,19 @@ func (e *engine) tryChunked(ctx context.Context, spec fileSpec, part string, pla
 			}(upstream)
 		}
 		workers.Wait()
+		if plan.remaining() == 0 {
+			break
+		}
+		sources = e.rangeSources(ctx, spec.key.route, plan)
+	}
+	// 所有 worker 退出后再落盘，不在分片调度锁内做文件 I/O。
+	if h := e.cfg.PackageHistory; h != nil && spec.key.route == RoutePackages {
+		for key := range plan.slow {
+			h.RecordFailure(ctx, key, "", "slow")
+		}
 	}
 	if plan.remaining() > 0 {
-		e.tracker.reset(spec.key)
+		e.tracker.reset(spec.key, 0)
 		return false
 	}
 	if err := file.Sync(); err != nil {
@@ -368,17 +376,19 @@ func (e *engine) tryChunked(ctx context.Context, spec fileSpec, part string, pla
 	}
 	diagnostic := AttemptOutcome{FailureKind: "checksum_mismatch", Operation: "verify"}
 	if !verifyDigest(file, spec.digest, &diagnostic) {
-		// 分片拼接后无法归因到单个源：所有参与源对本文件失败，但不计入剔除。
-		plan.mu.Lock()
-		for key := range plan.contributions {
-			plan.failed[key] = true
-			attempt := diagnostic
-			attempt.Source, attempt.Outcome = key, OutcomeChecksumMismatch
-			plan.attempts = append(plan.attempts, attempt)
-			delete(plan.contributions, key)
+		// 混合制品无法归因。退回逐源整件校验后才能记错，避免同时剔除健康的参与源。
+		diagnostic.Outcome = OutcomeChecksumMismatch
+		if spec.key.route == RoutePackages {
+			plan.attempts = append(plan.attempts, diagnostic)
+		} else {
+			for key := range plan.contributions {
+				plan.failed[key] = true
+				diagnostic.Source = key
+				plan.attempts = append(plan.attempts, diagnostic)
+			}
 		}
-		plan.mu.Unlock()
-		e.tracker.reset(spec.key)
+		clear(plan.contributions)
+		e.tracker.reset(spec.key, 0)
 		e.log("warning", "relay chunked checksum mismatch", map[string]any{"item": spec.name})
 		return false
 	}
@@ -452,7 +462,7 @@ func (e *engine) chunkWorker(
 		}
 		plan.endAndPush(upstream.Key, &piece)
 		e.tracker.discard(spec.key, upstream.Key, received)
-		e.finishAttempt(&attempt, outcome, startedAt)
+		e.finishAttempt(ctx, spec.key.route, &attempt, outcome, startedAt)
 		plan.markFailed(upstream.Key, outcome, &attempt)
 		fields := attemptLogFields(attempt, spec.key.route, spec.name)
 		fields["start"] = piece.start
@@ -472,7 +482,7 @@ func (e *engine) fetchChunk(
 	diagnostics ...*AttemptOutcome,
 ) (int64, Outcome) {
 	headers := map[string]string{"Range": fmt.Sprintf("bytes=%d-%d", piece.start, piece.end)}
-	handle, outcome := e.open(ctx, http.MethodGet, upstream.Base+spec.key.path, headers, diagnostics...)
+	handle, outcome := e.open(ctx, spec.key.route, http.MethodGet, upstream.Base+spec.key.path, headers, diagnostics...)
 	if outcome != "" {
 		return 0, outcome
 	}
@@ -487,9 +497,10 @@ func (e *engine) fetchChunk(
 		return 0, OutcomeNetwork
 	}
 	writer := io.NewOffsetWriter(file, piece.start)
-	received, outcome := e.readBody(ctx, handle, writer, piece.length(), func(count int64) {
+	received, outcome := e.readBody(ctx, handle, writer, piece.length(), func(count int64) Outcome {
 		e.tracker.add(spec.key, spec.name, upstream.Key, count)
 		plan.progress(upstream.Key, count)
+		return ""
 	}, diagnostics...)
 	if outcome != "" {
 		return received, outcome

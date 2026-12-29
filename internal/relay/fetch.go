@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,12 @@ import (
 )
 
 var errAllSourcesFailed = errors.New("relay: all sources failed")
+
+const (
+	minSlowBytes    = 512 << 10
+	minSlowDuration = 3 * time.Second
+	minPackageRate  = 256 << 10
+)
 
 // fileSpec 描述一次取回的目标：登记过的 Item 带大小与摘要，未登记文件由 HEAD 补大小。
 type fileSpec struct {
@@ -119,7 +126,7 @@ func (e *engine) fetch(ctx context.Context, route Route, path string) (string, e
 	}
 	defer e.releaseSlot()
 	spec := e.describe(route, path)
-	if spec.digest == nil && (route != RoutePackages || e.cfg.PackageHistory == nil) {
+	if spec.digest == nil && route != RoutePackages {
 		spec.size = e.probeSize(ctx, spec.key, e.snapshotUpstreams(route))
 		if spec.size > e.cfg.MaxUnregisteredBytes {
 			return "", errAllSourcesFailed
@@ -196,16 +203,21 @@ func displayName(path string) string {
 // probeSize 仅以同一上游的 HEAD 判断长度。没有可用长度时仍允许 GET。
 func (e *engine) probeSize(ctx context.Context, key fileKey, upstreams []Upstream) int64 {
 	for _, upstream := range upstreams {
-		handle, outcome := e.open(ctx, http.MethodHead, upstream.Base+key.path, nil)
+		attempt := AttemptOutcome{Source: upstream.Key}
+		handle, outcome := e.open(ctx, key.route, http.MethodHead, upstream.Base+key.path, nil, &attempt)
 		if outcome == OutcomeCancelled {
 			break
 		}
 		if outcome != "" {
+			attempt.Outcome = outcome
+			e.recordPackageFailure(ctx, key.route, attempt)
 			continue
 		}
 		response := handle.response
 		handle.close()
 		if response.StatusCode != http.StatusOK {
+			attempt.Outcome, attempt.HTTPStatus = OutcomeHTTPStatus, response.StatusCode
+			e.recordPackageFailure(ctx, key.route, attempt)
 			continue
 		}
 		if !upstream.AcceptRange && strings.EqualFold(response.Header.Get("Accept-Ranges"), "bytes") {
@@ -240,18 +252,13 @@ func (e *engine) setUpstreams(route Route, upstreams []Upstream) {
 	}
 }
 
-// packageQueue 每次请求只排一次顺序，长驻中继也能看到其他进程的成功记录。
+// packageQueue 只重排本路由已有上游，不补回被剔除的源。
 func (e *engine) packageQueue(ctx context.Context, route Route) []Upstream {
 	list := e.snapshotUpstreams(route)
-	if h := e.cfg.PackageHistory; h != nil {
-		preferred := h.Preferred(ctx)
-		for i, s := range list {
-			if s.Key == preferred {
-				copy(list[1:i+1], list[:i])
-				list[0] = s
-				break
-			}
-		}
+	h := e.cfg.PackageHistory
+	if h != nil && (route == RouteSimple || route == RoutePackages) {
+		compare := h.UpstreamOrder(ctx, route == RouteSimple)
+		slices.SortStableFunc(list, func(a, b Upstream) int { return compare(a.Key, b.Key) })
 	}
 	return list
 }
@@ -274,14 +281,14 @@ func (e *engine) markAcceptRange(route Route, key string) {
 }
 
 // 包源按请求开始时的顺序尝试，其他路由跟随实时调速。两者都跳过已失败或被并发剔除的源。
-func (e *engine) nextUpstream(route Route, queue []Upstream, failed map[string]bool) (Upstream, bool) {
+func (e *engine) nextUpstream(route Route, queue []Upstream, failed map[string]bool, current string) (Upstream, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if queue == nil {
 		queue = e.upstreams[route]
 	}
 	for _, upstream := range queue {
-		if !failed[upstream.Key] && e.strikes[route][upstream.Key] < 2 {
+		if upstream.Key != current && !failed[upstream.Key] && e.strikes[route][upstream.Key] < 2 {
 			return upstream, true
 		}
 	}
@@ -340,9 +347,13 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 	defer func() { _ = e.staging.remove(part) }() // part 只属于本次取回，失败也不留存。
 	plan := newChunkPlan(e.clock)
 	ordered := spec.key.route == RoutePackages && e.cfg.PackageHistory != nil
-	if !ordered && e.tryChunked(ctx, spec, part, plan) {
+	// 包制品以登记的大小和摘要为分片前提，Python 分发包仍沿用原策略。
+	if (spec.key.route != RoutePackages || spec.digest != nil) && e.tryChunked(ctx, spec, part, plan) {
 		attempt := AttemptOutcome{}
 		if path, ok := e.publish(spec, part, target, plan.contributions, &attempt); ok {
+			if ordered {
+				e.cfg.PackageHistory.Remember(ctx, topSource(plan.contributions), "")
+			}
 			return path, nil
 		}
 		plan.attempts = append(plan.attempts, attempt)
@@ -352,29 +363,49 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 		queue = e.packageQueue(ctx, spec.key.route)
 	}
 	for ctx.Err() == nil {
-		upstream, ok := e.nextUpstream(spec.key.route, queue, plan.failed)
+		upstream, ok := e.nextUpstream(spec.key.route, queue, plan.failed, "")
 		if !ok {
 			break
 		}
 		contributions := map[string]int64{}
 		attempt := AttemptOutcome{Source: upstream.Key}
 		startedAt := e.now()
-		received, outcome := e.singleStream(ctx, spec, upstream, part, contributions, &attempt)
-		if outcome == "" {
-			if spec.size == 0 {
-				spec.size = received
+		slow := false
+		onSlow := func() bool {
+			slow = true
+			// 判断时再查剔除表，不能把别的下载刚淘汰的源算作备选。
+			_, available := e.nextUpstream(spec.key.route, queue, plan.failed, upstream.Key)
+			return available
+		}
+		trial := spec
+		var temporarySize int64
+		if spec.key.route == RoutePackages && spec.digest == nil {
+			trial.size = e.probeSize(ctx, spec.key, []Upstream{upstream})
+			if trial.size <= e.cfg.MaxUnregisteredBytes {
+				temporarySize = trial.size
+				e.tracker.addTotal(temporarySize)
 			}
-			if path, ok := e.publish(spec, part, target, contributions, &attempt); ok {
-				if ordered {
+		}
+		received, outcome := e.singleStream(ctx, trial, upstream, part, contributions, onSlow, &attempt)
+		if slow && ordered {
+			e.cfg.PackageHistory.RecordFailure(ctx, upstream.Key, "", "slow")
+		}
+		if outcome == "" {
+			if trial.size == 0 {
+				trial.size, temporarySize = received, received
+				e.tracker.addTotal(received)
+			}
+			if path, ok := e.publish(trial, part, target, contributions, &attempt); ok {
+				if ordered && !slow {
 					e.cfg.PackageHistory.Remember(ctx, upstream.Key, "")
 				}
 				return path, nil
 			}
 			outcome = OutcomeNetwork
 		}
-		e.finishAttempt(&attempt, outcome, startedAt)
+		e.finishAttempt(ctx, spec.key.route, &attempt, outcome, startedAt)
 		plan.markFailed(upstream.Key, outcome, &attempt)
-		e.tracker.reset(spec.key)
+		e.tracker.reset(spec.key, temporarySize)
 		e.log("warning", "relay attempt failed", attemptLogFields(attempt, spec.key.route, spec.name))
 		if outcome == OutcomeChecksumMismatch {
 			e.strike(spec.key.route, upstream.Key)
@@ -431,19 +462,17 @@ func (e *engine) singleStream(
 	upstream Upstream,
 	part string,
 	contributions map[string]int64,
+	onSlow func() bool,
 	diagnostics ...*AttemptOutcome,
 ) (int64, Outcome) {
 	url := upstream.Base + spec.key.path
 	expected := spec.size
-	unregistered := spec.digest == nil && spec.key.route == RoutePackages && e.cfg.PackageHistory != nil
-	if unregistered {
-		expected = e.probeSize(ctx, spec.key, []Upstream{upstream})
-		if expected > e.cfg.MaxUnregisteredBytes {
-			diagnoseAttempt(diagnostics, "size_limit", "response_size", 0, nil)
-			return 0, OutcomeNetwork
-		}
+	unregistered := spec.digest == nil && spec.key.route == RoutePackages
+	if unregistered && expected > e.cfg.MaxUnregisteredBytes {
+		diagnoseAttempt(diagnostics, "size_limit", "response_size", 0, nil)
+		return 0, OutcomeNetwork
 	}
-	handle, outcome := e.open(ctx, http.MethodGet, url, nil, diagnostics...)
+	handle, outcome := e.open(ctx, spec.key.route, http.MethodGet, url, nil, diagnostics...)
 	if outcome != "" {
 		return 0, outcome
 	}
@@ -468,8 +497,22 @@ func (e *engine) singleStream(
 	if spec.digest == nil && (limit == 0 || limit > e.cfg.MaxUnregisteredBytes) {
 		limit = e.cfg.MaxUnregisteredBytes
 	}
-	received, outcome := e.readBody(ctx, handle, io.MultiWriter(out, hasher), limit, func(count int64) {
+	// 从响应体开始计时，HEAD 和连接建立耗时由各自的超时处理。
+	started := e.now()
+	var transferred int64
+	received, outcome := e.readBody(ctx, handle, io.MultiWriter(out, hasher), limit, func(count int64) Outcome {
 		e.tracker.add(spec.key, spec.name, upstream.Key, count)
+		transferred += count
+		if spec.key.route == RoutePackages && onSlow != nil && transferred >= minSlowBytes {
+			if elapsed := e.now().Sub(started); elapsed >= minSlowDuration && float64(transferred) < minPackageRate*elapsed.Seconds() {
+				if onSlow() {
+					return OutcomeSlowSource
+				}
+				// 最后一源可继续到正常校验和交付，不重复打断弱网下载。
+				onSlow = nil
+			}
+		}
+		return ""
 	}, diagnostics...)
 	if closeErr := out.Close(); closeErr != nil && outcome == "" {
 		diagnoseAttempt(diagnostics, "filesystem_close", "close", 0, closeErr)
@@ -486,10 +529,6 @@ func (e *engine) singleStream(
 		diagnoseAttempt(diagnostics, "checksum_mismatch", "verify", 0, nil)
 		return received, OutcomeChecksumMismatch
 	}
-	if spec.size == 0 {
-		// 未预先计入总量的文件仅在校验通过后计入一次。
-		e.tracker.addTotal(received)
-	}
 	contributions[upstream.Key] += received
 	return received, ""
 }
@@ -498,6 +537,7 @@ func (e *engine) singleStream(
 type upstreamHandle struct {
 	response *http.Response
 	cancel   context.CancelFunc
+	route    Route
 }
 
 func (h *upstreamHandle) close() {
@@ -516,6 +556,7 @@ type doResult struct {
 // open 发起请求并在连接超时内等待响应头；只在这里拼上游 URL 之外的任何东西都不会被接受。
 func (e *engine) open(
 	ctx context.Context,
+	route Route,
 	method string,
 	target string,
 	headers map[string]string,
@@ -542,7 +583,11 @@ func (e *engine) open(
 		response, doErr := e.client.Do(request)
 		results <- doResult{response: response, err: doErr}
 	}()
-	connectTimer := e.timers(e.cfg.ConnectTimeout)
+	timeout := e.cfg.ConnectTimeout
+	if route == RouteSimple {
+		timeout = min(timeout, simpleFirstByteTimeout)
+	}
+	connectTimer := e.timers(timeout)
 	var (
 		result  doResult
 		outcome Outcome
@@ -587,7 +632,7 @@ func (e *engine) open(
 		cancel()
 		return nil, OutcomeNetwork
 	}
-	return &upstreamHandle{response: result.response, cancel: cancel}, ""
+	return &upstreamHandle{response: result.response, cancel: cancel, route: route}, ""
 }
 
 func validateFinalURL(response *http.Response) error {
@@ -637,14 +682,18 @@ func (e *engine) readBody(
 	handle *upstreamHandle,
 	writer io.Writer,
 	expected int64,
-	onBytes func(count int64),
+	onBytes func(count int64) Outcome,
 	diagnostics ...*AttemptOutcome,
 ) (int64, Outcome) {
 	requestCtx := handle.response.Request.Context()
 	chunks := make(chan bodyChunk)
 	pumpDone := make(chan struct{})
 	go pumpBody(requestCtx, handle.response.Body, chunks, pumpDone)
-	stallTimer := e.timers(e.cfg.StallTimeout)
+	timeout := e.cfg.StallTimeout
+	if handle.route == RouteSimple {
+		timeout = min(timeout, simpleFirstByteTimeout)
+	}
+	stallTimer := e.timers(timeout)
 
 	var (
 		received int64
@@ -672,7 +721,12 @@ loop:
 					break loop
 				}
 				received += count
-				onBytes(count)
+				if onBytes != nil {
+					if outcome = onBytes(count); outcome != "" {
+						diagnoseAttempt(diagnostics, outcome.String(), "read", 0, nil)
+						break loop
+					}
+				}
 			}
 			if chunk.err != nil {
 				if !errors.Is(chunk.err, io.EOF) {

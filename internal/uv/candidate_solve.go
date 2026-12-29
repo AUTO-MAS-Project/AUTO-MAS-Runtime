@@ -20,6 +20,9 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 )
 
+// 单个索引可能触发多次 HTTP 请求，整次 uv lock 也需要独立上限。
+const solveSourceTimeout = 90 * time.Second
+
 // CandidateService 承接受管 uv 按源隔离联合求解、独立候选准备与只读核验（T15.2 / #2442）。
 // 仅读写 T01 冻结产物路径，绝不写 active.json 或修改现役 venv/repo。
 type CandidateService struct {
@@ -183,6 +186,7 @@ func (s *CandidateService) Solve(
 		_ = saveEvidence(writeCtx, "query_incomplete", "", "", "")
 	}
 	outcome := "query_incomplete"
+	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
 	missing := 0
 	for index, source := range sources {
 		if err := ctx.Err(); err != nil {
@@ -235,19 +239,19 @@ func (s *CandidateService) Solve(
 			Commit:           input.Target.TargetSourceCommit,
 			Line:             request.Line,
 		}
-		if offline {
-			runOpts = withOfflineUV(runOpts)
-		} else {
-			if strings.TrimSpace(source.SimpleURL) != "" {
-				args = append(args, "--default-index", strings.TrimSpace(source.SimpleURL))
-			}
-		}
-
 		startedAt := s.clock()
-		uvRes, runErr := s.runner.Run(ctx, args, runOpts)
+		uvRes, runErr := s.runSourceLock(ctx, source, offline, args, runOpts)
 		dur := uvRes.Duration
 		if dur <= 0 {
 			dur = s.clock().Sub(startedAt)
+		}
+		// 父操作取消必须立即收口。单源预算耗尽只说明该源未查清，仍应查询其余源。
+		if err := ctx.Err(); err != nil {
+			runErr = err
+		} else if !offline && errors.Is(runErr, context.DeadlineExceeded) {
+			attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: uvRes.ExitCode, QueryIncomplete: true, Status: "network_error", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: "uv lock source deadline exceeded"})
+			history.RecordFailure(ctx, source.Key, source.SimpleURL, "timeout")
+			continue
 		}
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 			attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: uvRes.ExitCode, QueryIncomplete: true, Status: "cancelled", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr)})
@@ -282,7 +286,7 @@ func (s *CandidateService) Solve(
 				return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "写入求解尝试证据失败", map[string]any{"operationId": request.OperationID}, err)
 			}
 			if !offline && source.SimpleURL != "" {
-				(mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}).Remember(ctx, source.Key, source.SimpleURL)
+				history.Remember(ctx, source.Key, source.SimpleURL)
 			}
 			return CandidateSolveResult{
 				OperationID:      request.OperationID,
@@ -301,6 +305,16 @@ func (s *CandidateService) Solve(
 
 		httpStatus := solveHTTPStatus(uvRes)
 		status, incomplete, detail := classifyUVSolveFailure(uvRes, runErr, offline, httpStatus)
+		if !offline {
+			kind := mirror.PackageHTTPFailure(httpStatus)
+			if status == "network_error" {
+				kind = "connection"
+				if strings.Contains(detail, "timeout") || strings.Contains(detail, "timed out") {
+					kind = "timeout"
+				}
+			}
+			history.RecordFailure(ctx, source.Key, source.SimpleURL, kind)
+		}
 		// 缺版本可能只是同步延迟。暂不把这份输出交给宿主生成冲突或级联移除建议。
 		if status == "unsolvable" && indexDependentConflict(uvRes) {
 			incomplete = true
@@ -312,7 +326,7 @@ func (s *CandidateService) Solve(
 		}
 		if !incomplete {
 			outcome = "unsolvable"
-			(mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}).Remember(ctx, source.Key, source.SimpleURL)
+			history.Remember(ctx, source.Key, source.SimpleURL)
 			break
 		}
 	}
@@ -611,6 +625,24 @@ func (s *CandidateService) readEvidence(operationID string) (SolveEvidence, erro
 	return evidence, nil
 }
 
+// runSourceLock 把计时范围限制在当前源的在线求解，结束时即释放计时器。
+func (s *CandidateService) runSourceLock(ctx context.Context, source SolverSource, offline bool, args []string, opts RunOptions) (UVResult, error) {
+	if offline {
+		return s.runner.Run(ctx, args, withOfflineUV(opts))
+	}
+	if index := strings.TrimSpace(source.SimpleURL); index != "" {
+		args = append(args, "--default-index", index)
+	}
+	opts.Environment = map[string]string{uvHTTPTimeoutEnv: solveUVHTTPTimeoutSeconds}
+	sourceCtx, cancel := context.WithTimeout(ctx, solveSourceTimeout)
+	defer cancel()
+	result, err := s.runner.Run(sourceCtx, args, opts)
+	if deadlineErr := sourceCtx.Err(); deadlineErr != nil {
+		return result, deadlineErr
+	}
+	return result, err
+}
+
 func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput, policy mirror.Policy, stage protocol.Stage) ([]SolverSource, bool, error) {
 	if policy.Offline() {
 		if len(input.Sources) > 0 {
@@ -631,7 +663,7 @@ func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput
 		}
 		return nil, false, fmt.Errorf("build package index plan: %w", err)
 	}
-	plan = (mirror.PackageHistory{Layout: s.layout, Policy: policy}).Order(ctx, plan)
+	plan = (mirror.PackageHistory{Layout: s.layout, Policy: policy}).OrderMetadata(ctx, plan)
 	sources := make([]SolverSource, 0, len(plan.Sources()))
 	for _, src := range plan.Sources() {
 		simpleURL := src.BaseURL()
