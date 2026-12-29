@@ -49,6 +49,13 @@ func (h PackageHistory) Plans(ctx context.Context, base Plan) PackagePlans {
 func (h PackageHistory) UpstreamOrder(ctx context.Context, metadata bool) func(a, b string) int {
 	snapshot := h.Snapshot(ctx)
 	snapshot.LastSuccessfulSource = ""
+	if metadata {
+		// 后端的 HTTPS 列表在 spawn 时已确定。索引只跟随冷却与恢复，
+		// 后台取样得到的 TTFB 和吞吐留给下次规划，不能在本次监督中改排索引。
+		for key, state := range snapshot.Sources {
+			snapshot.Sources[key] = PackageSourceState{CooldownUntil: state.CooldownUntil}
+		}
+	}
 	pin, _ := h.Policy.Preferred(KindPackageIndex)
 	compare := packageComparator(snapshot, h.now(), pin, metadata)
 	catalog, err := DefaultCatalog()

@@ -14,6 +14,7 @@ func TestExecute_HelpListsArchitectureCommandTree(t *testing.T) {
 	}
 	for _, want := range []string{
 		"version",
+		"mirror",
 		"doctor",
 		"bootstrap",
 		"workspace",
@@ -46,6 +47,7 @@ func TestExecute_SubcommandHelpShowsOwnFlags(t *testing.T) {
 		{command: []string{"bootstrap", "--help"}, want: "--version"},
 		{command: []string{"workspace", "sync", "--help"}, want: "--version"},
 		{command: []string{"backend", "supervise", "--help"}, want: "supervise"},
+		{command: []string{"mirror", "resolve", "--help"}, want: "--probe"},
 	}
 	for _, test := range tests {
 		test := test

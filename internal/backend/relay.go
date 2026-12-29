@@ -81,32 +81,31 @@ func (d *relayDiagnostics) attach(ctx context.Context, logger Logger) {
 // supervisedRelay 是一次监督期间的中继状态。
 type supervisedRelay struct {
 	session RelaySession
+	cancel  context.CancelFunc
+	workers sync.WaitGroup
 }
 
-// startSupervisedRelay 按需读取成功源，不做后台测速。中继无法启动时保留直连列表。
+// startSupervisedRelay 按本地快照启动中继，后台只刷新制品上游。中继无法启动时保留直连列表。
 func (s *ManagedSupervisor) startSupervisedRelay(
 	ctx context.Context,
 	backendPort int,
 	diagnostics *relayDiagnostics,
 ) (*supervisedRelay, uv.SupervisionInfrastructure, error) {
-	infrastructure, err := supervisionInfrastructureWithPlan(ctx, s.layout, s.deps.MirrorPolicy, s.planFunc())
+	history := mirror.PackageHistory{Layout: s.layout, Policy: s.deps.MirrorPolicy}
+	plans, err := planSupervision(ctx, history, s.planFunc())
 	if err != nil {
 		return nil, uv.SupervisionInfrastructure{}, err
 	}
+	infrastructure := plans.infrastructure(s.layout)
 	if s.deps.Relay == nil || s.deps.MirrorPolicy.Offline() {
 		return nil, infrastructure, nil
 	}
-	catalog, err := mirror.DefaultCatalog()
-	if err != nil {
-		return nil, infrastructure, nil
+	upstreams := relay.PackageUpstreams(plans.packages, nil)
+	for _, source := range plans.python.Sources() {
+		upstreams[relay.RoutePython] = append(upstreams[relay.RoutePython], relay.Upstream{Key: source.Key(), Base: source.BaseURL() + "/"})
 	}
-	plans, err := supervisedRelayPlans(ctx, catalog, s.deps.MirrorPolicy)
-	if err != nil {
-		return nil, infrastructure, nil
-	}
-	upstreams := relayUpstreamsFromPlans(plans, nil)
 	session, err := s.deps.Relay(ctx, relay.Config{
-		PackageHistory: &mirror.PackageHistory{Layout: s.layout, Policy: s.deps.MirrorPolicy},
+		PackageHistory: &history,
 		StagingDir:     s.layout.RelayStagingDir(),
 		Upstreams:      upstreams,
 		Ports:          supervisedRelayPorts(s.layout.IdentityKey(), backendPort),
@@ -120,58 +119,40 @@ func (s *ManagedSupervisor) startSupervisedRelay(
 	}
 	diagnostics.record(ctx, "relay listening at "+session.BaseURL())
 	infrastructure.RelayBaseURL = session.BaseURL()
-	return &supervisedRelay{session: session}, infrastructure, nil
+	r := &supervisedRelay{session: session}
+	if ranker := s.deps.Ranker; ranker != nil && !plans.packages.HasRecentProbe {
+		probeCtx, cancel := context.WithCancel(ctx)
+		r.cancel = cancel
+		// 探测器自身统一限制所有上游共用 3 秒，不能在主线程等待读锁或取样。
+		r.workers.Go(func() {
+			path := uv.ManagedPackageProbePath(probeCtx, history.Layout)
+			ranked, err := ranker.ProbePackages(probeCtx, history, path)
+			if probeCtx.Err() != nil {
+				return
+			}
+			if err != nil {
+				diagnostics.record(probeCtx, "package artifact probe failed, keeping initial order")
+				return
+			}
+			updates := relay.PackageUpstreams(ranked, ranker.Results(mirror.KindPackageIndex))
+			if err := session.SetUpstreams(relay.RoutePackages, updates[relay.RoutePackages]); err != nil {
+				diagnostics.record(probeCtx, "package upstream refresh failed, keeping initial order")
+			}
+		})
+	}
+	return r, infrastructure, nil
 }
 
-// close 关闭中继。
+// close 先取消并等待探测，保证中继关闭后不再有上游更新。
 func (r *supervisedRelay) close() error {
 	if r == nil {
 		return nil
 	}
+	if r.cancel != nil {
+		r.cancel()
+	}
+	r.workers.Wait()
 	return r.session.Close()
-}
-
-// supervisedRelayPlans 按目录顺序为中继需要的两类源构造 Plan（不探测）。
-func supervisedRelayPlans(ctx context.Context, catalog *mirror.Catalog, policy mirror.Policy) (map[mirror.Kind]mirror.Plan, error) {
-	plans := make(map[mirror.Kind]mirror.Plan, 2)
-	plan := mirror.CatalogPlanFunc(catalog)
-	for _, kind := range []mirror.Kind{mirror.KindPackageIndex, mirror.KindPython} {
-		built, err := buildPlanOrDefault(ctx, plan, policy, kind)
-		if err != nil {
-			return nil, err
-		}
-		plans[kind] = built
-	}
-	return plans, nil
-}
-
-// relayUpstreamsFromPlans 把包索引与 Python 源顺序翻译成中继三条路由的上游。
-func relayUpstreamsFromPlans(plans map[mirror.Kind]mirror.Plan, probes []mirror.ProbeResult) map[relay.Route][]relay.Upstream {
-	acceptRanges := make(map[string]bool, len(probes))
-	for _, probe := range probes {
-		acceptRanges[probe.Source.Key()] = probe.OK && probe.AcceptRanges
-	}
-	upstreams := make(map[relay.Route][]relay.Upstream, 3)
-	if plan, ok := plans[mirror.KindPackageIndex]; ok {
-		for _, source := range plan.Sources() {
-			rewrite, ok := source.PackageIndexRewrite()
-			if !ok {
-				continue
-			}
-			upstreams[relay.RoutePackages] = append(upstreams[relay.RoutePackages], relay.Upstream{
-				Key: source.Key(), Base: rewrite.PackagesBase(), AcceptRange: acceptRanges[source.Key()],
-			})
-			upstreams[relay.RouteSimple] = append(upstreams[relay.RouteSimple], relay.Upstream{
-				Key: source.Key(), Base: rewrite.SimpleBase() + "/", AcceptRange: acceptRanges[source.Key()], RewriteFrom: rewrite.PackagesBase(),
-			})
-		}
-	}
-	if plan, ok := plans[mirror.KindPython]; ok {
-		for _, source := range plan.Sources() {
-			upstreams[relay.RoutePython] = append(upstreams[relay.RoutePython], relay.Upstream{Key: source.Key(), Base: source.BaseURL() + "/"})
-		}
-	}
-	return upstreams
 }
 
 // relayLogger 把中继引擎的日志转成监督日志里的 relay 流记录（经缓冲 sink）。

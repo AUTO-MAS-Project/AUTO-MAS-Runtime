@@ -9,7 +9,7 @@ func platformCommandError(goos, goarch, command string, stage protocol.Stage) er
 	}
 	if goos == "darwin" && (goarch == "arm64" || goarch == "amd64") {
 		switch command {
-		case "workspace check":
+		case "workspace check", "mirror resolve":
 			return nil
 		case "doctor", "workspace check --remote", "workspace stage", "workspace sync",
 			"environment check", "environment ensure", "environment repair", "backend supervise", "backend supervise development",

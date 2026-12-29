@@ -52,6 +52,7 @@ func newRoot(deps *deps) *cobra.Command {
 	})
 	root.AddCommand(
 		versionCommand(deps),
+		mirrorGroup(deps),
 		doctorCommand(deps),
 		bootstrapCommand(deps),
 		workspaceGroup(deps),

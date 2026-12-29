@@ -16,6 +16,13 @@ import (
 // gitProbePath 是 Git 源的探针路径：smart HTTP 的引用公告，只看 TTFB（增补 2 C16）。
 const gitProbePath = "info/refs?service=git-upload-pack"
 
+// prepareRanker 让常规命令与后台监督共用创建流程。初始化失败时仍可按目录尝试。
+func (d *deps) prepareRanker(emitter *protocol.Emitter) {
+	if ranker, err := newNetworkRanker(emitter, d.opLog, d.options.rankerOptions...); err == nil {
+		d.options.ranker.set(ranker)
+	}
+}
+
 // newNetworkRanker 为本次操作创建按实测排序的 PlanFunc 提供者，并把 uv 与 git 两类静态探针目标登记好。
 //
 // 每个源探测完成发一条 network.probe running，一轮排序完成发一条 succeeded；探测本身失败只落操作日志，

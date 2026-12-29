@@ -29,9 +29,7 @@ type ManagedSupervisor struct {
 	deps   Dependencies
 	// relayDiagnostics 是本次监督的中继诊断 sink；Logger 建立后 attach，见 relay.go。
 	relayDiagnostics *relayDiagnostics
-	// infrastructure 是按增补 1 C11 下发给后端的受管基础设施。layout 与
-	// MirrorPolicy 在 supervisor 生命周期内不变，因此只在构造期解析一次，
-	// 首次启动与单次自动重启、managed 与 development 都读同一份值。
+	// 单次监督的启动与自动重启共用一份基础设施，后台测速不改变已下发的环境。
 	infrastructure uv.SupervisionInfrastructure
 }
 
@@ -68,81 +66,55 @@ func NewManagedSupervisor(layout *config.Layout, deps Dependencies) (*ManagedSup
 	if deps.UVPath == "" || deps.PythonPath == "" {
 		return nil, errors.New("backend process identity paths are incomplete")
 	}
-	// 构造期只按目录顺序解析一次（不联网），用于尽早拒绝非法的显式源选择；
-	// Supervise 开始时会按实测顺序与中继首项重新解析。
-	infrastructure, err := supervisionInfrastructure(layout, deps.MirrorPolicy)
+	// 构造期只校验目录与策略。开始监督时重新读取健康快照。
+	plans, err := planSupervision(context.Background(), mirror.PackageHistory{Policy: deps.MirrorPolicy}, nil)
 	if err != nil {
 		return nil, err
 	}
-	return &ManagedSupervisor{layout: layout, deps: deps, infrastructure: infrastructure}, nil
+	return &ManagedSupervisor{layout: layout, deps: deps, infrastructure: plans.infrastructure(layout)}, nil
 }
 
-// supervisionInfrastructure 解析增补 1 C11 下发给后端的受管基础设施。
-//
-// 这里是 Runtime 里唯一同时持有 layout 与 mirror.Policy 的位置：目录取自 layout，
-// 两个有序源列表由 mirror.BuildPlan 给出——plan 的顺序**就是**尝试顺序
-// （显式首选最前、目录顺序其次、官方源末位），`--mirror-only` 不含官方源，
-// `--offline` 得到空列表。本任务因此不需要任何新的 mirror API。
-func supervisionInfrastructure(
-	layout *config.Layout,
-	policy mirror.Policy,
-) (uv.SupervisionInfrastructure, error) {
-	return supervisionInfrastructureWithPlan(context.Background(), layout, policy, nil)
+type supervisionPlans struct {
+	packages mirror.PackagePlans
+	python   mirror.Plan
 }
 
-// supervisionInfrastructureWithPlan 按给定的尝试顺序来源解析下发列表；plan 为 nil 时按目录顺序。
-func supervisionInfrastructureWithPlan(
-	ctx context.Context,
-	layout *config.Layout,
-	policy mirror.Policy,
-	plan mirror.PlanFunc,
-) (uv.SupervisionInfrastructure, error) {
-	if plan == nil {
-		catalog, err := mirror.DefaultCatalog()
-		if err != nil {
-			return uv.SupervisionInfrastructure{}, fmt.Errorf("build backend mirror catalog: %w", err)
-		}
-		plan = mirror.CatalogPlanFunc(catalog)
-	}
-	ordered := func(ctx context.Context, p mirror.Policy, k mirror.Kind) (mirror.Plan, error) {
-		built, err := plan(ctx, p, k)
-		if err != nil {
-			return built, err
-		}
-		return (mirror.PackageHistory{Layout: layout, Policy: p}).Order(ctx, built), nil
-	}
-	packageIndex, err := mirrorSources(ctx, ordered, policy, mirror.KindPackageIndex)
+// planSupervision 仅从目录与本地快照解析包源，避免共享测速器遗留的制品目标阻塞 spawn。
+// Python 分发沿用原有独立策略。
+func planSupervision(ctx context.Context, history mirror.PackageHistory, pythonPlan mirror.PlanFunc) (supervisionPlans, error) {
+	catalog, err := mirror.DefaultCatalog()
 	if err != nil {
-		return uv.SupervisionInfrastructure{}, err
+		return supervisionPlans{}, fmt.Errorf("build backend mirror catalog: %w", err)
 	}
-	python, err := mirrorSources(ctx, plan, policy, mirror.KindPython)
+	direct := mirror.CatalogPlanFunc(catalog)
+	base, err := buildPlanOrDefault(ctx, direct, history.Policy, mirror.KindPackageIndex)
 	if err != nil {
-		return uv.SupervisionInfrastructure{}, err
+		return supervisionPlans{}, err
+	}
+	if pythonPlan == nil {
+		pythonPlan = direct
+	}
+	python, err := buildPlanOrDefault(ctx, pythonPlan, history.Policy, mirror.KindPython)
+	if err != nil {
+		return supervisionPlans{}, err
+	}
+	return supervisionPlans{packages: history.Plans(ctx, base), python: python}, nil
+}
+
+// 仅下发元数据列表，中继的回环首项由 uv 启动器统一追加。
+func (p supervisionPlans) infrastructure(layout *config.Layout) uv.SupervisionInfrastructure {
+	addresses := func(plan mirror.Plan) []string {
+		sources := plan.Sources()
+		urls := make([]string, 0, len(sources))
+		for _, source := range sources {
+			urls = append(urls, source.BaseURL())
+		}
+		return urls
 	}
 	return uv.SupervisionInfrastructure{
-		UVCacheDir:          layout.UVCacheDir(),
-		PythonInstallDir:    layout.PythonDir(),
-		PackageIndexSources: packageIndex,
-		PythonSources:       python,
-	}, nil
-}
-
-// mirrorSources 返回单个 Kind 的有序源地址。
-//
-// 失败语义与 internal/uv 的网络路径一致：ErrPolicyRejected 表示用户显式指定了一个
-// 选不出来的源，必须失败关闭（静默换源等于无视用户意图）；其他错误只说明 Policy
-// 本身没被配置（例如零值 Policy），退回目录默认顺序。
-func mirrorSources(ctx context.Context, plan mirror.PlanFunc, policy mirror.Policy, kind mirror.Kind) ([]string, error) {
-	built, err := buildPlanOrDefault(ctx, plan, policy, kind)
-	if err != nil {
-		return nil, err
+		UVCacheDir: layout.UVCacheDir(), PythonInstallDir: layout.PythonDir(),
+		PackageIndexSources: addresses(p.packages.Metadata), PythonSources: addresses(p.python),
 	}
-	sources := built.Sources()
-	addresses := make([]string, 0, len(sources))
-	for _, source := range sources {
-		addresses = append(addresses, source.BaseURL())
-	}
-	return addresses, nil
 }
 
 // buildPlanOrDefault 按策略取顺序；显式源选不出来失败关闭，零值策略退回目录默认顺序，取消原样上抛。
@@ -198,7 +170,7 @@ func (s *ManagedSupervisor) Supervise(ctx context.Context, request Request) (ret
 	}
 	request.Port = port
 	request.startupDeadline = s.deps.Clock().Add(startupWorkBudget)
-	// 回环中继与实测顺序在任何 spawn 之前就位，并随本次监督整体存活（增补 2 C17 第 8 条）。
+	// 回环中继与缓存预排序在任何 spawn 之前就位，并随本次监督整体存活（增补 2 C17 第 8 条）。
 	// 后端 Logger 此时还没建立，中继诊断先进缓冲，Logger 建立后 attach 冲刷。
 	s.relayDiagnostics = &relayDiagnostics{}
 	supervisedRelay, infrastructure, err := s.startSupervisedRelay(ctx, request.Port, s.relayDiagnostics)

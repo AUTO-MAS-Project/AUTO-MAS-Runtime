@@ -120,6 +120,10 @@ func backendSuperviseCommand(deps *deps) *cobra.Command {
 					if err != nil {
 						return sessionSuccess{}, err
 					}
+					// 监督使用独立会话。后台探测只更新常驻中继，不向已进入运行态的会话发测速事件。
+					if !deps.global.mirrorPolicy.Offline() {
+						deps.prepareRanker(nil)
+					}
 					service, err := deps.options.backendFactory(
 						ctx,
 						deps.global.layout,

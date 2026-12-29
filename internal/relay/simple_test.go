@@ -192,6 +192,36 @@ func TestSimple_HealthAndFirstByteBudget(t *testing.T) {
 	}
 }
 
+func TestSimple_ArtifactRefreshPreservesIndexQueue(t *testing.T) {
+	h := relayPackageHistory(t)
+	catalog, err := mirror.DefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := mirror.BuildPlan(catalog, h.Policy, mirror.KindPackageIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(h.Plans(t.Context(), base), nil)}
+	before := e.packageQueue(t.Context(), RouteSimple)
+	fast, ok := catalog.Source(mirror.KindPackageIndex, "tencent")
+	if !ok {
+		t.Fatal("missing built-in source")
+	}
+	h.RecordProbe(t.Context(), []mirror.ProbeResult{{Source: fast, OK: true, BytesPerSecond: 8 << 20, TTFB: time.Millisecond}})
+	// 制品探测结果可以为下一次启动预排序，但当前回环索引应继续跟随后端已拿到的 HTTPS 列表。
+	after := e.packageQueue(t.Context(), RouteSimple)
+	for i, src := range before {
+		if after[i].Key != src.Key {
+			t.Fatalf("live index changed at position %d from %q to %q", i, src.Key, after[i].Key)
+		}
+	}
+	h.RecordFailure(t.Context(), "pypi", "", "timeout")
+	if got := e.packageQueue(t.Context(), RouteSimple); got[0].Key != before[1].Key {
+		t.Fatalf("cooled official must fall back to original next index: %+v", got)
+	}
+}
+
 func TestSimple_OfficialReturnsAfterCooldown(t *testing.T) {
 	h := relayPackageHistory(t)
 	now := time.Now()

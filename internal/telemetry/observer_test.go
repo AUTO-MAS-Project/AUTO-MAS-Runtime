@@ -102,6 +102,24 @@ func TestObserver_CloseIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestObserver_MirrorResolveFailureBoundary(t *testing.T) {
+	event := validInternalObservationForTest()
+	event.Command = "mirror resolve"
+	event.Stage = string(protocol.StageNetworkProbe)
+	if !validInternalObservation(event) {
+		t.Fatal("mirror resolve failure has no command attribution")
+	}
+	event.Code = string(protocol.CodeInvalidArgument)
+	if validInternalObservation(event) {
+		t.Fatal("invalid query must not be reported")
+	}
+	for _, key := range []string{"sources", "sourceState", "metadataOrder", "artifactOrder", "simpleUrl", "packagesBase"} {
+		if fields := SanitizeDiagnostics(map[string]any{key: "https://private.invalid/path"}); len(fields) != 0 {
+			t.Fatalf("unexpected query details: %v", fields)
+		}
+	}
+}
+
 func TestObserver_CloseWaitsForInFlightCapture(t *testing.T) {
 	fake := &blockingProvider{captureStarted: make(chan struct{}), releaseCapture: make(chan struct{}), closeStarted: make(chan struct{})}
 	observer := &Observer{closeDone: make(chan struct{}), providers: []provider{fake}}

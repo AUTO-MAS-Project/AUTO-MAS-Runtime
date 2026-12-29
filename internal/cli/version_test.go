@@ -96,6 +96,9 @@ func TestVersionCommand_NDJSONDetails(t *testing.T) {
 	if got := details["operationHandoff"]; got != wantCandidate {
 		t.Errorf("details.operationHandoff = %v, want %v", got, wantCandidate)
 	}
+	if details["mirrorResolve"] != true {
+		t.Errorf("details.mirrorResolve = %v, want true", details["mirrorResolve"])
+	}
 	if got := details["protocolVersion"]; got != float64(protocol.Version) {
 		t.Errorf("details.protocolVersion = %v, want %d", got, protocol.Version)
 	}

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
@@ -286,6 +287,27 @@ func RelaySummaryDetails(summary relay.Summary) map[string]any {
 		"bySource": bySource,
 		"failures": failures,
 	}
+}
+
+// ManagedPackageProbePath 仅读取受管仓库，按同步时相同的规则选择本机可用的最大制品。
+// 没有可用锁时返回空路径，让测速器使用内置公开制品。
+func ManagedPackageProbePath(ctx context.Context, layout *config.Layout) string {
+	lock, err := filesystem.ReadManagedFile(ctx, layout, layout.UVLockFile(), maxUVLockFileBytes+1)
+	if err != nil || len(lock) > maxUVLockFileBytes {
+		return ""
+	}
+	// 缺少精确解释器版本时仍能使用 py3-none-any，不猜测 CPython 的小版本。
+	version := PythonVersion{Major: 3}
+	if data, err := filesystem.ReadManagedFile(ctx, layout, layout.PythonVersionFile(), maxPythonVersionFileBytes+1); err == nil && len(data) <= maxPythonVersionFileBytes {
+		if parsed, ok := ParsePythonVersion(string(data)); ok {
+			version = parsed
+		}
+	}
+	plan, err := PlanLock(string(lock), version)
+	if err != nil {
+		return ""
+	}
+	return plan.Largest.Path
 }
 
 // ParsePythonVersion 解析 "3.12.13" 形式的精确版本文本（允许首尾空白）；缺少 major/minor 或含非数字时报告 false。

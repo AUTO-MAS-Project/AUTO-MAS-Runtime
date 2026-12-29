@@ -38,6 +38,7 @@ type options struct {
 	// ranker 是本次 Execute 的测速器持有者：生产工厂从这里取实测顺序，
 	// 测试注入的工厂不看它。每次 Execute 新建，不跨进程调用共享。
 	ranker                       *rankerHolder
+	rankerOptions                []mirror.RankerOption
 	workspaceLoggerFactory       workspaceLoggerFactory
 	environmentFactory           environmentFactory
 	environmentStateStoreFactory environmentStateStoreFactory

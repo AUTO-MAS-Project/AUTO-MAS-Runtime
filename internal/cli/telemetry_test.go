@@ -625,6 +625,7 @@ func TestRunOperation_AllCommandPathsCloseTelemetryOnCancellation(t *testing.T) 
 		args []string
 	}{
 		{name: "version", args: []string{"version"}},
+		{name: "mirror resolve", args: []string{"mirror", "resolve", "--kind", "package-index"}},
 		{name: "doctor", args: []string{"doctor"}},
 		{name: "bootstrap", args: []string{"bootstrap", "--version", "v5.4.0"}},
 		{name: "workspace check", args: []string{"workspace", "check"}},

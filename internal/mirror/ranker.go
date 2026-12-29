@@ -196,6 +196,10 @@ func PackageProbeTarget(path string) ProbeTarget {
 
 // ProbePackages 执行有界制品探测。测速与缓存锁互不重叠，写入失败时保留本轮实测顺序。
 func (r *Ranker) ProbePackages(ctx context.Context, h PackageHistory, path string) (PackagePlans, error) {
+	// 嵌入式监督器允许省略策略，此时与启动时的目录规划使用相同的缺省策略。
+	if h.Policy.preferred == nil {
+		h.Policy.preferred = make(map[Kind]string)
+	}
 	r.SetTarget(KindPackageIndex, PackageProbeTarget(path))
 	plan, err := r.Plan(ctx, h.Policy, KindPackageIndex)
 	if err != nil {
