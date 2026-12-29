@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/logging"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
@@ -158,6 +159,9 @@ type componentSyncLogger struct {
 
 func (l componentSyncLogger) LogPath() string { return l.path }
 func (componentSyncLogger) Close() error      { return nil }
+func (componentSyncLogger) Record(context.Context, logging.Level, string, map[string]any) (logging.WriteResult, error) {
+	return logging.WriteResult{}, nil
+}
 
 func componentServiceSyncRequest(
 	layout *config.Layout,

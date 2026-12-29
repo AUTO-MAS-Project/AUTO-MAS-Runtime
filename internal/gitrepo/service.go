@@ -10,6 +10,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/lock"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/logging"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
@@ -42,6 +43,7 @@ type WorkspaceEmitter interface {
 type OperationLogger interface {
 	LogPath() string
 	Close() error
+	Record(context.Context, logging.Level, string, map[string]any) (logging.WriteResult, error)
 }
 
 // LoggerFactory 延迟创建本次同步的 Runtime logger，确保 check 保持只读。
@@ -452,6 +454,18 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 		return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, serviceStateWriteError(protocol.StageWorkspaceCheck, pendingErr))
 	}
 	prepared := pendingState.Command == "workspace stage" && pendingState.Stage == protocol.StageWorkspaceVerify
+	var update state.TransactionState
+	var fetched FetchResult
+	if prepared {
+		update = pendingState
+		fetched, err = s.readPreparedFetch(ctx, update, request.Target)
+		if err != nil {
+			if err := discardUnavailablePrepared(ctx, runtime, logger, request.StageReporter, update, check, err); err != nil {
+				return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, err)
+			}
+			prepared = false
+		}
+	}
 	sameTarget := (request.ReleaseCommit == "" || request.ReleaseCommit == check.Commit) && check.Healthy && check.Version == request.Target.Version() && check.Branch == request.Target.Branch()
 	// 本地恢复和启用已暂存版本都不消费远端源，只有查询或获取仓库才测速。
 	if !prepared && !plan.Offline() && !(sameTarget && (request.UseCurrent || request.ReleaseCommit != "")) {
@@ -479,15 +493,7 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 			return s.restoreOrFinishUnchanged(ctx, request, runtime, machine, check, environment, logger.LogPath())
 		}
 	}
-	var update state.TransactionState
-	var fetched FetchResult
-	if prepared {
-		update = pendingState
-		fetched, err = s.readPreparedFetch(ctx, update, request.Target)
-		if err != nil {
-			return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, err)
-		}
-	} else {
+	if !prepared {
 		update, err = runtime.NewTransaction(state.TransactionUpdate, state.TransactionInput{
 			OperationID: request.OperationID, Command: "workspace sync", PID: request.PID,
 			TargetVersion: request.Target.Version(), Stage: protocol.StageWorkspaceClone,
