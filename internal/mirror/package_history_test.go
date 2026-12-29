@@ -1,11 +1,303 @@
 package mirror
 
 import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 )
+
+func testPackageHistory(t *testing.T) PackageHistory {
+	t.Helper()
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return PackageHistory{Layout: layout, Policy: rankerTestPolicy(t, PolicySpec{})}
+}
+
+func writePackageHistory(t *testing.T, h PackageHistory, content string) {
+	t.Helper()
+	if err := os.MkdirAll(h.Layout.StateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.Layout.PyPISourceFile(), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPackageHistory_Snapshot(t *testing.T) {
+	h := testPackageHistory(t)
+	for _, tc := range []struct{ name, input, want string }{
+		{"v1", `{"lastSuccessfulSource":"aliyun"}`, "aliyun"},
+		{"v2", `{"schemaVersion":2,"lastSuccessfulSource":"ustc","sources":{}}`, "ustc"},
+		{"unknown", `{"lastSuccessfulSource":"https://private.example/simple"}`, ""},
+		{"future", `{"schemaVersion":3,"lastSuccessfulSource":"pypi"}`, ""},
+		{"corrupt", `{"lastSuccessfulSource":"pypi"`, ""},
+		{"within limit", `{"lastSuccessfulSource":"pypi"}` + strings.Repeat(" ", 2048), "pypi"},
+		{"over limit", `{"lastSuccessfulSource":"pypi"}` + strings.Repeat(" ", 16<<10), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writePackageHistory(t, h, tc.input)
+			if got := h.Preferred(t.Context()); got != tc.want {
+				t.Fatalf("preferred = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPackageHistory_WriteRetainsOnlySafeHealth(t *testing.T) {
+	h := testPackageHistory(t)
+	writePackageHistory(t, h, `{"schemaVersion":2,"lastSuccessfulSource":"pypi","sources":{
+		"aliyun":{"ttfbMs":85,"bytesPerSecond":2500000,"probedAt":"2026-12-29T06:00:00Z","url":"https://private.example"},
+		"https://private.example":{"bytesPerSecond":1500},
+		"tencent":{"lastFailureKind":"https://private.example"}
+	}}`)
+	h.Remember(t.Context(), "ustc", "https://pypi.mirrors.ustc.edu.cn/simple")
+	data, err := os.ReadFile(h.Layout.PyPISourceFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		SchemaVersion        int
+		LastSuccessfulSource string
+		Sources              map[string]struct{ TTFBMs, BytesPerSecond int64 }
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if s := got.Sources["aliyun"]; s.TTFBMs != 85 || s.BytesPerSecond != 2500000 || got.SchemaVersion != 2 ||
+		got.LastSuccessfulSource != "ustc" || len(got.Sources) != 1 || strings.Contains(string(data), "private") {
+		t.Fatalf("saved %s, want v2 with only built-in health and ustc", data)
+	}
+}
+
+func TestPackageHistory_LockContention(t *testing.T) {
+	h := testPackageHistory(t)
+	const original = `{"lastSuccessfulSource":"pypi"}`
+	for _, name := range []string{"pypi-source.lock", "pypi-source.json.lock"} {
+		t.Run(name, func(t *testing.T) {
+			writePackageHistory(t, h, original)
+			lock, err := filesystem.TryLockFile(filepath.Join(h.Layout.StateDir(), name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			result := make(chan string, 1)
+			go func() {
+				h.Remember(t.Context(), "tencent", "")
+				result <- h.Snapshot(t.Context()).LastSuccessfulSource
+			}()
+			select {
+			case got := <-result:
+				if got != "" {
+					t.Errorf("read %q under contention, want default", got)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("history waited for the lock")
+			}
+			if data, err := os.ReadFile(h.Layout.PyPISourceFile()); err != nil || string(data) != original {
+				t.Fatalf("locked state = %s, %v, want unchanged", data, err)
+			}
+		})
+	}
+}
+
+func TestPackageHistory_Orders(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	h.Clock = func() time.Time { return now }
+	writePackageHistory(t, h, `{"schemaVersion":2,"lastSuccessfulSource":"ustc","sources":{
+		"pypi":{"ttfbMs":300,"bytesPerSecond":900000,"probedAt":"2026-12-29T05:59:00Z"},
+		"aliyun":{"ttfbMs":90,"bytesPerSecond":2000000,"probedAt":"2026-12-29T05:59:00Z"},
+		"tencent":{"ttfbMs":80,"bytesPerSecond":2000000,"probedAt":"2026-12-29T05:59:00Z"},
+		"tsinghua":{"ttfbMs":60,"bytesPerSecond":500000,"probedAt":"2026-12-29T05:59:00Z"},
+		"ustc":{"ttfbMs":50,"bytesPerSecond":5000000,"probedAt":"2026-12-29T05:30:00Z"},
+		"huawei":{"cooldownUntil":"2026-12-29T06:05:00Z","lastFailureKind":"slow"}
+	}}`)
+	for _, tc := range []struct {
+		name                string
+		policy              PolicySpec
+		metadata, artifacts string
+	}{
+		{"defaults", PolicySpec{}, "pypi,tsinghua,tencent,aliyun,ustc,huawei", "tencent,aliyun,pypi,tsinghua,ustc,huawei"},
+		{"pinned", PolicySpec{Preferred: map[Kind]string{KindPackageIndex: "huawei"}}, "huawei,pypi,tsinghua,tencent,aliyun,ustc", "huawei,tencent,aliyun,pypi,tsinghua,ustc"},
+		{"only", PolicySpec{MirrorOnly: true}, "tsinghua,tencent,aliyun,ustc,huawei", "tencent,aliyun,tsinghua,ustc,huawei"},
+		{"offline", PolicySpec{Offline: true}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.Policy = rankerTestPolicy(t, tc.policy)
+			base, err := BuildPlan(mustDefaultCatalog(t), h.Policy, KindPackageIndex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := base.Seal()
+			meta := h.OrderMetadata(t.Context(), base)
+			artifacts := h.OrderArtifacts(t.Context(), base)
+			if !validPlan(meta) || !validPlan(artifacts) || !validPlan(base) || before != base.Seal() ||
+				planKeys(meta) != tc.metadata || planKeys(artifacts) != tc.artifacts {
+				t.Fatalf("got %s / %s, want %s / %s", planKeys(meta), planKeys(artifacts), tc.metadata, tc.artifacts)
+			}
+		})
+	}
+}
+
+func TestPackageHistory_SlowDoesNotBecomePreferred(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	h.Clock = func() time.Time { return now }
+	writePackageHistory(t, h, `{"schemaVersion":2,"lastSuccessfulSource":"tencent","sources":{"pypi":{
+		"cooldownUntil":"2026-12-29T06:05:00Z","lastFailureKind":"slow"}}}`)
+	h.Remember(t.Context(), "pypi", "")
+	base, err := BuildPlan(mustDefaultCatalog(t), h.Policy, KindPackageIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans := h.Plans(t.Context(), base)
+	if h.Preferred(t.Context()) != "tencent" || !strings.HasSuffix(planKeys(plans.Artifacts), ",pypi") || !strings.HasSuffix(planKeys(plans.Metadata), ",pypi") {
+		t.Fatalf("slow download became preferred: %+v", h.Snapshot(t.Context()))
+	}
+	now = now.Add(5 * time.Minute)
+	if got := h.OrderMetadata(t.Context(), base).Sources()[0].Key(); got != "pypi" {
+		t.Fatalf("after cooldown got %s, want pypi", got)
+	}
+	h.Remember(t.Context(), "pypi", "")
+	if got := h.Preferred(t.Context()); got != "pypi" {
+		t.Fatalf("recovered preferred = %q", got)
+	}
+}
+
+func TestPackageHistory_Cooldown(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	h.Clock = func() time.Time { return now }
+	h.Remember(t.Context(), "tencent", "")
+	for _, tc := range []struct {
+		name, key string
+		delay     time.Duration
+	}{
+		{"timeout", "tsinghua", 2 * time.Minute},
+		{"connection", "aliyun", 2 * time.Minute},
+		{"http_429", "ustc", 2 * time.Minute},
+		{"http_5xx", "huawei", 2 * time.Minute},
+		{"slow", "pypi", 5 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.RecordFailure(t.Context(), tc.key, "", tc.name)
+			got := h.Snapshot(t.Context()).Sources[tc.key]
+			if got.LastFailureKind != tc.name || !got.CooldownUntil.Equal(now.Add(tc.delay)) {
+				t.Fatalf("got %+v, want %s for %s", got, tc.name, tc.delay)
+			}
+		})
+	}
+	h.RecordFailure(t.Context(), "tencent", "https://private.example/simple", "timeout")
+	h.RecordFailure(t.Context(), "tencent", "", "sha256")
+	h.RecordFailure(t.Context(), "pypi", "", "timeout")
+	snapshot := h.Snapshot(t.Context())
+	if len(snapshot.Sources) != 5 || snapshot.LastSuccessfulSource != "tencent" || snapshot.Sources["pypi"].LastFailureKind != "slow" {
+		t.Fatalf("stale or private failure changed history: %+v", snapshot)
+	}
+}
+
+func TestPackageHistory_ProbeSummary(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	h.Clock = func() time.Time { return now }
+	catalog := mustDefaultCatalog(t)
+	base, err := BuildPlan(catalog, h.Policy, KindPackageIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pypi, _ := catalog.Source(KindPackageIndex, "pypi")
+	tencent, _ := catalog.Source(KindPackageIndex, "tencent")
+	aliyun, _ := catalog.Source(KindPackageIndex, "aliyun")
+	h.RecordFailure(t.Context(), "pypi", "", "slow")
+	h.RecordProbe(t.Context(), []ProbeResult{
+		{Source: pypi, OK: true, TTFB: 30 * time.Millisecond, BytesPerSecond: 9000000},
+		{Source: tencent, OK: true, TTFB: 40 * time.Millisecond, BytesPerSecond: 5000000},
+		{Source: aliyun, Err: errProbeBudgetExceeded},
+	})
+	got := h.Plans(t.Context(), base)
+	if !got.HasRecentProbe || got.State["pypi"].LastFailureKind != "slow" || got.State["aliyun"].LastFailureKind != "timeout" || got.State["tencent"].TTFBMs != 40 || !got.State["tencent"].ProbedAt.Equal(now) || got.Artifacts.Sources()[0].Key() != "tencent" {
+		t.Fatalf("probe order %s, health %+v", planKeys(got.Artifacts), got.State)
+	}
+	now = now.Add(15*time.Minute + time.Second)
+	if h.Plans(t.Context(), base).HasRecentProbe {
+		t.Fatal("expired probe reused")
+	}
+}
+
+func TestPackageHistory_CachedProbeDoesNotExtendTTL(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	h.Clock = func() time.Time { return now }
+	p := &fakeRankerProber{speeds: map[string]int64{"aliyun": 2000000}}
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p), WithRankerCache(NewProbeCache(h.Clock, DefaultProbeCacheTTL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetTarget(KindPackageIndex, ProbeTarget{Kind: KindPackageIndex, Path: "demo.whl", WindowBytes: DefaultProbeWindowBytes})
+	run := func() {
+		t.Helper()
+		if _, err := r.Plan(t.Context(), h.Policy, KindPackageIndex); err != nil {
+			t.Fatal(err)
+		}
+		h.RecordProbe(t.Context(), r.Results(KindPackageIndex))
+	}
+	run()
+	first := h.Snapshot(t.Context())
+	now = now.Add(10 * time.Minute)
+	run()
+	second := h.Snapshot(t.Context())
+	if p.probeCalls() != 1 || second.Sources["aliyun"].ProbedAt != first.Sources["aliyun"].ProbedAt || second.Sources["pypi"].LastFailureKind != "connection" || second.Sources["pypi"].CooldownUntil.After(now) {
+		t.Fatalf("cached probe changed timestamps or lost failure: first=%+v next=%+v", first, second)
+	}
+}
+
+func TestPackageHistory_OfflineDoesNotTouchState(t *testing.T) {
+	h := testPackageHistory(t)
+	pin := map[Kind]string{KindPackageIndex: "aliyun"}
+	for _, spec := range []PolicySpec{{Offline: true, Preferred: pin}, {Offline: true, MirrorOnly: true}} {
+		if _, err := NewPolicy(spec); !errors.Is(err, ErrPolicyRejected) {
+			t.Errorf("offline conflict: got %v, want ErrPolicyRejected", err)
+		}
+	}
+	h.Policy = rankerTestPolicy(t, PolicySpec{Offline: true})
+	pypi, _ := mustDefaultCatalog(t).Source(KindPackageIndex, "pypi")
+	h.Remember(t.Context(), "pypi", "")
+	h.RecordProbe(t.Context(), []ProbeResult{{Source: pypi, OK: true, BytesPerSecond: 1}})
+	h.RecordFailure(t.Context(), "pypi", "", "slow")
+	if state := h.Snapshot(t.Context()); len(state.Sources) != 0 || state.LastSuccessfulSource != "" {
+		t.Fatalf("offline state %+v", state)
+	}
+	if _, err := os.Stat(h.Layout.StateDir()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("offline created state directory: %v", err)
+	}
+}
+
+func TestPackageHistory_ProbeFailureIsArtifactSpecific(t *testing.T) {
+	h := testPackageHistory(t)
+	catalog := mustDefaultCatalog(t)
+	base, err := BuildPlan(catalog, h.Policy, KindPackageIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pypi, _ := catalog.Source(KindPackageIndex, "pypi")
+	h.Remember(t.Context(), "pypi", "")
+	h.RecordProbe(t.Context(), []ProbeResult{{Source: pypi, Err: errProbeHTTPStatus, httpStatus: 404}})
+	got := h.Plans(t.Context(), base)
+	if got.Metadata.Sources()[0].Key() != "pypi" || !strings.HasSuffix(planKeys(got.Artifacts), ",pypi") || !got.State["pypi"].CooldownUntil.IsZero() {
+		t.Fatalf("missing probe wheel reordered index or won download: %s / %s", planKeys(got.Metadata), planKeys(got.Artifacts))
+	}
+}
 
 func TestPackageIndexOrder(t *testing.T) {
 	policy, err := NewPolicy(PolicySpec{})

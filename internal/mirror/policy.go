@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// ErrPolicyRejected 表示合法 Policy 与当前 Catalog 的选择约束冲突。
+// ErrPolicyRejected 表示选源参数互斥或与当前 Catalog 的选择约束冲突。
 // 调用方可把它映射为参数错误；Catalog 自身损坏不匹配此错误。
 var ErrPolicyRejected = errors.New("mirror policy selection is rejected")
 
@@ -34,7 +34,7 @@ type Policy struct {
 // NewPolicy 校验并防御性复制 CLI 已解析值。
 func NewPolicy(spec PolicySpec) (Policy, error) {
 	if spec.Offline && (len(spec.Preferred) != 0 || spec.MirrorOnly) {
-		return Policy{}, fmt.Errorf("%w: offline conflict", errInvalidPolicy)
+		return Policy{}, fmt.Errorf("%w: %w: offline conflict", ErrPolicyRejected, errInvalidPolicy)
 	}
 	preferred := make(map[Kind]string, len(spec.Preferred))
 	for kind, key := range spec.Preferred {

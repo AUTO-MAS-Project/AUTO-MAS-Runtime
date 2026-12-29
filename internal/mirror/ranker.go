@@ -185,6 +185,28 @@ func (r *Ranker) Results(kind Kind) []ProbeResult {
 	return append([]ProbeResult(nil), results...)
 }
 
+// PackageProbeTarget 优先使用本次要取的锁内制品。无锁的查询与监督使用公开的通用 wheel，
+// 只取同一个 256 KiB 窗口，不访问或合并任何索引页。
+func PackageProbeTarget(path string) ProbeTarget {
+	if path == "" {
+		path = "71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl"
+	}
+	return ProbeTarget{Kind: KindPackageIndex, Path: path, WindowBytes: DefaultProbeWindowBytes}
+}
+
+// ProbePackages 执行有界制品探测。测速与缓存锁互不重叠，写入失败时保留本轮实测顺序。
+func (r *Ranker) ProbePackages(ctx context.Context, h PackageHistory, path string) (PackagePlans, error) {
+	r.SetTarget(KindPackageIndex, PackageProbeTarget(path))
+	plan, err := r.Plan(ctx, h.Policy, KindPackageIndex)
+	if err != nil {
+		return PackagePlans{}, err
+	}
+	if !plan.Offline() {
+		h.RecordProbe(ctx, r.Results(KindPackageIndex))
+	}
+	return h.Plans(ctx, plan), nil
+}
+
 // PlanFunc 返回可注入各消费方的尝试顺序构造函数。
 func (r *Ranker) PlanFunc() PlanFunc {
 	return r.Plan
@@ -215,14 +237,21 @@ func (r *Ranker) Plan(ctx context.Context, policy Policy, kind Kind) (Plan, erro
 	if err != nil {
 		return Plan{}, err
 	}
-	if base.Offline() || kind == KindPackageIndex {
+	if base.Offline() {
 		return base, nil
 	}
 	seal := base.Seal()
+	pinned, _ := policy.Preferred(kind)
+	if kind == KindPackageIndex && pinned != "" {
+		// 显式 pypi 与缺省目录的顺序相同，但前者禁止将官方源排到测速胜者之后。
+		seal += ":" + pinned
+	}
+	// 查缓存和登记在途探测必须连续，避免上一轮刚收口时另一个调用重复探测。
+	r.mu.Lock()
 	if ranked, _, ok := r.cache.Lookup(kind, seal); ok {
+		r.mu.Unlock()
 		return ranked, nil
 	}
-	r.mu.Lock()
 	target, hasTarget := r.targets[kind]
 	if !hasTarget {
 		r.mu.Unlock()
@@ -250,10 +279,15 @@ func (r *Ranker) Plan(ctx context.Context, policy Policy, kind Kind) (Plan, erro
 		close(done)
 	}()
 
-	pinned, _ := policy.Preferred(kind)
 	ranked, results, err := r.probeAndRank(ctx, base, target, pinned)
 	if err != nil {
 		return Plan{}, err
+	}
+	if kind == KindPackageIndex {
+		at := r.cache.now().UTC()
+		for i := range results {
+			results[i].probedAt = at
+		}
 	}
 	r.mu.Lock()
 	r.results[kind] = results

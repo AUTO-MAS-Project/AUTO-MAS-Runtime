@@ -79,6 +79,78 @@ func planKeys(plan Plan) string {
 	return strings.Join(keys, ",")
 }
 
+func TestRanker_PackageArtifacts(t *testing.T) {
+	t.Parallel()
+	p := &fakeRankerProber{speeds: map[string]int64{"pypi": 10000, "tsinghua": 900000, "aliyun": 300000}}
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := ProbeTarget{Kind: KindPackageIndex, Path: "a/b/demo.whl", WindowBytes: 256 << 10}
+	r.SetTarget(KindPackageIndex, target)
+	offline := rankerTestPolicy(t, PolicySpec{Offline: true})
+	if plan, err := r.Plan(t.Context(), offline, KindPackageIndex); err != nil || !plan.Offline() || p.probeCalls() != 0 {
+		t.Fatalf("offline got %v %v probes=%d", plan, err, p.probeCalls())
+	}
+	policy := rankerTestPolicy(t, PolicySpec{})
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 8 {
+		wg.Go(func() {
+			<-start
+			plan, err := r.Plan(t.Context(), policy, KindPackageIndex)
+			if err != nil || planKeys(plan) != "tsinghua,aliyun,pypi,tencent,ustc,huawei" {
+				t.Errorf("artifact order = %s err=%v, want throughput order", planKeys(plan), err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if p.probeCalls() != 1 || p.targets[0] != target || len(r.Results(KindPackageIndex)) != 6 {
+		t.Fatalf("probes=%d targets=%v, want one shared probe", p.probeCalls(), p.targets)
+	}
+}
+
+func TestRanker_PackagePinSurvivesCache(t *testing.T) {
+	p := &fakeRankerProber{speeds: map[string]int64{"pypi": 10000, "tencent": 800000}}
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetTarget(KindPackageIndex, ProbeTarget{Kind: KindPackageIndex, Path: "a/demo.whl", WindowBytes: DefaultProbeWindowBytes})
+	for _, key := range []string{"", "pypi", ""} {
+		spec := PolicySpec{}
+		want := "tencent"
+		if key != "" {
+			spec.Preferred = map[Kind]string{KindPackageIndex: key}
+			want = key
+		}
+		plan, err := r.Plan(t.Context(), rankerTestPolicy(t, spec), KindPackageIndex)
+		if err != nil || plan.Sources()[0].Key() != want {
+			t.Fatalf("pin %q: got %s, %v, want first %s", key, planKeys(plan), err, want)
+		}
+	}
+}
+
+func TestRanker_PackagePlans(t *testing.T) {
+	h := testPackageHistory(t)
+	p := &fakeRankerProber{speeds: map[string]int64{"pypi": 100000, "tencent": 3000000}}
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := r.ProbePackages(t.Context(), h, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.probeCalls() != 1 || p.targets[0].WindowBytes != 256<<10 || !validProbePath(p.targets[0].Path) || !strings.HasSuffix(p.targets[0].Path, ".whl") {
+		t.Fatalf("no-lock probe target = %+v", p.targets)
+	}
+	if plans.Artifacts.Sources()[0].Key() != "tencent" || plans.Metadata.Sources()[0].Key() != "pypi" || h.Snapshot(t.Context()).Sources["tencent"].BytesPerSecond != 3000000 {
+		t.Fatalf("unexpected orders: %s / %s, state=%v", planKeys(plans.Metadata), planKeys(plans.Artifacts), plans.State)
+	}
+}
+
 // TestRanker_PlanFuncRanksAndCaches 锁定 Ranker：首次调用探测并按吞吐排序（官方源可赢），
 // 报告回调按源逐个触发，第二次调用命中缓存不再探测。
 func TestRanker_PlanFuncRanksAndCaches(t *testing.T) {

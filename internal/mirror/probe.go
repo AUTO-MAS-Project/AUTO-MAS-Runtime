@@ -55,6 +55,9 @@ type ProbeResult struct {
 	// AcceptRanges 表示返回 206 或响应头 Accept-Ranges: bytes。
 	AcceptRanges bool
 	Err          error
+	// 按实际探测时刻记账，命中进程缓存时不可延长跨进程摘要或故障冷却。
+	probedAt   time.Time
+	httpStatus int
 }
 
 // ProbeOption 配置构造后只读的 Prober。
@@ -295,6 +298,7 @@ func (p *Prober) probeSource(
 		return result
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		result.httpStatus = response.StatusCode
 		result.Err = fmt.Errorf("%w: %d", errProbeHTTPStatus, response.StatusCode)
 		return result
 	}
