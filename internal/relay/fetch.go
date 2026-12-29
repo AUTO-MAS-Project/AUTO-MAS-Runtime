@@ -51,10 +51,11 @@ type engine struct {
 	slotWaiting chan struct{}
 	clock       func() time.Time
 
-	mu        sync.Mutex // 保护 items、upstreams、strikes。
+	mu        sync.Mutex // 保护 items、upstreams、strikes 和 slowUntil。
 	items     map[string]Item
 	upstreams map[Route][]Upstream
 	strikes   map[Route]map[string]int
+	slowUntil map[string]time.Time // 仅制品路由，后台刷新顺序时仍保留冷却。
 }
 
 func newEngine(
@@ -127,7 +128,17 @@ func (e *engine) fetch(ctx context.Context, route Route, path string) (string, e
 	defer e.releaseSlot()
 	spec := e.describe(route, path)
 	if spec.digest == nil && route != RoutePackages {
-		spec.size = e.probeSize(ctx, spec.key, e.snapshotUpstreams(route))
+		// Python 分发沿用原策略，从首个可测长的源获取分片大小。
+		for _, src := range e.packageQueue(ctx, route) {
+			size, outcome := e.probeSize(ctx, spec.key, src, nil)
+			if outcome == OutcomeCancelled {
+				return "", errAllSourcesFailed
+			}
+			if outcome == "" {
+				spec.size = size
+				break
+			}
+		}
 		if spec.size > e.cfg.MaxUnregisteredBytes {
 			return "", errAllSourcesFailed
 		}
@@ -200,32 +211,27 @@ func displayName(path string) string {
 	return last
 }
 
-// probeSize 仅以同一上游的 HEAD 判断长度。没有可用长度时仍允许 GET。
-func (e *engine) probeSize(ctx context.Context, key fileKey, upstreams []Upstream) int64 {
-	for _, upstream := range upstreams {
-		attempt := AttemptOutcome{Source: upstream.Key}
-		handle, outcome := e.open(ctx, key.route, http.MethodHead, upstream.Base+key.path, nil, &attempt)
-		if outcome == OutcomeCancelled {
-			break
-		}
-		if outcome != "" {
-			attempt.Outcome = outcome
-			e.recordPackageFailure(ctx, key.route, attempt)
-			continue
-		}
-		response := handle.response
-		handle.close()
-		if response.StatusCode != http.StatusOK {
-			attempt.Outcome, attempt.HTTPStatus = OutcomeHTTPStatus, response.StatusCode
-			e.recordPackageFailure(ctx, key.route, attempt)
-			continue
-		}
-		if !upstream.AcceptRange && strings.EqualFold(response.Header.Get("Accept-Ranges"), "bytes") {
-			e.markAcceptRange(key.route, upstream.Key)
-		}
-		return max(0, response.ContentLength)
+// probeSize 只测当前源的长度。由下载循环统一记录失败，避免同一故障重复请求和冷却。
+func (e *engine) probeSize(ctx context.Context, key fileKey, upstream Upstream, attempt *AttemptOutcome) (int64, Outcome) {
+	handle, outcome := e.open(ctx, key.route, http.MethodHead, upstream.Base+key.path, nil, attempt)
+	if outcome != "" {
+		return 0, outcome
 	}
-	return 0
+	defer handle.close()
+	response := handle.response
+	status := response.StatusCode
+	if key.route == RoutePackages && (status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
+		// 源可能只支持 GET，正文仍须满足未登记制品的大小限制。
+		return 0, ""
+	}
+	if status != http.StatusOK {
+		diagnoseAttempt([]*AttemptOutcome{attempt}, "http_status", "request", status, nil)
+		return 0, OutcomeHTTPStatus
+	}
+	if !upstream.AcceptRange && strings.EqualFold(response.Header.Get("Accept-Ranges"), "bytes") {
+		e.markAcceptRange(key.route, upstream.Key)
+	}
+	return max(0, response.ContentLength), ""
 }
 
 // setUpstreams 替换路由的上游顺序；已被剔除（两次哈希不符）的源保持剔除，AcceptRange 保留已探知的值。
@@ -254,19 +260,29 @@ func (e *engine) setUpstreams(route Route, upstreams []Upstream) {
 
 // packageQueue 只重排本路由已有上游，不补回被剔除的源。
 func (e *engine) packageQueue(ctx context.Context, route Route) []Upstream {
-	list := e.snapshotUpstreams(route)
+	e.mu.Lock()
+	list := append([]Upstream(nil), e.upstreams[route]...)
+	var slow []string
+	if route == RoutePackages && len(e.slowUntil) > 0 {
+		now := e.now()
+		for key, until := range e.slowUntil {
+			if now.Before(until) {
+				slow = append(slow, key)
+			} else {
+				delete(e.slowUntil, key)
+			}
+		}
+	}
+	e.mu.Unlock()
 	h := e.cfg.PackageHistory
+	if h == nil && len(slow) > 0 {
+		h = &mirror.PackageHistory{}
+	}
 	if h != nil && (route == RouteSimple || route == RoutePackages) {
-		compare := h.UpstreamOrder(ctx, route == RouteSimple)
+		compare := h.UpstreamOrder(ctx, route == RouteSimple, slow)
 		slices.SortStableFunc(list, func(a, b Upstream) int { return compare(a.Key, b.Key) })
 	}
 	return list
-}
-
-func (e *engine) snapshotUpstreams(route Route) []Upstream {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return append([]Upstream(nil), e.upstreams[route]...)
 }
 
 func (e *engine) markAcceptRange(route Route, key string) {
@@ -295,11 +311,17 @@ func (e *engine) nextUpstream(route Route, queue []Upstream, failed map[string]b
 	return Upstream{}, false
 }
 
-// demoteUpstream 把被判慢的源挪到该路由上游顺序的末位（本中继生命周期内），后续文件不再优先选它；
-// 不剔除：所有源都慢时它仍然可用。
+// demoteUpstream 让后续文件避开慢源，全源偏慢时仍可兜底。制品短时冷却，其他路由沿用会话降级。
 func (e *engine) demoteUpstream(route Route, key string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if route == RoutePackages {
+		if e.slowUntil == nil {
+			e.slowUntil = make(map[string]time.Time)
+		}
+		e.slowUntil[key] = e.now().Add(mirror.PackageSlowCooldown)
+		return
+	}
 	list := e.upstreams[route]
 	index := -1
 	for i, upstream := range list {
@@ -346,20 +368,16 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 	e.staging.track(part)
 	defer func() { _ = e.staging.remove(part) }() // part 只属于本次取回，失败也不留存。
 	plan := newChunkPlan(e.clock)
-	ordered := spec.key.route == RoutePackages && e.cfg.PackageHistory != nil
 	// 包制品以登记的大小和摘要为分片前提，Python 分发包仍沿用原策略。
 	if (spec.key.route != RoutePackages || spec.digest != nil) && e.tryChunked(ctx, spec, part, plan) {
 		attempt := AttemptOutcome{}
-		if path, ok := e.publish(spec, part, target, plan.contributions, &attempt); ok {
-			if ordered {
-				e.cfg.PackageHistory.Remember(ctx, topSource(plan.contributions), "")
-			}
+		if path, ok := e.publish(ctx, spec, part, target, plan, &attempt); ok {
 			return path, nil
 		}
 		plan.attempts = append(plan.attempts, attempt)
 	}
 	var queue, deferredSlow []Upstream
-	if ordered {
+	if spec.key.route == RoutePackages {
 		queue = e.packageQueue(ctx, spec.key.route)
 	}
 	retryingSlow := false
@@ -378,12 +396,14 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 		if !ok {
 			break
 		}
-		contributions := map[string]int64{}
+		clear(plan.contributions)
 		attempt := AttemptOutcome{Source: upstream.Key}
 		startedAt := e.now()
 		slow := false
 		onSlow := func() bool {
 			slow = true
+			// 同一中继的后续文件立即降级，不依赖跨进程缓存写入成功。
+			e.demoteUpstream(spec.key.route, upstream.Key)
 			if retryingSlow {
 				return false
 			}
@@ -392,30 +412,34 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 			return available
 		}
 		trial := spec
-		var temporarySize int64
+		var received, temporarySize int64
+		var outcome Outcome
 		if spec.key.route == RoutePackages && spec.digest == nil {
-			trial.size = e.probeSize(ctx, spec.key, []Upstream{upstream})
-			if trial.size <= e.cfg.MaxUnregisteredBytes {
+			trial.size, outcome = e.probeSize(ctx, spec.key, upstream, &attempt)
+			if trial.size > 0 && trial.size <= e.cfg.MaxUnregisteredBytes {
 				temporarySize = trial.size
 				e.tracker.addTotal(temporarySize)
 			}
 		}
-		received, outcome := e.singleStream(ctx, trial, upstream, part, contributions, onSlow, &attempt)
+		if outcome == "" {
+			received, outcome = e.singleStream(ctx, trial, upstream, part, plan.contributions, onSlow, &attempt)
+		}
 		if outcome == OutcomeSlowSource {
 			deferredSlow = append(deferredSlow, upstream)
 		}
-		if slow && ordered {
-			e.cfg.PackageHistory.RecordFailure(ctx, upstream.Key, "", "slow")
+		if slow {
+			// 分片 worker 已退出。整件重试沿用判慢记录，读取响应体时不写磁盘缓存。
+			plan.slow[upstream.Key] = true
+			if h := e.cfg.PackageHistory; h != nil {
+				h.RecordFailure(ctx, upstream.Key, "", "slow")
+			}
 		}
 		if outcome == "" {
 			if trial.size == 0 {
 				trial.size, temporarySize = received, received
 				e.tracker.addTotal(received)
 			}
-			if path, ok := e.publish(trial, part, target, contributions, &attempt); ok {
-				if ordered && !slow && !retryingSlow {
-					e.cfg.PackageHistory.Remember(ctx, upstream.Key, "")
-				}
+			if path, ok := e.publish(ctx, trial, part, target, plan, &attempt); ok {
 				return path, nil
 			}
 			outcome = OutcomeNetwork
@@ -438,10 +462,11 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 
 // publish 把完整的 part 改名为最终暂存路径并记账；改名失败时记日志并让调用方换源重来。
 func (e *engine) publish(
+	ctx context.Context,
 	spec fileSpec,
 	part string,
 	target string,
-	contributions map[string]int64,
+	plan *chunkPlan,
 	diagnostics ...*AttemptOutcome,
 ) (string, bool) {
 	if err := os.Rename(part, target); err != nil {
@@ -454,8 +479,18 @@ func (e *engine) publish(
 		})
 		return "", false
 	}
-	e.ledger.delivered(spec.size, contributions)
-	e.tracker.complete(spec.key, spec.name, topSource(contributions), spec.size)
+	best := topSource(plan.contributions)
+	e.ledger.delivered(spec.size, plan.contributions)
+	e.tracker.complete(spec.key, spec.name, best, spec.size)
+	// 冷却落盘可能因锁竞争跳过，不能只靠磁盘记录排除慢源。
+	if h := e.cfg.PackageHistory; spec.key.route == RoutePackages && h != nil && !plan.isSlow(best) {
+		e.mu.Lock()
+		until := e.slowUntil[best]
+		e.mu.Unlock()
+		if until.IsZero() || !e.now().Before(until) {
+			h.Remember(ctx, best, "")
+		}
+	}
 	return target, true
 }
 
@@ -791,7 +826,7 @@ loop:
 			}
 			resetTimer(e.cfg.StallTimeout, checkAfter)
 		case <-stallTimer.C():
-			if idleLeft > 0 && ctx.Err() == nil {
+			if idleLeft > 0 && onProgress != nil && ctx.Err() == nil {
 				detected, after := onProgress(0)
 				if detected != "" {
 					outcome = detected

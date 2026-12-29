@@ -18,10 +18,11 @@ type PackageHistory struct {
 	Clock  func() time.Time
 }
 
-// PackageSourceState 仅包含可跨进程复用的计时、吞吐和短期故障摘要。
+// PackageSourceState 仅包含可跨进程复用的计时、吞吐、Range 能力和短期故障摘要。
 type PackageSourceState struct {
 	TTFBMs          int64     `json:"ttfbMs,omitempty"`
 	BytesPerSecond  int64     `json:"bytesPerSecond,omitempty"`
+	AcceptRanges    *bool     `json:"acceptRanges,omitempty"` // 旧摘要未确认时为 nil。
 	ProbedAt        time.Time `json:"probedAt,omitzero"`
 	CooldownUntil   time.Time `json:"cooldownUntil,omitzero"`
 	LastFailureKind string    `json:"lastFailureKind,omitempty"`
@@ -36,10 +37,11 @@ type PackageSnapshot struct {
 
 const (
 	maxSourceRecordBytes = 16 << 10
-	maxSourceCooldown    = 5 * time.Minute
+	// PackageSlowCooldown 同时约束中继内与跨进程的低速降级时长。
+	PackageSlowCooldown = 5 * time.Minute
 )
 
-// withLock 避免锁住将被原子替换的 JSON。竞争时放弃本次缓存操作，不等待。
+// withLock 避免锁住将被原子替换的 JSON。竞争时放弃本次写入，不等待。
 func (h PackageHistory) withLock(ctx context.Context, fn func()) {
 	if h.Layout == nil || h.Policy.Offline() || ctx.Err() != nil {
 		return
@@ -49,17 +51,12 @@ func (h PackageHistory) withLock(ctx context.Context, fn func()) {
 		return
 	}
 	defer parent.Close()
-	lock, err := filesystem.TryLockFile(h.Layout.PyPISourceLockFile())
+	// 沿用 T14.15 的独立锁文件，让不同版本的写入者互斥。
+	lock, err := filesystem.TryLockFile(h.Layout.PyPISourceFile() + ".lock")
 	if err != nil {
 		return
 	}
 	defer lock.Close()
-	// T14.15 的旧进程只认 .json.lock，升级交叠期间同样不能覆盖其读改写。
-	legacy, err := filesystem.TryLockFile(h.Layout.PyPISourceFile() + ".lock")
-	if err != nil {
-		return
-	}
-	defer legacy.Close()
 	fn()
 }
 
@@ -67,29 +64,25 @@ func emptySnapshot() PackageSnapshot {
 	return PackageSnapshot{SchemaVersion: 2, Sources: make(map[string]PackageSourceState)}
 }
 
-// Snapshot 不创建缺失的状态目录。缓存损坏或有其他实例正在更新时直接使用空快照。
+// Snapshot 读取原子替换前或替换后的完整文件，不建目录、不占写锁。
 func (h PackageHistory) Snapshot(ctx context.Context) PackageSnapshot {
-	record := emptySnapshot()
 	if h.Layout == nil || h.Policy.Offline() || ctx.Err() != nil {
-		return record
+		return emptySnapshot()
 	}
-	if info, err := filesystem.InspectManagedFile(ctx, h.Layout, h.Layout.PyPISourceFile()); err != nil || !info.Exists {
-		return record
-	}
-	h.withLock(ctx, func() { record, _ = h.readLocked(ctx) })
+	record, _ := h.readSnapshot(ctx)
 	return record
 }
 
-// readLocked 的第二个返回值表示能否合并写入。文件正在被写入、身份无法确认
+// readSnapshot 的第二个返回值表示能否合并写入。文件正在被写入、身份无法确认
 // 或由新版 Runtime 管理时，只做本轮默认排序，不能把读取失败当成缓存缺失。
-func (h PackageHistory) readLocked(ctx context.Context) (PackageSnapshot, bool) {
+func (h PackageHistory) readSnapshot(ctx context.Context) (PackageSnapshot, bool) {
 	path := h.Layout.PyPISourceFile()
 	info, err := filesystem.InspectManagedFile(ctx, h.Layout, path)
 	if err != nil || !info.Exists {
 		return emptySnapshot(), err == nil
 	}
-	// ReadManagedFile 在 Windows 和 macOS 仅允许 repo。状态目录已由 withLock
-	// 固定，再用同一受保护句柄校验并读取叶子，避免检查路径后重新按名称打开。
+	// ReadManagedFile 在 Windows 和 macOS 仅允许 repo。ReadExternalFile 重新固定
+	// 完整路径链，拒绝链接或正在写入的 Windows 文件，使用同一受保护句柄读取。
 	data, err := filesystem.ReadExternalFile(ctx, path, maxSourceRecordBytes+1)
 	if err != nil {
 		return emptySnapshot(), errors.Is(err, filesystem.ErrStateFileTooLarge)
@@ -132,14 +125,12 @@ func (h PackageHistory) readLocked(ctx context.Context) (PackageSnapshot, bool) 
 			// 机器时钟回拨或时间损坏时，不能让未来的测量挡住后续实测或延长冷却。
 			if state.ProbedAt.After(now) {
 				state.ProbedAt, state.TTFBMs, state.BytesPerSecond = time.Time{}, 0, 0
+				state.AcceptRanges = nil
 			}
-			if state.LastFailureKind != "" && cooldownFor(state.LastFailureKind) == 0 {
-				continue
+			state.cleanFailure(now)
+			if state != (PackageSourceState{}) {
+				clean.Sources[key] = state
 			}
-			if state.CooldownUntil.After(now.Add(maxSourceCooldown)) {
-				state.CooldownUntil, state.LastFailureKind = time.Time{}, ""
-			}
-			clean.Sources[key] = state
 		}
 	}
 	return clean, true
@@ -154,19 +145,6 @@ func builtinPackageSource(key, indexURL string) bool {
 	return ok && (indexURL == "" || strings.TrimRight(indexURL, "/") == strings.TrimRight(source.BaseURL(), "/"))
 }
 
-// Preferred 只调整本轮允许的源，显式指定优先于历史。
-func (h PackageHistory) Preferred(ctx context.Context) string {
-	if key, ok := h.Policy.Preferred(KindPackageIndex); ok {
-		return key
-	}
-	state := h.Snapshot(ctx)
-	key := state.LastSuccessfulSource
-	if h.now().Before(state.Sources[key].CooldownUntil) || (key == "pypi" && h.Policy.MirrorOnly()) {
-		return ""
-	}
-	return key
-}
-
 func (h PackageHistory) now() time.Time {
 	if h.Clock != nil {
 		return h.Clock().UTC()
@@ -174,12 +152,7 @@ func (h PackageHistory) now() time.Time {
 	return time.Now().UTC()
 }
 
-// Order 保留旧调用方按下载偏好排序的入口。
-func (h PackageHistory) Order(ctx context.Context, plan Plan) Plan {
-	return h.OrderArtifacts(ctx, plan)
-}
-
-// Remember 只在有效响应或整文件校验通过后记录，不能把私有索引或低速兜底固化为首选。
+// Remember 仅在制品下载校验成功后调用，不把私有索引或低速兜底固化为首选。
 func (h PackageHistory) Remember(ctx context.Context, key, indexURL string) {
 	if !builtinPackageSource(key, indexURL) {
 		return
@@ -196,7 +169,7 @@ func (h PackageHistory) Remember(ctx context.Context, key, indexURL string) {
 func cooldownFor(kind string) time.Duration {
 	switch kind {
 	case "slow":
-		return maxSourceCooldown
+		return PackageSlowCooldown
 	case "connection", "timeout", "http_429", "http_5xx":
 		return 2 * time.Minute
 	default:
@@ -217,6 +190,16 @@ func (h PackageHistory) RecordFailure(ctx context.Context, key, indexURL, kind s
 		record.Sources[key] = s
 		return true
 	})
+}
+
+// cleanFailure 清理失效冷却，不因新版本增加故障类型而丢弃已知的测量值。
+func (s *PackageSourceState) cleanFailure(now time.Time) {
+	if !s.CooldownUntil.After(now) || s.CooldownUntil.After(now.Add(PackageSlowCooldown)) {
+		s.CooldownUntil = time.Time{}
+		s.LastFailureKind = ""
+	} else if cooldownFor(s.LastFailureKind) == 0 {
+		s.LastFailureKind = ""
+	}
 }
 
 func (s *PackageSourceState) coolDown(now time.Time, kind string) bool {
@@ -257,7 +240,7 @@ func (p ProbeResult) packageFailure() string {
 }
 
 // RecordProbe 返回与本轮测量一致的快照，一轮只写一次。探测不等于业务成功。
-// 缓存不可用时仅合并到本次调用的空快照，不丢弃刚取得的测量。
+// 缓存不可写时只合并到本次调用的快照，保留仍可读的冷却记录和本轮测量。
 func (h PackageHistory) RecordProbe(ctx context.Context, probes []ProbeResult) PackageSnapshot {
 	if len(probes) == 0 || h.Policy.Offline() || ctx.Err() != nil {
 		return h.Snapshot(ctx)
@@ -287,9 +270,11 @@ func (h PackageHistory) RecordProbe(ctx context.Context, probes []ProbeResult) P
 			if p.OK {
 				state.TTFBMs = p.TTFB.Milliseconds()
 				state.BytesPerSecond = p.BytesPerSecond
+				state.AcceptRanges = new(p.AcceptRanges)
 			} else {
-				state.TTFBMs, state.BytesPerSecond = 0, 0
+				state.TTFBMs, state.BytesPerSecond, state.AcceptRanges = 0, 0, nil
 				state.coolDown(at, p.packageFailure())
+				state.cleanFailure(now)
 			}
 			record.Sources[key] = state
 			changed = true
@@ -298,7 +283,7 @@ func (h PackageHistory) RecordProbe(ctx context.Context, probes []ProbeResult) P
 	}
 	snapshot := h.update(ctx, merge)
 	if snapshot.Sources == nil {
-		snapshot = emptySnapshot()
+		snapshot = h.Snapshot(ctx)
 		merge(&snapshot)
 	}
 	return snapshot
@@ -308,7 +293,7 @@ func (h PackageHistory) RecordProbe(ctx context.Context, probes []ProbeResult) P
 func (h PackageHistory) update(ctx context.Context, change func(*PackageSnapshot) bool) PackageSnapshot {
 	var record PackageSnapshot
 	h.withLock(ctx, func() {
-		current, writable := h.readLocked(ctx)
+		current, writable := h.readSnapshot(ctx)
 		if !writable {
 			return
 		}

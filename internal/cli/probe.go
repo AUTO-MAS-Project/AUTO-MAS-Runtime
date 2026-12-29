@@ -18,7 +18,8 @@ const gitProbePath = "info/refs?service=git-upload-pack"
 
 // prepareRanker 让常规命令与后台监督共用创建流程。初始化失败时仍可按目录尝试。
 func (d *deps) prepareRanker(emitter *protocol.Emitter) {
-	if ranker, err := newNetworkRanker(emitter, d.opLog, d.options.rankerOptions...); err == nil {
+	options := []mirror.RankerOption{mirror.WithRankerCache(mirror.NewProbeCache(d.options.clock, mirror.DefaultProbeCacheTTL))}
+	if ranker, err := newNetworkRanker(emitter, d.opLog, append(options, d.options.rankerOptions...)...); err == nil {
 		d.options.ranker.set(ranker)
 	}
 }
@@ -136,13 +137,13 @@ func formatProbeRate(result mirror.ProbeResult) string {
 
 // networkProbeDetails 把各 Kind 的实测结果整理成 result.details.networkProbe（增补 2 C18 第 7 条）。
 // 没有探测过任何 Kind 时返回 nil，调用方据此决定是否写入 details。
-func networkProbeDetails(ranker *mirror.Ranker) map[string]any {
+func networkProbeDetails(ranker *mirror.Ranker, policy mirror.Policy) map[string]any {
 	if ranker == nil {
 		return nil
 	}
 	details := make(map[string]any, len(mirror.AllKinds()))
 	for _, kind := range mirror.AllKinds() {
-		results := ranker.Results(kind)
+		results := ranker.Results(kind, policy)
 		if results == nil {
 			continue
 		}

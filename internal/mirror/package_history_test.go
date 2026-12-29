@@ -49,7 +49,7 @@ func TestPackageHistory_Snapshot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writePackageHistory(t, h, tc.input)
-			if got := h.Preferred(t.Context()); got != tc.want {
+			if got := h.Snapshot(t.Context()).LastSuccessfulSource; got != tc.want {
 				t.Fatalf("preferred = %q, want %q", got, tc.want)
 			}
 		})
@@ -101,31 +101,30 @@ func TestPackageHistory_WriteRetainsOnlySafeHealth(t *testing.T) {
 func TestPackageHistory_LockContention(t *testing.T) {
 	h := testPackageHistory(t)
 	const original = `{"lastSuccessfulSource":"pypi"}`
-	for _, name := range []string{"pypi-source.lock", "pypi-source.json.lock"} {
-		t.Run(name, func(t *testing.T) {
-			writePackageHistory(t, h, original)
-			lock, err := filesystem.TryLockFile(filepath.Join(h.Layout.StateDir(), name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer lock.Close()
-			result := make(chan string, 1)
-			go func() {
-				h.Remember(t.Context(), "tencent", "")
-				result <- h.Snapshot(t.Context()).LastSuccessfulSource
-			}()
-			select {
-			case got := <-result:
-				if got != "" {
-					t.Errorf("read %q under contention, want default", got)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("history waited for the lock")
-			}
-			if data, err := os.ReadFile(h.Layout.PyPISourceFile()); err != nil || string(data) != original {
-				t.Fatalf("locked state = %s, %v, want unchanged", data, err)
-			}
-		})
+	writePackageHistory(t, h, original)
+	lock, err := filesystem.TryLockFile(h.Layout.PyPISourceFile() + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	result := make(chan string, 1)
+	go func() {
+		h.Remember(t.Context(), "tencent", "")
+		result <- h.Snapshot(t.Context()).LastSuccessfulSource
+	}()
+	select {
+	case got := <-result:
+		if got != "pypi" {
+			t.Errorf("read %q under contention, want previous snapshot", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("history waited for the lock")
+	}
+	if data, err := os.ReadFile(h.Layout.PyPISourceFile()); err != nil || string(data) != original {
+		t.Fatalf("locked state = %s, %v, want unchanged", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(h.Layout.StateDir(), "pypi-source.lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected second lock: %v", err)
 	}
 }
 
@@ -180,7 +179,7 @@ func TestPackageHistory_SlowDoesNotBecomePreferred(t *testing.T) {
 		t.Fatal(err)
 	}
 	plans := h.Plans(t.Context(), base)
-	if h.Preferred(t.Context()) != "tencent" || !strings.HasSuffix(planKeys(plans.Artifacts), ",pypi") || !strings.HasSuffix(planKeys(plans.Metadata), ",pypi") {
+	if h.Snapshot(t.Context()).LastSuccessfulSource != "tencent" || !strings.HasSuffix(planKeys(plans.Artifacts), ",pypi") || !strings.HasSuffix(planKeys(plans.Metadata), ",pypi") {
 		t.Fatalf("slow download became preferred: %+v", h.Snapshot(t.Context()))
 	}
 	now = now.Add(5 * time.Minute)
@@ -188,7 +187,7 @@ func TestPackageHistory_SlowDoesNotBecomePreferred(t *testing.T) {
 		t.Fatalf("after cooldown got %s, want pypi", got)
 	}
 	h.Remember(t.Context(), "pypi", "")
-	if got := h.Preferred(t.Context()); got != "pypi" {
+	if got := h.Snapshot(t.Context()).LastSuccessfulSource; got != "pypi" {
 		t.Fatalf("recovered preferred = %q", got)
 	}
 }
@@ -247,6 +246,28 @@ func TestPackageHistory_Cooldown(t *testing.T) {
 	}
 }
 
+func TestPackageHistory_CleansExpiredFailure(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	h.Clock = func() time.Time { return now }
+	writePackageHistory(t, h, `{"schemaVersion":2,"sources":{
+		"aliyun":{"probedAt":"2026-12-29T05:59:00Z","bytesPerSecond":500000,"ttfbMs":25,"lastFailureKind":"next-version"},
+		"pypi":{"probedAt":"2026-12-29T05:59:00Z","bytesPerSecond":600000,"lastFailureKind":"slow","cooldownUntil":"2026-12-29T06:00:00Z"}
+	}}`)
+	state := h.Snapshot(t.Context()).Sources
+	if s := state["pypi"]; !s.CooldownUntil.IsZero() || s.LastFailureKind != "" || s.BytesPerSecond != 600000 {
+		t.Errorf("expired failure still visible or speed lost: %+v", s)
+	}
+	if s := state["aliyun"]; s.LastFailureKind != "" || s.TTFBMs != 25 || s.BytesPerSecond != 500000 || s.ProbedAt.IsZero() {
+		t.Errorf("unknown failure discarded valid measurement: %+v", s)
+	}
+	pypi, _ := mustDefaultCatalog(t).Source(KindPackageIndex, "pypi")
+	h.RecordProbe(t.Context(), []ProbeResult{{Source: pypi, OK: true, BytesPerSecond: 700000}})
+	if data, err := os.ReadFile(h.Layout.PyPISourceFile()); err != nil || strings.Contains(string(data), "lastFailureKind") || strings.Contains(string(data), "cooldownUntil") {
+		t.Errorf("stale failure persisted: %s, %v", data, err)
+	}
+}
+
 func TestPackageHistory_ProbeSummary(t *testing.T) {
 	h := testPackageHistory(t)
 	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
@@ -266,12 +287,60 @@ func TestPackageHistory_ProbeSummary(t *testing.T) {
 		{Source: aliyun, Err: errProbeBudgetExceeded},
 	})
 	got := h.Plans(t.Context(), base)
-	if !got.HasRecentProbe || got.State["pypi"].LastFailureKind != "slow" || got.State["aliyun"].LastFailureKind != "timeout" || got.State["tencent"].TTFBMs != 40 || !got.State["tencent"].ProbedAt.Equal(now) || got.Artifacts.Sources()[0].Key() != "tencent" {
+	if got.HasRecentProbe || got.State["pypi"].LastFailureKind != "slow" || got.State["aliyun"].LastFailureKind != "timeout" || got.State["tencent"].TTFBMs != 40 || !got.State["tencent"].ProbedAt.Equal(now) || got.Artifacts.Sources()[0].Key() != "tencent" {
 		t.Fatalf("probe order %s, health %+v", planKeys(got.Artifacts), got.State)
 	}
-	now = now.Add(15*time.Minute + time.Second)
+	now = now.Add(time.Second)
+	var all []ProbeResult
+	for _, src := range base.Sources() {
+		all = append(all, ProbeResult{Source: src, OK: true, BytesPerSecond: 1 << 20, AcceptRanges: src.Official()})
+	}
+	h.RecordProbe(t.Context(), all)
+	if h.Plans(t.Context(), base).HasRecentProbe {
+		t.Fatal("cooling source incorrectly suppresses background probing")
+	}
+	now = now.Add(PackageSlowCooldown)
+	if !h.Plans(t.Context(), base).HasRecentProbe {
+		t.Fatal("complete snapshot with known Range capabilities should be reused")
+	}
+	now = now.Add(10*time.Minute + time.Second)
 	if h.Plans(t.Context(), base).HasRecentProbe {
 		t.Fatal("expired probe reused")
+	}
+}
+
+func TestPackageHistory_ProbeCoverageFollowsPolicy(t *testing.T) {
+	h := testPackageHistory(t)
+	catalog := mustDefaultCatalog(t)
+	full, err := BuildPlan(catalog, h.Policy, KindPackageIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	only := h
+	only.Policy = rankerTestPolicy(t, PolicySpec{MirrorOnly: true})
+	restricted, err := BuildPlan(catalog, only.Policy, KindPackageIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probes []ProbeResult
+	for _, source := range restricted.Sources() {
+		probes = append(probes, ProbeResult{Source: source, OK: true, BytesPerSecond: 1 << 20})
+	}
+	snapshot := only.RecordProbe(t.Context(), probes)
+	if !only.Plans(t.Context(), restricted).HasRecentProbe || h.Plans(t.Context(), full).HasRecentProbe {
+		t.Fatal("mirror-only snapshot incorrectly applied to a different source list")
+	}
+	// 老版本摘要缺少 Range 标志，不能把未知当作不支持。
+	state := snapshot.Sources["aliyun"]
+	state.AcceptRanges = nil
+	snapshot.Sources["aliyun"] = state
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePackageHistory(t, only, string(data))
+	if only.Plans(t.Context(), restricted).HasRecentProbe {
+		t.Fatal("legacy snapshot suppressed the capability check")
 	}
 }
 
@@ -284,21 +353,42 @@ func TestPackageHistory_CachedProbeDoesNotExtendTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.SetTarget(KindPackageIndex, ProbeTarget{Kind: KindPackageIndex, Path: "demo.whl", WindowBytes: DefaultProbeWindowBytes})
 	run := func() {
 		t.Helper()
-		if _, err := r.Plan(t.Context(), h.Policy, KindPackageIndex); err != nil {
+		if _, err := r.ProbePackages(t.Context(), h, "demo.whl"); err != nil {
 			t.Fatal(err)
 		}
-		h.RecordProbe(t.Context(), r.Results(KindPackageIndex))
 	}
 	run()
 	first := h.Snapshot(t.Context())
 	now = now.Add(10 * time.Minute)
 	run()
 	second := h.Snapshot(t.Context())
-	if p.probeCalls() != 1 || second.Sources["aliyun"].ProbedAt != first.Sources["aliyun"].ProbedAt || second.Sources["pypi"].LastFailureKind != "connection" || second.Sources["pypi"].CooldownUntil.After(now) {
+	if p.probeCalls() != 1 || second.Sources["aliyun"].ProbedAt != first.Sources["aliyun"].ProbedAt || first.Sources["pypi"].LastFailureKind != "connection" || second.Sources["pypi"].LastFailureKind != "" || !second.Sources["pypi"].CooldownUntil.IsZero() {
 		t.Fatalf("cached probe changed timestamps or lost failure: first=%+v next=%+v", first, second)
+	}
+}
+
+func TestPackageHistory_CachedLookupDoesNotWrite(t *testing.T) {
+	h := testPackageHistory(t)
+	writePackageHistory(t, h, `{"lastSuccessfulSource":"pypi"}`)
+	p := &fakeRankerProber{speeds: map[string]int64{"aliyun": 2000000}}
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ProbePackages(t.Context(), PackageHistory{Policy: h.Policy}, "demo.whl"); err != nil {
+		t.Fatal(err)
+	}
+	plans, err := r.CachedPackages(t.Context(), h)
+	if err != nil || p.probeCalls() != 1 || plans.Artifacts.Sources()[0].Key() != "aliyun" {
+		t.Fatalf("cached lookup lost order: %+v, %v", plans, err)
+	}
+	if files, err := os.ReadDir(h.Layout.StateDir()); err != nil || len(files) != 1 {
+		t.Errorf("cached lookup created files: %v, %v", files, err)
+	}
+	if raw, err := os.ReadFile(h.Layout.PyPISourceFile()); err != nil || string(raw) != `{"lastSuccessfulSource":"pypi"}` {
+		t.Errorf("cached lookup changed history: %s, %v", raw, err)
 	}
 }
 
@@ -325,8 +415,13 @@ func TestPackageHistory_OfflineDoesNotTouchState(t *testing.T) {
 
 func TestPackageHistory_ProbeDuringLockContention(t *testing.T) {
 	h := testPackageHistory(t)
-	writePackageHistory(t, h, `{"lastSuccessfulSource":"ustc"}`)
-	lock, err := filesystem.TryLockFile(h.Layout.PyPISourceLockFile())
+	h.Remember(t.Context(), "ustc", "")
+	h.RecordFailure(t.Context(), "pypi", "", "slow")
+	before, err := os.ReadFile(h.Layout.PyPISourceFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := filesystem.TryLockFile(h.Layout.PyPISourceFile() + ".lock")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,10 +447,10 @@ func TestPackageHistory_ProbeDuringLockContention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plans.Metadata.Sources()[1].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" || plans.State["tencent"].BytesPerSecond != 9000000 {
+	if plans.Metadata.Sources()[0].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" || plans.State["tencent"].BytesPerSecond != 9000000 || plans.State["pypi"].LastFailureKind != "slow" {
 		t.Fatalf("lock contention leaked throughput order into metadata or lost live results: %s / %s, state=%+v", planKeys(plans.Metadata), planKeys(plans.Artifacts), plans.State)
 	}
-	if raw, err := os.ReadFile(h.Layout.PyPISourceFile()); err != nil || string(raw) != `{"lastSuccessfulSource":"ustc"}` {
+	if raw, err := os.ReadFile(h.Layout.PyPISourceFile()); err != nil || string(raw) != string(before) {
 		t.Fatalf("changed locked cache: %s, %v", raw, err)
 	}
 }
@@ -396,12 +491,15 @@ func TestPackageIndexOrder(t *testing.T) {
 	}
 	history := PackageHistory{Layout: layout, Policy: policy}
 	history.Remember(t.Context(), "tencent", "https://mirrors.cloud.tencent.com/pypi/simple")
-	next := history.Order(t.Context(), plan)
+	if got := planKeys(history.OrderMetadata(t.Context(), plan)); got != planKeys(plan) {
+		t.Fatalf("artifact success affected metadata tie order: %s", got)
+	}
+	next := history.OrderArtifacts(t.Context(), plan)
 	if got := sourceKeys(next.Sources()); !validPlan(next) || !slices.Equal(got, []string{"tencent", "pypi", "aliyun", "tsinghua", "ustc", "huawei"}) {
 		t.Fatalf("next = %v", got)
 	}
 	history.Remember(t.Context(), "aliyun", "https://private.example/simple")
-	if got := history.Preferred(t.Context()); got != "tencent" {
+	if got := history.Snapshot(t.Context()).LastSuccessfulSource; got != "tencent" {
 		t.Fatalf("private index overwrote history: %q", got)
 	}
 }

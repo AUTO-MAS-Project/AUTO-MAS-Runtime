@@ -8,21 +8,25 @@ import (
 // DefaultProbeCacheTTL 是 C16 第 1 条规定的进程内测速结果有效期。
 const DefaultProbeCacheTTL = 30 * time.Minute
 
+type probeKey struct {
+	kind Kind
+	seal string
+}
+
 type cachedRanking struct {
-	seal     string
 	plan     Plan
 	results  []ProbeResult
 	storedAt time.Time
 }
 
-// ProbeCache 是进程内按 Kind 缓存的实测顺序，供长驻进程复用；过期即未命中。
+// ProbeCache 按源类别和策略分别保留实测顺序，过期即未命中。
 // 零值可用（默认时钟与 TTL），并发安全。
 type ProbeCache struct {
 	clock func() time.Time
 	ttl   time.Duration
 
 	mu      sync.Mutex // 保护 entries 及其中每一项
-	entries map[Kind]cachedRanking
+	entries map[probeKey]cachedRanking
 }
 
 // NewProbeCache 构造缓存；clock 为 nil 时用 time.Now，ttl 非正时用 DefaultProbeCacheTTL。
@@ -42,35 +46,47 @@ func (c *ProbeCache) Lookup(kind Kind, seal string) (Plan, []ProbeResult, bool) 
 	if c == nil || !kind.Valid() || seal == "" {
 		return Plan{}, nil, false
 	}
+	return c.lookup(probeKey{kind, seal}, c.now)
+}
+
+func (c *ProbeCache) lookup(key probeKey, clock func() time.Time) (Plan, []ProbeResult, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, ok := c.entries[kind]
-	if !ok || entry.seal != seal {
+	entry, ok := c.entries[key]
+	if !ok {
 		return Plan{}, nil, false
 	}
-	if c.now().Sub(entry.storedAt) >= c.effectiveTTL() {
-		delete(c.entries, kind)
+	// 必须在读到条目后取时，避免把刚刚并发写入的较新条目误判成时钟回拨。
+	if age := clock().Sub(entry.storedAt); age < 0 || age >= c.effectiveTTL() {
+		delete(c.entries, key)
 		return Plan{}, nil, false
 	}
 	return entry.plan, append([]ProbeResult(nil), entry.results...), true
 }
 
-// Store 登记 kind 的实测顺序，替换同 Kind 的既有项；输入不自洽时静默忽略——
-// 缓存只是加速，写不进去的后果仅是下次重新测速。
+// Store 只替换同一策略的实测顺序。输入不自洽时跳过本次写入。
 func (c *ProbeCache) Store(kind Kind, seal string, plan Plan, results []ProbeResult) {
 	if c == nil || !kind.Valid() || seal == "" || !validPlan(plan) || plan.kind != kind {
 		return
 	}
+	c.storeAt(probeKey{kind, seal}, plan, results, c.now())
+}
+
+func (c *ProbeCache) storeAt(id probeKey, plan Plan, results []ProbeResult, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		c.entries = make(map[Kind]cachedRanking, len(AllKinds()))
+		c.entries = make(map[probeKey]cachedRanking, len(AllKinds()))
 	}
-	c.entries[kind] = cachedRanking{
-		seal:     seal,
+	for key, entry := range c.entries {
+		if key.kind == id.kind && now.Sub(entry.storedAt) >= c.effectiveTTL() {
+			delete(c.entries, key)
+		}
+	}
+	c.entries[id] = cachedRanking{
 		plan:     plan,
 		results:  append([]ProbeResult(nil), results...),
-		storedAt: c.now(),
+		storedAt: now,
 	}
 }
 

@@ -157,14 +157,13 @@ func (s *DependenciesService) syncWithMirrors(
 	if err != nil {
 		return DependenciesResult{}, fmt.Errorf("build package index mirror target: %w", err)
 	}
-	plan, err := s.buildPackageIndexPlan(ctx, request.MirrorPolicy)
+	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
+	plan, err := s.artifactPlan(ctx, history)
 	if err != nil {
 		return DependenciesResult{}, err
 	}
 
 	state := mirrorSyncState{}
-	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
-	plan = history.OrderArtifacts(ctx, plan)
 	rotationResult, rotationErr := s.rotator.Run(
 		ctx,
 		plan,
@@ -188,31 +187,26 @@ func (s *DependenciesService) syncWithMirrors(
 	return DependenciesResult{}, s.mapRotationFailure(ctx, plan, state, rotationErr)
 }
 
-// buildPackageIndexPlan 生成包索引源的尝试顺序。
-//
-// 显式 --mirror package-index=<key> 由 BuildPlan 排在最前（C10 的 2026-09-01 修订）。
-// 用户显式指定却选不出源时必须失败关闭，不能静默换成别的源；只有 Policy 自身结构
-// 不合法（例如零值 Policy）才退回目录默认顺序，与 internal/uv 其他网络路径一致。
-func (s *DependenciesService) buildPackageIndexPlan(ctx context.Context, policy mirror.Policy) (mirror.Plan, error) {
-	plan, err := s.plan(ctx, policy, mirror.KindPackageIndex)
-	if err == nil {
-		return plan, nil
+// 中继不可用时仍按制品顺序轮换。优先复用进程内实测，不登记或重跑探针。
+func (s *DependenciesService) artifactPlan(ctx context.Context, history mirror.PackageHistory) (mirror.Plan, error) {
+	if s.intel != nil {
+		plans, err := s.relayPlans(ctx, history, "")
+		return plans.Artifacts, err
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	base, err := s.buildPackageIndexPlan(ctx, history.Policy)
+	if err != nil {
 		return mirror.Plan{}, err
 	}
+	return history.OrderArtifacts(ctx, base), nil
+}
+
+// buildPackageIndexPlan 仅补齐省略的策略。显式源不可选时不得放宽限制重试。
+func (s *DependenciesService) buildPackageIndexPlan(ctx context.Context, policy mirror.Policy) (mirror.Plan, error) {
+	plan, err := s.plan(ctx, policy.OrDefault(), mirror.KindPackageIndex)
 	if errors.Is(err, mirror.ErrPolicyRejected) {
 		return mirror.Plan{}, invalidPackageIndexPolicy(err)
 	}
-	defaultPolicy, defaultErr := mirror.NewPolicy(mirror.PolicySpec{Preferred: map[mirror.Kind]string{}})
-	if defaultErr != nil {
-		return mirror.Plan{}, fmt.Errorf("build default package index policy: %w", defaultErr)
-	}
-	plan, defaultErr = s.plan(ctx, defaultPolicy, mirror.KindPackageIndex)
-	if defaultErr != nil {
-		return mirror.Plan{}, fmt.Errorf("build package index mirror plan: %w", errors.Join(err, defaultErr))
-	}
-	return plan, nil
+	return plan, err
 }
 
 func invalidPackageIndexPolicy(err error) error {

@@ -94,20 +94,31 @@ func TestRanker_PackageArtifacts(t *testing.T) {
 		t.Fatalf("offline got %v %v probes=%d", plan, err, p.probeCalls())
 	}
 	policy := rankerTestPolicy(t, PolicySpec{})
+	checkMetadata := func() {
+		t.Helper()
+		if got, err := r.Plan(t.Context(), policy, KindPackageIndex); err != nil || got.Sources()[0].Key() != "pypi" {
+			t.Errorf("metadata used artifact target or cache: %s, %v", planKeys(got), err)
+		}
+	}
+	checkMetadata()
+	if p.probeCalls() != 0 {
+		t.Fatal("SetTarget caused the index planner to probe")
+	}
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for range 8 {
 		wg.Go(func() {
 			<-start
-			plan, err := r.Plan(t.Context(), policy, KindPackageIndex)
-			if err != nil || planKeys(plan) != "tsinghua,aliyun,pypi,tencent,ustc,huawei" {
-				t.Errorf("artifact order = %s err=%v, want throughput order", planKeys(plan), err)
+			plans, err := r.ProbePackages(t.Context(), PackageHistory{Policy: policy}, target.Path)
+			if err != nil || planKeys(plans.Artifacts) != "tsinghua,aliyun,pypi,tencent,ustc,huawei" {
+				t.Errorf("artifact order = %s err=%v, want throughput order", planKeys(plans.Artifacts), err)
 			}
 		})
 	}
 	close(start)
 	wg.Wait()
-	if p.probeCalls() != 1 || p.targets[0] != target || len(r.Results(KindPackageIndex)) != 6 {
+	checkMetadata()
+	if p.probeCalls() != 1 || p.targets[0] != target || len(r.Results(KindPackageIndex, policy)) != 6 {
 		t.Fatalf("probes=%d targets=%v, want one shared probe", p.probeCalls(), p.targets)
 	}
 }
@@ -137,10 +148,18 @@ func TestRanker_PackageConcurrentPolicies(t *testing.T) {
 		}
 		wg.Go(func() { check(first, "first.whl", "pypi,tencent,aliyun,tsinghua,ustc,huawei") })
 		<-started
-		wg.Go(func() { check(only, "second.whl", "tencent,aliyun,tsinghua,ustc,huawei") })
+		for range 4 {
+			wg.Go(func() { check(first, "waiter.whl", "pypi,tencent,aliyun,tsinghua,ustc,huawei") })
+			wg.Go(func() { check(only, "second.whl", "tencent,aliyun,tsinghua,ustc,huawei") })
+		}
 		synctest.Wait()
 		close(release)
 		wg.Wait()
+		if len(r.Results(KindPackageIndex, first.Policy)) != 6 || len(r.Results(KindPackageIndex, only.Policy)) != 5 {
+			t.Fatal("one policy displaced the other policy's diagnostics")
+		}
+		check(only, "again.whl", "tencent,aliyun,tsinghua,ustc,huawei")
+		check(first, "again.whl", "pypi,tencent,aliyun,tsinghua,ustc,huawei")
 		if p.probeCalls() != 2 {
 			t.Fatalf("got %d probes, want one per distinct policy", p.probeCalls())
 		}
@@ -160,7 +179,7 @@ func TestRanker_PackageCacheRetainsResults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		results := r.Results(KindPackageIndex)
+		results := r.Results(KindPackageIndex, h.Policy)
 		if len(results) != 6 || !results[0].AcceptRanges || plans.State["tencent"].BytesPerSecond != 2000000 || p.probeCalls() != 1 {
 			t.Fatalf("ranker %d lost cached Range or timing data: %d results, state=%+v, probes=%d", i, len(results), plans.State, p.probeCalls())
 		}
@@ -172,13 +191,18 @@ func TestRanker_PackageCacheKeepsViewsSeparate(t *testing.T) {
 	now := time.Date(2026, 12, 29, 7, 0, 0, 0, time.UTC)
 	h.Clock = func() time.Time { return now }
 	p := &fakeRankerProber{speeds: map[string]int64{"pypi": 500000, "tencent": 2000000, "aliyun": 1000000}}
-	r, err := NewRanker(mustDefaultCatalog(t), WithRankerCache(NewProbeCache(h.Clock, DefaultProbeCacheTTL)), withRankerSourceProber(p))
+	// 只注入一次时钟，进程缓存与磁盘摘要应使用同一时基。
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.ProbePackages(t.Context(), h, "first.whl"); err != nil {
 		t.Fatal(err)
 	}
+	if at := h.Snapshot(t.Context()).Sources["tencent"].ProbedAt; !at.Equal(now) {
+		t.Fatalf("probe clock %s, want %s", at, now)
+	}
+	h.Remember(t.Context(), "pypi", "")
 	// 进程内吞吐排序仍有效，索引不应被已过期的健康摘要或制品顺序重排。
 	now = now.Add(16 * time.Minute)
 	plans, err := r.ProbePackages(t.Context(), h, "second.whl")
@@ -188,6 +212,43 @@ func TestRanker_PackageCacheKeepsViewsSeparate(t *testing.T) {
 	if plans.Metadata.Sources()[1].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" || p.probeCalls() != 1 {
 		t.Fatalf("stale metadata inherited artifact order: %s / %s, probes=%d", planKeys(plans.Metadata), planKeys(plans.Artifacts), p.probeCalls())
 	}
+	h.RecordFailure(t.Context(), "tencent", "", "slow")
+	plans, err = r.CachedPackages(t.Context(), h)
+	if err != nil || plans.Artifacts.Sources()[0].Key() != "aliyun" || p.probeCalls() != 1 {
+		t.Fatalf("cooldown lost live runner-up: %s, probes=%d err=%v", planKeys(plans.Artifacts), p.probeCalls(), err)
+	}
+	now = now.Add(14 * time.Minute)
+	plans, err = r.CachedPackages(t.Context(), h)
+	if err != nil || len(plans.Probes) != 0 || plans.Artifacts.Sources()[0].Key() != "pypi" {
+		t.Fatalf("expired measurements displaced history: %s, err=%v", planKeys(plans.Artifacts), err)
+	}
+}
+
+func TestRanker_ExplicitFirstSourceHasOwnCache(t *testing.T) {
+	for _, kind := range []Kind{KindGit, KindUV, KindPython} {
+		t.Run(kind.String(), func(t *testing.T) {
+			base := mustOnlinePlan(t, kind).Sources()
+			first, fast := base[0].Key(), base[1].Key()
+			p := &fakeRankerProber{speeds: map[string]int64{first: 1, fast: 100}}
+			r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.SetTarget(kind, ProbeTarget{Kind: kind, Path: "artifact"})
+			unpinned := rankerTestPolicy(t, PolicySpec{})
+			pinned := rankerTestPolicy(t, PolicySpec{Preferred: map[Kind]string{kind: first}})
+			for i, policy := range []Policy{unpinned, pinned, unpinned, pinned} {
+				want := []string{fast, first}[i%2]
+				got, err := r.Plan(t.Context(), policy, kind)
+				if err != nil || got.Sources()[0].Key() != want {
+					t.Fatalf("call %d got %s, %v, want %s first", i, planKeys(got), err, want)
+				}
+			}
+			if p.probeCalls() != 2 {
+				t.Fatalf("probed %d times, want one per policy", p.probeCalls())
+			}
+		})
+	}
 }
 
 func TestRanker_PackagePinSurvivesCache(t *testing.T) {
@@ -196,7 +257,6 @@ func TestRanker_PackagePinSurvivesCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.SetTarget(KindPackageIndex, ProbeTarget{Kind: KindPackageIndex, Path: "a/demo.whl", WindowBytes: DefaultProbeWindowBytes})
 	for _, key := range []string{"", "pypi", ""} {
 		spec := PolicySpec{}
 		want := "tencent"
@@ -204,10 +264,13 @@ func TestRanker_PackagePinSurvivesCache(t *testing.T) {
 			spec.Preferred = map[Kind]string{KindPackageIndex: key}
 			want = key
 		}
-		plan, err := r.Plan(t.Context(), rankerTestPolicy(t, spec), KindPackageIndex)
-		if err != nil || plan.Sources()[0].Key() != want {
-			t.Fatalf("pin %q: got %s, %v, want first %s", key, planKeys(plan), err, want)
+		plans, err := r.ProbePackages(t.Context(), PackageHistory{Policy: rankerTestPolicy(t, spec)}, "a/demo.whl")
+		if err != nil || plans.Artifacts.Sources()[0].Key() != want {
+			t.Fatalf("pin %q: got %s, %v, want first %s", key, planKeys(plans.Artifacts), err, want)
 		}
+	}
+	if p.probeCalls() != 2 {
+		t.Fatalf("probed %d times, want one per policy", p.probeCalls())
 	}
 }
 
@@ -269,7 +332,7 @@ func TestRanker_PlanFuncRanksAndCaches(t *testing.T) {
 	if len(reports) != 5 || prober.probeCalls() != 1 || prober.targets[0] != target {
 		t.Fatalf("reports = %v, probes = %d, targets = %+v", reports, prober.probeCalls(), prober.targets)
 	}
-	results := ranker.Results(KindUV)
+	results := ranker.Results(KindUV, policy)
 	if len(results) != 5 || results[0].Source.Key() != "github" || results[0].BytesPerSecond != 8_000_000 {
 		t.Fatalf("Results() = %+v, want github first", results)
 	}
@@ -304,7 +367,7 @@ func TestRanker_WithoutTargetFallsBackToCatalogOrder(t *testing.T) {
 	if plan.Seal() != want.Seal() || prober.probeCalls() != 0 {
 		t.Fatalf("plan without target = %s (probes %d), want catalog order", planKeys(plan), prober.probeCalls())
 	}
-	if results := ranker.Results(KindGit); results != nil {
+	if results := ranker.Results(KindGit, policy); results != nil {
 		t.Fatalf("Results() = %+v, want nil without probing", results)
 	}
 }
@@ -333,7 +396,7 @@ func TestRanker_ProbeFailuresNeverFail(t *testing.T) {
 	if plan.Seal() != want.Seal() {
 		t.Fatalf("plan after total probe failure = %s, want catalog order %s", planKeys(plan), planKeys(want))
 	}
-	for _, result := range ranker.Results(KindPython) {
+	for _, result := range ranker.Results(KindPython, policy) {
 		if result.OK {
 			t.Fatalf("result %+v OK, want failed", result)
 		}

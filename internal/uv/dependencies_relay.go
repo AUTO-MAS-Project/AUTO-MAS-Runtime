@@ -38,12 +38,6 @@ func ProductionRelayFactory() RelayFactory {
 	}
 }
 
-// sourceIntel 是 Python 分发阶段登记目标和读取结果的接口。
-type sourceIntel interface {
-	SetTarget(kind mirror.Kind, target mirror.ProbeTarget)
-	Results(kind mirror.Kind) []mirror.ProbeResult
-}
-
 // packageIntel 把本次锁的目标、策略与测量关联起来，避免读取其他调用的最近结果。
 type packageIntel interface {
 	ProbePackages(ctx context.Context, history mirror.PackageHistory, path string) (mirror.PackagePlans, error)

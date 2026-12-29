@@ -356,16 +356,11 @@ func (s *ProductionEnvironment) candidateService() (*CandidateService, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 求解只逐源访问索引。共享测速器可能保留上轮制品目标，留给 syncFrozen 使用。
-	metadataPlan := s.plan
-	if s.intel != nil {
-		metadataPlan = nil
-	}
 	candidate, err := NewCandidateService(
 		s.layout,
 		runner,
 		filesystemDependencyRemover{layout: s.layout, command: "candidate"},
-		metadataPlan,
+		s.plan,
 	)
 	if err != nil {
 		return nil, err

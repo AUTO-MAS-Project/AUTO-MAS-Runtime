@@ -188,12 +188,20 @@ func TestProbeEvents_ShapeAndDetails(t *testing.T) {
 	if eventString(last, "status") != "succeeded" || !strings.Contains(eventString(last, "message"), "github → cnb") {
 		t.Fatalf("succeeded event = %#v", last.object)
 	}
-	details := networkProbeDetails(ranker)
+	// 同一测速器上另一策略刚刚完成，原会话仍应输出自己的完整结果。
+	only, err := mirror.NewPolicy(mirror.PolicySpec{MirrorOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ranker.Plan(t.Context(), only, mirror.KindGit); err != nil {
+		t.Fatal(err)
+	}
+	details := networkProbeDetails(ranker, policy)
 	entries, ok := details["git"].([]map[string]any)
 	if !ok || len(entries) != 2 || entries[0]["source"] != "github" || entries[0]["ok"] != true || entries[1]["ok"] != false {
 		t.Fatalf("networkProbe details = %#v", details)
 	}
-	if networkProbeDetails(nil) != nil {
+	if networkProbeDetails(nil, policy) != nil {
 		t.Fatal("networkProbeDetails(nil) != nil")
 	}
 }

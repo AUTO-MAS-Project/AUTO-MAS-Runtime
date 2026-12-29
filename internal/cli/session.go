@@ -217,7 +217,7 @@ func runOperationSession(
 		exitCode, telemetryState.terminalWritten = emitFailure(deps, emitter, stage, err)
 		return exitCode
 	}
-	if probe := networkProbeDetails(deps.options.ranker.get()); probe != nil {
+	if probe := networkProbeDetails(deps.options.ranker.get(), deps.global.mirrorPolicy); probe != nil {
 		success.details = withNetworkProbeDetails(success.details, probe)
 	}
 	exitCode, telemetryState.terminalWritten = emitSuccess(deps, emitter, stage, success)

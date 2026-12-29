@@ -59,9 +59,6 @@ func (e *engine) serveSimple(
 			attempts = append(attempts, attempt)
 			continue
 		}
-		if h := e.cfg.PackageHistory; h != nil {
-			h.Remember(ctx, upstream.Key, "")
-		}
 		if upstream.RewriteFrom != "" {
 			body = bytes.ReplaceAll(body, []byte(upstream.RewriteFrom), relayPrefix)
 		}

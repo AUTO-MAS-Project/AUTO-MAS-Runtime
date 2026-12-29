@@ -89,7 +89,7 @@ func TestProbeCache_KeyedBySeal(t *testing.T) {
 		t.Fatal("Lookup() with empty seal = hit, want miss")
 	}
 
-	// 同 Kind 的另一份 plan（例如 --mirror-only 去掉官方源）替换缓存项，而不是并存。
+	// 同 Kind 的不同策略并存，唤醒时仍能拿到各自那轮探测的结果。
 	mirrorOnly, err := NewPolicy(PolicySpec{MirrorOnly: true})
 	if err != nil {
 		t.Fatalf("NewPolicy(mirror only) error = %v", err)
@@ -108,8 +108,8 @@ func TestProbeCache_KeyedBySeal(t *testing.T) {
 	if !ok || gotPlan.Seal() != narrowRanked.Seal() {
 		t.Fatalf("Lookup(narrow) = %v/%t, want narrow ranked plan", planSourceKeys(gotPlan), ok)
 	}
-	if _, _, ok := cache.Lookup(KindUV, uvPlan.Seal()); ok {
-		t.Fatal("Lookup(previous seal) = hit after storing another plan for the same kind, want miss")
+	if plan, results, ok := cache.Lookup(KindUV, uvPlan.Seal()); !ok || plan.Seal() != uvRanked.Seal() || !reflect.DeepEqual(results, uvResults) {
+		t.Fatal("second policy displaced the cached full-source plan")
 	}
 
 	// 非法输入被忽略，不会写入缓存。

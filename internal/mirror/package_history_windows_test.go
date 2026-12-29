@@ -13,14 +13,14 @@ func TestPackageHistory_ConcurrentWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := h.Preferred(t.Context()); got != "" {
+	if got := h.Snapshot(t.Context()).LastSuccessfulSource; got != "" {
 		t.Errorf("preferred source with active file writer = %q, want default", got)
 	}
 	h.Remember(t.Context(), "aliyun", "")
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := h.Preferred(t.Context()); got != "ustc" {
+	if got := h.Snapshot(t.Context()).LastSuccessfulSource; got != "ustc" {
 		t.Fatalf("changed concurrently written record: got %q, want ustc", got)
 	}
 }

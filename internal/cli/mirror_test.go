@@ -149,7 +149,14 @@ func TestMirrorResolve_LeavesActiveOperationAlone(t *testing.T) {
 	if err := os.WriteFile(layout.PyPISourceFile(), []byte(legacy), 0600); err != nil {
 		t.Fatal(err)
 	}
+	before, err := os.ReadDir(layout.StateDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	r := runCLI(t, t.Context(), "--app-root", root, "--output", "ndjson", "mirror", "resolve", "--kind", "package-index")
+	if after, err := os.ReadDir(layout.StateDir()); err != nil || len(after) != len(before) {
+		t.Fatalf("read-only query changed state directory: before=%v after=%v err=%v", before, after, err)
+	}
 	if r.exitCode != 0 || strings.Contains(r.stdout, "private.invalid") {
 		t.Fatalf("exit=%d, stdout=%s", r.exitCode, r.stdout)
 	}
@@ -161,6 +168,31 @@ func TestMirrorResolve_LeavesActiveOperationAlone(t *testing.T) {
 	for path, want := range map[string]string{layout.ActiveOperationFile(): active, layout.PyPISourceFile(): legacy} {
 		if got, err := os.ReadFile(path); err != nil || string(got) != want {
 			t.Errorf("changed file %q: %q, %v", path, got, err)
+		}
+	}
+}
+
+func TestMirrorResolve_ProbeUnavailable(t *testing.T) {
+	args := []string{"--app-root", t.TempDir(), "--output", "ndjson", "mirror", "resolve", "--kind", "package-index"}
+	unavailable := func(opts *options) error {
+		opts.rankerOptions = []mirror.RankerOption{mirror.WithRankerProbeFunc(nil)}
+		return nil
+	}
+	for _, probe := range []bool{false, true} {
+		var stdout, stderr bytes.Buffer
+		if probe {
+			args = append(args, "--probe")
+		}
+		code := Execute(t.Context(), args, IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr}, unavailable)
+		events := parseNDJSON(t, stdout.String())
+		if !probe {
+			if code != 0 || len(events) != 2 {
+				t.Fatalf("local query needs no ranker: exit=%d stdout=%s", code, stdout.String())
+			}
+			continue
+		}
+		if code != protocol.ExitCodePreconditionFailed || len(events) != 3 || eventString(events[2], "code") != string(protocol.CodeInternalError) || eventString(events[1], "stage") != string(protocol.StageNetworkProbe) {
+			t.Fatalf("explicit probe silently skipped: exit=%d stdout=%s", code, stdout.String())
 		}
 	}
 }
@@ -178,7 +210,7 @@ func TestMirrorResolve_Probe(t *testing.T) {
 			t.Fatalf("probe=%+v", target)
 		}
 		// 网络调用期间缓存锁必须可用。
-		file, err := filesystem.TryLockFile(layout.PyPISourceLockFile())
+		file, err := filesystem.TryLockFile(layout.PyPISourceFile() + ".lock")
 		if err != nil {
 			t.Fatalf("cache lock held during probe: %v", err)
 		}
@@ -210,7 +242,9 @@ func TestMirrorResolve_Probe(t *testing.T) {
 			args = append(args, "--probe")
 		}
 		var stdout, stderr bytes.Buffer
-		code := Execute(t.Context(), args, IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr}, func(opts *options) error { opts.rankerOptions = []mirror.RankerOption{prober}; return nil })
+		clock := func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
+		code := Execute(t.Context(), args, IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr}, WithClock(clock),
+			func(opts *options) error { opts.rankerOptions = []mirror.RankerOption{prober}; return nil })
 		if code != 0 || calls != 1 || strings.Contains(stdout.String(), "private.invalid") {
 			t.Fatalf("exit=%d probe calls=%d, stderr=%s", code, calls, stderr.String())
 		}
@@ -228,7 +262,21 @@ func TestMirrorResolve_Probe(t *testing.T) {
 		artifacts, _ := details["artifactOrder"].([]any)
 		state, _ := details["sourceState"].(map[string]any)
 		fast, _ := state["tencent"].(map[string]any)
-		if len(metadata) != 6 || metadata[0] != "pypi" || metadata[1] != "aliyun" || len(artifacts) != 6 || artifacts[0] != "tencent" || artifacts[5] != "ustc" || fast["bytesPerSecond"] != float64(8<<20) || fast["ttfbMs"] != float64(75) || fast["probedAt"] == nil {
+		network, reported := details["networkProbe"].(map[string]any)
+		if reported != probe {
+			t.Fatalf("probe=%t unexpected networkProbe=%v", probe, details["networkProbe"])
+		}
+		if probe {
+			rows, _ := network["package-index"].([]any)
+			if len(network) != 1 || len(rows) != 6 {
+				t.Fatalf("networkProbe=%+v", network)
+			}
+			first, _ := rows[0].(map[string]any)
+			if len(first) != 5 || first["source"] != "tencent" || first["ok"] != true || first["acceptRanges"] != true || first["ttfbMs"] != fast["ttfbMs"] || first["bytesPerSecond"] != fast["bytesPerSecond"] {
+				t.Errorf("inconsistent probe details: %+v", network)
+			}
+		}
+		if len(metadata) != 6 || metadata[0] != "pypi" || metadata[1] != "aliyun" || len(artifacts) != 6 || artifacts[0] != "tencent" || artifacts[5] != "ustc" || fast["bytesPerSecond"] != float64(8<<20) || fast["ttfbMs"] != float64(75) || fast["probedAt"] != clock().Format(time.RFC3339) || fast["acceptRanges"] != true {
 			t.Fatalf("probe=%t details=%+v", probe, details)
 		}
 	}

@@ -187,7 +187,7 @@ func (s *CandidateService) Solve(
 		_ = saveEvidence(writeCtx, "query_incomplete", "", "", "")
 	}
 	outcome := "query_incomplete"
-	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
+	history := s.packageHistory(request.MirrorPolicy)
 	missing := 0
 	for index, source := range sources {
 		if err := ctx.Err(); err != nil {
@@ -296,9 +296,6 @@ func (s *CandidateService) Solve(
 			if err := saveEvidence(ctx, "solved", source.Key, source.SimpleURL, lockSHA); err != nil {
 				return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "写入求解尝试证据失败", map[string]any{"operationId": request.OperationID}, err)
 			}
-			if !offline && source.SimpleURL != "" {
-				history.Remember(ctx, source.Key, source.SimpleURL)
-			}
 			return CandidateSolveResult{
 				OperationID:      request.OperationID,
 				Outcome:          "solved",
@@ -333,7 +330,6 @@ func (s *CandidateService) Solve(
 		}
 		if !attempt.QueryIncomplete {
 			outcome = "unsolvable"
-			history.Remember(ctx, source.Key, source.SimpleURL)
 			break
 		}
 	}
@@ -645,7 +641,8 @@ func (s *CandidateService) runSourceLock(ctx context.Context, source SolverSourc
 	if index := strings.TrimSpace(source.SimpleURL); index != "" {
 		args = append(args, "--default-index", index)
 	}
-	opts.Environment = map[string]string{uvHTTPTimeoutEnv: solveUVHTTPTimeoutSeconds}
+	opts = cloneRunOptions(opts)
+	opts.Environment[uvHTTPTimeoutEnv] = solveUVHTTPTimeoutSeconds
 	sourceCtx, cancel := context.WithTimeout(ctx, solveSourceTimeout)
 	defer cancel()
 	result, err := s.runner.Run(sourceCtx, args, opts)
@@ -653,6 +650,10 @@ func (s *CandidateService) runSourceLock(ctx context.Context, source SolverSourc
 		return result, deadlineErr
 	}
 	return result, err
+}
+
+func (s *CandidateService) packageHistory(policy mirror.Policy) mirror.PackageHistory {
+	return mirror.PackageHistory{Layout: s.layout, Policy: policy, Clock: s.clock}
 }
 
 func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput, policy mirror.Policy, stage protocol.Stage) ([]SolverSource, bool, error) {
@@ -669,7 +670,7 @@ func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput
 		}
 		return sources, false, err
 	}
-	plan, err := s.plan(ctx, policy, mirror.KindPackageIndex)
+	plan, err := s.plan(ctx, policy.OrDefault(), mirror.KindPackageIndex)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, false, err
@@ -679,7 +680,7 @@ func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput
 		}
 		return nil, false, fmt.Errorf("build package index plan: %w", err)
 	}
-	plan = (mirror.PackageHistory{Layout: s.layout, Policy: policy}).OrderMetadata(ctx, plan)
+	plan = s.packageHistory(policy).OrderMetadata(ctx, plan)
 	sources := make([]SolverSource, 0, len(plan.Sources()))
 	for _, src := range plan.Sources() {
 		simpleURL := src.BaseURL()
@@ -694,7 +695,7 @@ func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput
 	return sources, false, nil
 }
 
-// 显式列表只做策略过滤，不引入目录中的其他源，也不修改参与输入摘要的原切片。
+// 显式列表只做策略过滤和首选置顶，不补入目录源，也不修改参与输入摘要的原切片。
 func explicitSolverSources(input []SolverSource, policy mirror.Policy) ([]SolverSource, error) {
 	_, pinned := policy.Preferred(mirror.KindPackageIndex)
 	if !policy.MirrorOnly() && !pinned {
@@ -704,7 +705,8 @@ func explicitSolverSources(input []SolverSource, policy mirror.Policy) ([]Solver
 	if err != nil {
 		return nil, err
 	}
-	if _, err := mirror.BuildPlan(catalog, policy, mirror.KindPackageIndex); err != nil {
+	base, err := mirror.BuildPlan(catalog, policy, mirror.KindPackageIndex)
+	if err != nil {
 		return nil, err
 	}
 	sources := append([]SolverSource(nil), input...)
@@ -731,6 +733,18 @@ func explicitSolverSources(input []SolverSource, policy mirror.Policy) ([]Solver
 		}
 	}
 	if len(sources) == 0 {
+		return nil, mirror.ErrPolicyRejected
+	}
+	if pinned {
+		// BuildPlan 已验证并置顶指定源。显式列表可能使用别名，不能仅凭同名 key 信任自定义地址。
+		want := normalizeIndexBase(base.Sources()[0].BaseURL())
+		for i, candidate := range sources {
+			if normalizeIndexBase(candidate.SimpleURL) == want {
+				copy(sources[1:i+1], sources[:i])
+				sources[0] = candidate
+				return sources, nil
+			}
+		}
 		return nil, mirror.ErrPolicyRejected
 	}
 	return sources, nil

@@ -88,7 +88,7 @@ type PythonService struct {
 	// relay 非 nil 时分发包先经回环中继下载（增补 2 C17）；中继起不来退回环境变量轮换。
 	relay RelayFactory
 	// intel 为测速器，登记分发包探针目标并提供 Accept-Ranges 能力；可为 nil。
-	intel sourceIntel
+	intel pythonIntel
 }
 
 // PythonOption 配置 PythonService 的可注入依赖。
@@ -97,7 +97,7 @@ type PythonOption func(*pythonOptions) error
 type pythonOptions struct {
 	plan  mirror.PlanFunc
 	relay RelayFactory
-	intel sourceIntel
+	intel pythonIntel
 }
 
 // WithPythonPlanner 注入 Python 分发源尝试顺序的构造函数（增补 2 C16 的实测排序）；默认按目录顺序。

@@ -196,7 +196,7 @@ func TestBackendSupervise_AsyncArtifactProbe(t *testing.T) {
 	f.mirrorPolicy = testMirrorPolicy(t, mirror.PolicySpec{})
 	f.proc.keepAlive = true
 	writeBackendTestLock(t, f)
-	history := mirror.PackageHistory{Layout: f.layout, Policy: f.mirrorPolicy}
+	history := mirror.PackageHistory{Layout: f.layout, Policy: f.mirrorPolicy, Clock: func() time.Time { return time.Unix(0, 0) }}
 	history.Remember(t.Context(), "tsinghua", "")
 	updated := make(chan struct{})
 	session := &fakeRelaySession{baseURL: "http://127.0.0.1:41170", updated: updated}
@@ -206,9 +206,17 @@ func TestBackendSupervise_AsyncArtifactProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 上次只测过一个源，不能使其他源跳过本次后台探测。
+	src, _ := catalog.Source(mirror.KindPackageIndex, "tsinghua")
+	history.RecordProbe(t.Context(), []mirror.ProbeResult{{Source: src, OK: true, BytesPerSecond: 1 << 20}})
+	history.Clock = func() time.Time { return time.Unix(1, 0) }
 	var target mirror.ProbeTarget
 	only := testMirrorPolicy(t, mirror.PolicySpec{MirrorOnly: true})
 	f.ranker, err = mirror.NewRanker(catalog, mirror.WithRankerProbeFunc(func(ctx context.Context, base mirror.Plan, probe mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		if probe.Kind != mirror.KindPackageIndex {
+			t.Errorf("supervision unexpectedly waited on %s probe", probe.Kind)
+			return nil, nil
+		}
 		if probe.Path == "other.whl" {
 			return nil, nil
 		}
@@ -239,8 +247,8 @@ func TestBackendSupervise_AsyncArtifactProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 即使共享测速器已经登记制品，构造和启动也不能同步等待这次探测。
-	f.ranker.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget(""))
+	// 共享测速器可能在安装阶段登记了 Python，监督启动不得同步等待。
+	f.ranker.SetTarget(mirror.KindPython, mirror.ProbeTarget{Kind: mirror.KindPython, Path: "python.tar.gz"})
 	supervisor := f.supervisor()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -372,7 +380,8 @@ func TestBackendSupervise_UsesHistoryWithoutProbing(t *testing.T) {
 	f.mirrorPolicy = testMirrorPolicy(t, mirror.PolicySpec{})
 	f.uv.checkErr = nil
 	f.proc.keepAlive = true
-	(mirror.PackageHistory{Layout: f.layout}).Remember(t.Context(), "tsinghua", "")
+	history := mirror.PackageHistory{Layout: f.layout, Clock: func() time.Time { return time.Unix(1, 0) }}
+	history.Remember(t.Context(), "tsinghua", "")
 	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}
 	starter, _ := fakeRelayStarter(session, nil)
 	f.relay = starter
@@ -380,11 +389,15 @@ func TestBackendSupervise_UsesHistoryWithoutProbing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultCatalog() error = %v", err)
 	}
-	src, ok := catalog.Source(mirror.KindPackageIndex, "tsinghua")
-	if !ok {
-		t.Fatal("missing built-in source")
+	var probes []mirror.ProbeResult
+	for _, src := range catalog.Sources(mirror.KindPackageIndex) {
+		rate := int64(1 << 20)
+		if src.Key() == "tsinghua" {
+			rate = 2 << 20
+		}
+		probes = append(probes, mirror.ProbeResult{Source: src, OK: true, BytesPerSecond: rate, TTFB: time.Millisecond, AcceptRanges: src.Key() == "tsinghua"})
 	}
-	(mirror.PackageHistory{Layout: f.layout}).RecordProbe(t.Context(), []mirror.ProbeResult{{Source: src, OK: true, BytesPerSecond: 1 << 20, TTFB: time.Millisecond}})
+	history.RecordProbe(t.Context(), probes)
 	ranker, err := mirror.NewRanker(catalog, mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
 		t.Error("unexpected background probe")
 		return nil, nil
@@ -409,10 +422,10 @@ func TestBackendSupervise_UsesHistoryWithoutProbing(t *testing.T) {
 	if got := f.uv.options.Infrastructure.PackageIndexSources[0]; got != "https://pypi.org/simple/" {
 		t.Fatalf("first index = %q", got)
 	}
-	if packages := session.config.Upstreams[relay.RoutePackages]; len(packages) == 0 || packages[0].Key != "tsinghua" || len(session.updates) != 0 {
+	if packages := session.config.Upstreams[relay.RoutePackages]; len(packages) != 6 || packages[0].Key != "tsinghua" || !packages[0].AcceptRange || packages[1].AcceptRange || len(session.updates) != 0 {
 		t.Fatalf("fresh snapshot not used: %+v, updates=%v", packages, session.updates)
 	}
-	if h := session.config.PackageHistory; h == nil || h.Preferred(t.Context()) != "tsinghua" {
+	if h := session.config.PackageHistory; h == nil || h.Snapshot(t.Context()).LastSuccessfulSource != "tsinghua" {
 		t.Fatal("missing shared relay history")
 	}
 	if session.closed != 1 {

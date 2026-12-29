@@ -167,22 +167,7 @@ func (e *networkExecutor) run(
 }
 
 func (e *networkExecutor) buildPlan(ctx context.Context, policy mirror.Policy, kind mirror.Kind) (mirror.Plan, error) {
-	plan, err := e.plan(ctx, policy, kind)
-	if err == nil {
-		return plan, nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return mirror.Plan{}, err
-	}
-	defaultPolicy, defaultErr := mirror.NewPolicy(mirror.PolicySpec{Preferred: map[mirror.Kind]string{}})
-	if defaultErr != nil {
-		return mirror.Plan{}, fmt.Errorf("build default uv mirror policy: %w", defaultErr)
-	}
-	plan, defaultErr = e.plan(ctx, defaultPolicy, kind)
-	if defaultErr != nil {
-		return mirror.Plan{}, fmt.Errorf("build uv mirror plan: %w", errors.Join(err, defaultErr))
-	}
-	return plan, nil
+	return e.plan(ctx, policy.OrDefault(), kind)
 }
 
 func cloneRunOptions(options RunOptions) RunOptions {

@@ -186,8 +186,8 @@ func TestSimple_HealthAndFirstByteBudget(t *testing.T) {
 				}
 			}
 			state := cfg.PackageHistory.Snapshot(t.Context())
-			if got := state.Sources["pypi"].LastFailureKind; got != tc.want || state.LastSuccessfulSource != "aliyun" {
-				t.Fatalf("state = %+v, want failure %q and a valid backup", state, tc.want)
+			if got := state.Sources["pypi"].LastFailureKind; got != tc.want || state.LastSuccessfulSource != "" {
+				t.Fatalf("state = %+v, want failure %q without artifact preference", state, tc.want)
 			}
 		})
 	}
@@ -203,13 +203,20 @@ func TestSimple_ArtifactRefreshPreservesIndexQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(h.Plans(t.Context(), base))}
+	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(h.Plans(t.Context(), base)), strikes: make(map[Route]map[string]int)}
 	before := e.packageQueue(t.Context(), RouteSimple)
+	order := e.packageQueue(t.Context(), RoutePackages)
+	order[0], order[1] = order[1], order[0]
+	e.setUpstreams(RoutePackages, order)
 	fast, ok := catalog.Source(mirror.KindPackageIndex, "tencent")
 	if !ok {
 		t.Fatal("missing built-in source")
 	}
 	h.RecordProbe(t.Context(), []mirror.ProbeResult{{Source: fast, OK: true, BytesPerSecond: 8 << 20, TTFB: time.Millisecond}})
+	// 另一个进程刚写入的测量不能推翻当前中继已经收到的实测顺序。
+	if got := e.packageQueue(t.Context(), RoutePackages); got[0].Key != order[0].Key {
+		t.Fatalf("disk snapshot overrode active artifact order: %v", got)
+	}
 	// 制品探测结果可以为下一次启动预排序，但当前回环索引应继续跟随后端已拿到的 HTTPS 列表。
 	after := e.packageQueue(t.Context(), RouteSimple)
 	for i, src := range before {
@@ -247,7 +254,7 @@ func TestSimple_OfficialReturnsAfterCooldown(t *testing.T) {
 	}
 }
 
-func TestSimple_RemembersOnlyValidResponsesAndRereadsHistory(t *testing.T) {
+func TestSimple_PreservesArtifactPreferenceAndRereadsHistory(t *testing.T) {
 	root := t.TempDir()
 	layout, err := config.NewLayout(root, root)
 	if err != nil {
@@ -271,7 +278,7 @@ func TestSimple_RemembersOnlyValidResponsesAndRereadsHistory(t *testing.T) {
 		}
 	}
 	get()
-	if history.Preferred(t.Context()) != "aliyun" || next.countAll() != 0 {
+	if first.countAll() != 1 || next.countAll() != 0 {
 		t.Fatal("did not stop at the first valid index")
 	}
 	// 制品或求解刚成功也不能跳过未冷却的官方索引，只有短期故障才下调。
@@ -279,6 +286,9 @@ func TestSimple_RemembersOnlyValidResponsesAndRereadsHistory(t *testing.T) {
 	history.Remember(t.Context(), "tencent", "")
 	official.put(simplePath, simpleHTML(official.url()+"/packages/"))
 	get()
+	if key := history.Snapshot(t.Context()).LastSuccessfulSource; key != "tencent" {
+		t.Fatalf("official index replaced artifact preference with %q", key)
+	}
 	if official.countAll() != 3 || first.countAll() != 2 || next.countAll() != 0 {
 		t.Fatalf("history displaced official metadata: %d/%d/%d", official.countAll(), first.countAll(), next.countAll())
 	}

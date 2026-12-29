@@ -23,62 +23,86 @@ func (h PackageHistory) Plans(ctx context.Context, base Plan) PackagePlans {
 	if base.kind != KindPackageIndex || base.offline {
 		return PackagePlans{Metadata: base, Artifacts: base, State: make(map[string]PackageSourceState)}
 	}
-	return h.packagePlans(base, base, h.Snapshot(ctx))
+	return h.packagePlans(base, h.Snapshot(ctx), Plan{}, nil)
 }
 
-// 索引从策略目录起排，制品从本轮测速顺序起排。两者的有效期和稳定排序基准不同。
-func (h PackageHistory) packagePlans(base, artifacts Plan, snapshot PackageSnapshot) PackagePlans {
-	plans := PackagePlans{State: make(map[string]PackageSourceState)}
+// 索引只参考短期磁盘摘要。进程内已有制品实测排名时，只需将仍在冷却的源移到末尾。
+func (h PackageHistory) packagePlans(base Plan, snapshot PackageSnapshot, ranked Plan, probes []ProbeResult) PackagePlans {
+	plans := PackagePlans{State: make(map[string]PackageSourceState), Probes: probes}
 	now := h.now()
 	pin, _ := h.Policy.Preferred(KindPackageIndex)
+	// 只有策略允许的整组源均有可用测量时，常驻中继才可以省去后台探测。
+	plans.HasRecentProbe = len(base.sources) > 0
 	for _, src := range base.sources {
-		if state, ok := snapshot.Sources[src.key]; ok {
+		state, ok := snapshot.Sources[src.key]
+		if ok {
 			plans.State[src.key] = state
-			if state.recent(now) && state.BytesPerSecond > 0 && !now.Before(state.CooldownUntil) {
-				plans.HasRecentProbe = true
-			}
+		}
+		if !state.recent(now) || state.BytesPerSecond <= 0 || state.AcceptRanges == nil || now.Before(state.CooldownUntil) {
+			plans.HasRecentProbe = false
 		}
 	}
-	order := func(input Plan, metadata bool) Plan {
-		sources := input.Sources()
-		slices.SortStableFunc(sources, packageComparator(snapshot, now, pin, metadata))
-		return newPlan(base.kind, sources)
+	plans.Metadata = orderPackages(base, snapshot, now, pin, true)
+	if len(probes) == 0 {
+		plans.Artifacts = orderPackages(base, snapshot, now, pin, false)
+	} else {
+		// RankPlan 已按显式首选、吞吐和首字节排好序。保持该轮实测的原始精度与有效期。
+		plans.Artifacts = ranked
+		var ready, cooling []Source
+		for _, src := range ranked.sources {
+			if src.key != pin && now.Before(snapshot.Sources[src.key].CooldownUntil) {
+				cooling = append(cooling, src)
+			} else {
+				ready = append(ready, src)
+			}
+		}
+		if len(cooling) > 0 {
+			plans.Artifacts = newPlan(base.kind, append(ready, cooling...))
+		}
 	}
-	plans.Metadata = order(base, true)
-	plans.Artifacts = order(artifacts, false)
 	return plans
 }
 
-// UpstreamOrder 供常驻中继在请求开始时重读健康状态。相同条件保留各路由自己的
-// 现有排名，避免一条路由刚完成的请求改变另一条路由的顺序。
-func (h PackageHistory) UpstreamOrder(ctx context.Context, metadata bool) func(a, b string) int {
+func orderPackages(base Plan, snapshot PackageSnapshot, now time.Time, pin string, metadata bool) Plan {
+	sources := base.Sources()
+	slices.SortStableFunc(sources, packageComparator(snapshot, now, pin, metadata))
+	return newPlan(base.kind, sources)
+}
+
+// UpstreamOrder 在请求开始时只更新冷却。两条路由保留各自的实测顺序，
+// 后台测速必须连同 Range 能力一起通过 SetUpstreams 更新制品队列。
+func (h PackageHistory) UpstreamOrder(ctx context.Context, metadata bool, slow []string) func(a, b string) int {
 	snapshot := h.Snapshot(ctx)
-	snapshot.LastSuccessfulSource = ""
-	if metadata {
-		// 后端的 HTTPS 列表在 spawn 时已确定。索引只跟随冷却与恢复，
-		// 后台取样得到的 TTFB 和吞吐留给下次规划，不能在本次监督中改排索引。
-		for key, state := range snapshot.Sources {
-			snapshot.Sources[key] = PackageSourceState{CooldownUntil: state.CooldownUntil}
-		}
-	}
+	now := h.now()
 	pin, _ := h.Policy.Preferred(KindPackageIndex)
-	compare := packageComparator(snapshot, h.now(), pin, metadata)
-	catalog, err := DefaultCatalog()
-	if err != nil {
-		return func(a, b string) int { return 0 }
+	ready := func(key string) bool {
+		return !now.Before(snapshot.Sources[key].CooldownUntil) && !slices.Contains(slow, key)
 	}
-	lookup := func(key string) Source {
-		if src, ok := catalog.Source(KindPackageIndex, key); ok {
-			return src
+	// 官方索引即使在启动时仍处于冷却中，到期后也要重新取得优先级。
+	official := ""
+	if metadata {
+		if catalog, err := DefaultCatalog(); err == nil {
+			for _, src := range catalog.sources[KindPackageIndex] {
+				if src.official {
+					official = src.key
+					break
+				}
+			}
 		}
-		return Source{key: key}
 	}
 	return func(a, b string) int {
-		return compare(lookup(a), lookup(b))
+		return cmp.Or(
+			prefer(a == pin, b == pin),
+			prefer(ready(a), ready(b)),
+			prefer(a == official, b == official),
+		)
 	}
 }
 
 func packageComparator(snapshot PackageSnapshot, now time.Time, pin string, metadata bool) func(a, b Source) int {
+	if metadata {
+		snapshot.LastSuccessfulSource = ""
+	}
 	return func(a, b Source) int {
 		sa, sb := snapshot.Sources[a.key], snapshot.Sources[b.key]
 		if d := cmp.Or(
@@ -130,10 +154,18 @@ func prefer(a, b bool) int {
 
 // OrderMetadata 排列索引与求解的单源查询顺序。
 func (h PackageHistory) OrderMetadata(ctx context.Context, base Plan) Plan {
-	return h.Plans(ctx, base).Metadata
+	return h.order(ctx, base, true)
 }
 
 // OrderArtifacts 排列制品下载顺序。
 func (h PackageHistory) OrderArtifacts(ctx context.Context, base Plan) Plan {
-	return h.Plans(ctx, base).Artifacts
+	return h.order(ctx, base, false)
+}
+
+func (h PackageHistory) order(ctx context.Context, base Plan, metadata bool) Plan {
+	if base.kind != KindPackageIndex || base.offline {
+		return base
+	}
+	pin, _ := h.Policy.Preferred(KindPackageIndex)
+	return orderPackages(base, h.Snapshot(ctx), h.now(), pin, metadata)
 }

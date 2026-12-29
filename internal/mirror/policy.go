@@ -50,6 +50,14 @@ func NewPolicy(spec PolicySpec) (Policy, error) {
 	}, nil
 }
 
+// OrDefault 供允许省略策略的嵌入调用使用。仅零值补为默认策略，显式选择失败不得改用默认源重试。
+func (p Policy) OrDefault() Policy {
+	if p.preferred == nil && !p.offline && !p.mirrorOnly {
+		p.preferred = make(map[Kind]string)
+	}
+	return p
+}
+
 // Preferred 返回 kind 的显式首选 key。
 func (p Policy) Preferred(kind Kind) (string, bool) {
 	if p.preferred == nil {

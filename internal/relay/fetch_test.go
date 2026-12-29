@@ -7,12 +7,14 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/version"
 )
@@ -405,6 +407,53 @@ func TestFetch_SlowPackageIdleTail(t *testing.T) {
 	}
 }
 
+func TestFetch_SlowPackageDemotedWithoutWrite(t *testing.T) {
+	for _, mode := range []string{"no history", "writer busy"} {
+		t.Run(mode, func(t *testing.T) {
+			slow, fast := newFakeMirror(t, false), newFakeMirror(t, false)
+			const next = wheelPath + ".metadata"
+			slow.put(wheelPath, testContent(512<<10, 9))
+			slow.put(next, []byte("slow"))
+			fast.put(next, []byte("fast"))
+			slow.put(bigWheel, []byte("restored"))
+			fast.put(bigWheel, []byte("backup"))
+			cfg := packagesConfig(nil, slow, fast)
+			cfg.Upstreams[RoutePackages][0].Key = "pypi"
+			cfg.Upstreams[RoutePackages][1].Key = "aliyun"
+			if mode == "writer busy" {
+				h := relayPackageHistory(t)
+				catalog, err := mirror.DefaultCatalog()
+				if err != nil {
+					t.Fatal(err)
+				}
+				source, _ := catalog.Source(mirror.KindPackageIndex, "pypi")
+				h.RecordProbe(t.Context(), []mirror.ProbeResult{{Source: source, OK: true, BytesPerSecond: 1 << 20}})
+				lock, err := filesystem.TryLockFile(h.Layout.PyPISourceFile() + ".lock")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lock.Close()
+				cfg.PackageHistory = h
+			}
+			f := startFixture(t, fixtureOptions{cfg: cfg}, slow, fast)
+			f.clock.setStep(time.Second)
+			if response, body := f.get(t, relayPath(wheelPath)); response.StatusCode != 200 || len(body) != 512<<10 {
+				t.Fatalf("completed slow download lost: %d, %d", response.StatusCode, len(body))
+			}
+			if err := f.server.SetUpstreams(RoutePackages, cfg.Upstreams[RoutePackages]); err != nil {
+				t.Fatal(err)
+			}
+			if _, body := f.get(t, relayPath(next)); string(body) != "fast" || slow.count(next) != 0 {
+				t.Fatalf("next file went to slow source without persisted cooldown: %q", body)
+			}
+			f.clock.advance(mirror.PackageSlowCooldown)
+			if _, body := f.get(t, relayPath(bigWheel)); string(body) != "restored" {
+				t.Fatalf("slow source still demoted after cooldown: %q", body)
+			}
+		})
+	}
+}
+
 func TestFetch_SlowPackageStream(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -463,7 +512,7 @@ func TestFetch_SlowPackageStillAvailable(t *testing.T) {
 		{"complete locked", 512 << 10, true, 1, 0},
 		{"complete dynamic", 512 << 10, false, 1, 0},
 		{"incomplete with missing backup", 900 << 10, true, 2, 1},
-		{"dynamic with missing backup", 900 << 10, false, 2, 1},
+		{"dynamic with missing backup", 900 << 10, false, 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := testContent(tc.size, 77)
@@ -492,6 +541,11 @@ func TestFetch_SlowPackageStillAvailable(t *testing.T) {
 				}
 				if n != want {
 					t.Fatalf("GET count = %d, want %d, requests=%+v", n, want, upstream.recorded())
+				}
+			}
+			if !tc.registered && tc.wantSlowGET == 2 {
+				if calls := missing.recorded(); len(calls) != 1 || calls[0].method != http.MethodHead {
+					t.Fatalf("missing backup should be attempted once by HEAD: %v", calls)
 				}
 			}
 			state := cfg.PackageHistory.Snapshot(t.Context())
@@ -547,6 +601,100 @@ func TestFetch_UnregisteredPackagePerSourceLength(t *testing.T) {
 			a, b := large.recorded(), valid.recorded()
 			if len(a) != 1 || a[0].method != "HEAD" || len(b) != 2 || b[0].method != "HEAD" || b[1].method != "GET" || b[1].rangeSpec != "" {
 				t.Fatalf("upstream attempts = %v / %v, want per-source HEAD and one whole GET", a, b)
+			}
+		})
+	}
+}
+
+type testHTTPClient func(*http.Request) (*http.Response, error)
+
+func (f testHTTPClient) Do(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestFetch_UnregisteredHEADCancelled(t *testing.T) {
+	h := relayPackageHistory(t)
+	cfg := Config{PackageHistory: h, Upstreams: map[Route][]Upstream{RoutePackages: {
+		{Key: "pypi", Base: "https://first.invalid/packages/"},
+		{Key: "aliyun", Base: "https://next.invalid/packages/"},
+	}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls []string
+	client := testHTTPClient(func(req *http.Request) (*http.Response, error) {
+		calls = append(calls, req.Method+" "+req.URL.Host)
+		cancel()
+		return nil, ctx.Err()
+	})
+	f := startFixture(t, fixtureOptions{cfg: cfg, deps: Deps{Client: client}})
+	_, err := f.server.fetcher.(*engine).fetch(ctx, RoutePackages, wheelPath[len("packages/"):]+".metadata")
+	if err == nil || !slices.Equal(calls, []string{"HEAD first.invalid"}) || len(h.Snapshot(t.Context()).Sources) != 0 {
+		t.Fatalf("cancelled HEAD retried or cooled: calls=%v, err=%v", calls, err)
+	}
+}
+
+func TestFetch_UnregisteredHEADFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantReason string
+		wantGET    bool
+	}{
+		{"timeout", 0, "timeout", false},
+		{"connection", -1, "connection", false},
+		{"missing", 404, "", false},
+		{"rate limited", 429, "http_429", false},
+		{"unavailable", 503, "http_5xx", false},
+		{"no length", 200, "", true},
+		{"method not allowed", 405, "", true},
+		{"not implemented", 501, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := relayPackageHistory(t)
+			cfg := Config{PackageHistory: h, Upstreams: map[Route][]Upstream{RoutePackages: {
+				{Key: "pypi", Base: "https://first.invalid/packages/"},
+				{Key: "aliyun", Base: "https://next.invalid/packages/"},
+			}}}
+			var requests []string
+			var mu sync.Mutex
+			client := testHTTPClient(func(req *http.Request) (*http.Response, error) {
+				mu.Lock()
+				requests = append(requests, req.Method+" "+req.URL.Host)
+				mu.Unlock()
+				status := http.StatusOK
+				if req.Method == http.MethodHead && req.URL.Host == "first.invalid" {
+					switch tc.status {
+					case 0:
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					case -1:
+						return nil, errors.New("connection refused")
+					}
+					status = tc.status
+				}
+				return &http.Response{Request: req, StatusCode: status, ContentLength: -1, Body: io.NopCloser(bytes.NewBufferString("metadata"))}, nil
+			})
+			first := true
+			timers := func(d time.Duration) timer {
+				if first && tc.status == 0 {
+					first = false
+					tm := &fakeTimer{c: make(chan time.Time, 1)}
+					tm.fire()
+					return tm
+				}
+				return newRuntimeTimer(d)
+			}
+			f := startFixture(t, fixtureOptions{cfg: cfg, deps: Deps{Client: client}, internals: internals{timers: timers}})
+			response, data := f.get(t, relayPath(wheelPath+".metadata"))
+			want := []string{"HEAD first.invalid", "HEAD next.invalid", "GET next.invalid"}
+			if tc.wantGET {
+				want = []string{"HEAD first.invalid", "GET first.invalid"}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if response.StatusCode != http.StatusOK || string(data) != "metadata" || !slices.Equal(requests, want) {
+				t.Fatalf("status=%d requests=%v, want %v", response.StatusCode, requests, want)
+			}
+			if got := h.Snapshot(t.Context()).Sources["pypi"].LastFailureKind; got != tc.wantReason {
+				t.Fatalf("cooldown = %q, want %q", got, tc.wantReason)
 			}
 		})
 	}

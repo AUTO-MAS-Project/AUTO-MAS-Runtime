@@ -56,9 +56,13 @@ func runMirrorResolve(ctx context.Context, deps *deps, kind mirror.Kind, probe b
 	if err != nil {
 		return sessionSuccess{}, err
 	}
-	history := mirror.PackageHistory{Layout: deps.global.layout, Policy: policy}
+	history := mirror.PackageHistory{Layout: deps.global.layout, Policy: policy, Clock: deps.options.clock}
 	var plans mirror.PackagePlans
-	if ranker := deps.options.ranker.get(); probe && ranker != nil {
+	if probe {
+		ranker := deps.options.ranker.get()
+		if ranker == nil {
+			return sessionSuccess{}, &commandError{code: protocol.CodeInternalError, stage: protocol.StageNetworkProbe, message: "无法初始化制品测速器", details: map[string]any{}}
+		}
 		path := uv.ManagedPackageProbePath(ctx, history.Layout)
 		plans, err = ranker.ProbePackages(ctx, history, path)
 		if err != nil {

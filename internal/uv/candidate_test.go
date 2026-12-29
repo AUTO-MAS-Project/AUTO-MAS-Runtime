@@ -329,6 +329,48 @@ func TestCandidateService_SolveIsolatesSourcesAndRecordsEvidence(t *testing.T) {
 	}
 }
 
+func TestCandidateService_SolvePreservesArtifactPreference(t *testing.T) {
+	for _, outcome := range []string{"solved", "conflict"} {
+		t.Run(outcome, func(t *testing.T) {
+			root := t.TempDir()
+			layout, err := config.NewLayout(root, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const opID = "01K9T7N000A1B2C3D4E5F6G7H8"
+			writeTestSolverInput(t, layout, uv.SolverInput{
+				SchemaVersion: 1, OperationID: opID,
+				Target:       uv.SolverTarget{AppVersion: "v5.10.0-beta.1", SDKVersion: "5.10.0b1", PythonVersion: "3.12.13", Platform: "win32-x64"},
+				Baseline:     uv.SolverBaseline{AppVersion: "v5.10.0-beta.1", SDKVersion: "5.10.0b1"},
+				Requirements: []string{"auto-mas-maa-adapter==0.1.4"},
+				Sources:      []uv.SolverSource{{Key: "pypi", SimpleURL: "https://pypi.org/simple"}},
+			})
+			h := mirror.PackageHistory{Layout: layout}
+			h.Remember(t.Context(), "aliyun", "")
+			runner := stubCandidateRunner{run: func(_ context.Context, _ []string, opts uv.RunOptions) (uv.UVResult, error) {
+				if outcome == "conflict" {
+					return uv.UVResult{ExitCode: 1, Stderr: "No solution found: plugin-b requires incompatible dependencies"}, errors.New("conflict")
+				}
+				lock := testCandidateLock("https://pypi.org/simple", strings.Repeat("a", 64), "5.10.0b1", "0.1.4")
+				return uv.UVResult{}, os.WriteFile(filepath.Join(opts.ProjectDir, "uv.lock"), []byte(lock), 0600)
+			}}
+			service, err := uv.NewCandidateService(layout, runner, &stubCandidateRemover{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := service.Solve(t.Context(), uv.CandidateSolveRequest{OperationID: opID})
+			var uvErr *uv.Error
+			if outcome == "solved" && (err != nil || got.SelectedSource != "pypi") ||
+				outcome == "conflict" && (!errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeDependencyUnsolvable) {
+				t.Fatalf("unexpected result: %+v, %v", got, err)
+			}
+			if key := h.Snapshot(t.Context()).LastSuccessfulSource; key != "aliyun" {
+				t.Fatalf("%s replaced artifact preference with %q", outcome, key)
+			}
+		})
+	}
+}
+
 func TestCandidateService_SolveSourceBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		root := t.TempDir()

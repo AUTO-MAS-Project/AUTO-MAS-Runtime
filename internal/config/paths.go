@@ -131,9 +131,6 @@ func (l *Layout) UVLockFile() string { return l.paths.uvLockFile }
 // PyPISourceFile 返回 Runtime 实例共享的包索引健康记录路径。
 func (l *Layout) PyPISourceFile() string { return filepath.Join(l.StateDir(), "pypi-source.json") }
 
-// PyPISourceLockFile 返回独立于原子替换目标的包索引健康锁路径。
-func (l *Layout) PyPISourceLockFile() string { return filepath.Join(l.StateDir(), "pypi-source.lock") }
-
 // StateDir 返回 Runtime 状态文件目录。
 func (l *Layout) StateDir() string { return l.paths.stateDir }
 

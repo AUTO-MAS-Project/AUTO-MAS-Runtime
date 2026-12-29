@@ -11,6 +11,12 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 )
 
+// pythonIntel 只需登记分发包目标和读取对应策略的测量。
+type pythonIntel interface {
+	SetTarget(kind mirror.Kind, target mirror.ProbeTarget)
+	Results(kind mirror.Kind, policy mirror.Policy) []mirror.ProbeResult
+}
+
 // WithPythonRelay 启用经回环中继的 Python 分发包下载（增补 2 C17 第 3 条）。
 func WithPythonRelay(factory RelayFactory) PythonOption {
 	return func(options *pythonOptions) error {
@@ -23,7 +29,7 @@ func WithPythonRelay(factory RelayFactory) PythonOption {
 }
 
 // WithPythonIntel 注入测速器，用于登记 Python 分发包探针目标并把 Accept-Ranges 能力交给中继。
-func WithPythonIntel(intel sourceIntel) PythonOption {
+func WithPythonIntel(intel pythonIntel) PythonOption {
 	return func(options *pythonOptions) error {
 		if options == nil || intel == nil {
 			return errors.New("python source intel is invalid")
@@ -63,7 +69,7 @@ func (s *PythonService) installWithRelay(
 	if err != nil {
 		return UVResult{}, relay.Summary{}, true, err
 	}
-	upstreams := pythonRelayUpstreams(plan, s.probeResults(mirror.KindPython))
+	upstreams := pythonRelayUpstreams(plan, s.probeResults(request.MirrorPolicy))
 	if len(upstreams) == 0 {
 		return UVResult{}, relay.Summary{}, false, nil
 	}
@@ -113,11 +119,11 @@ func (s *PythonService) installWithRelay(
 	return result, summary, true, withRelayDiagnostics(pythonInstallFailure(spec, result, nonNilRunError(runErr)), summary)
 }
 
-func (s *PythonService) probeResults(kind mirror.Kind) []mirror.ProbeResult {
+func (s *PythonService) probeResults(policy mirror.Policy) []mirror.ProbeResult {
 	if s.intel == nil {
 		return nil
 	}
-	return s.intel.Results(kind)
+	return s.intel.Results(mirror.KindPython, policy)
 }
 
 // pythonRelayUpstreams 把 Python 分发源顺序翻译成中继 python 路由的上游。

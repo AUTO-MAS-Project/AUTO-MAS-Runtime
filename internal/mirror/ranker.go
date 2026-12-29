@@ -38,9 +38,9 @@ type Ranker struct {
 
 	mu      sync.Mutex // 保护 targets、results 与 inflight
 	targets map[Kind]ProbeTarget
-	results map[Kind][]ProbeResult
+	results map[probeKey][]ProbeResult
 	// 同一输入顺序及显式首选共用一轮探测，不同策略不能互相代替。
-	inflight map[string]chan struct{}
+	inflight map[probeKey]chan struct{}
 }
 
 // RankerOption 配置构造后只读的 Ranker 依赖。
@@ -140,8 +140,8 @@ func NewRanker(catalog *Catalog, options ...RankerOption) (*Ranker, error) {
 		catalog:  catalog,
 		cache:    NewProbeCache(time.Now, DefaultProbeCacheTTL),
 		targets:  make(map[Kind]ProbeTarget, len(AllKinds())),
-		results:  make(map[Kind][]ProbeResult, len(AllKinds())),
-		inflight: make(map[string]chan struct{}, len(AllKinds())),
+		results:  make(map[probeKey][]ProbeResult, len(AllKinds())),
+		inflight: make(map[probeKey]chan struct{}, len(AllKinds())),
 	}
 	for _, option := range options {
 		if option == nil {
@@ -161,9 +161,9 @@ func NewRanker(catalog *Catalog, options ...RankerOption) (*Ranker, error) {
 	return ranker, nil
 }
 
-// SetTarget 登记可复用的探针目标。制品按锁选择的目标由 ProbePackages 随本次调用传递。
+// SetTarget 只登记可复用的非包索引目标。包制品按锁选择，由 ProbePackages 随本次调用传递。
 func (r *Ranker) SetTarget(kind Kind, target ProbeTarget) {
-	if r == nil || !kind.Valid() || target.Kind != kind {
+	if r == nil || kind == KindPackageIndex || !kind.Valid() || target.Kind != kind {
 		return
 	}
 	r.mu.Lock()
@@ -171,18 +171,19 @@ func (r *Ranker) SetTarget(kind Kind, target ProbeTarget) {
 	r.mu.Unlock()
 }
 
-// Results 返回某个 Kind 最近一次探测的结果（按最终尝试顺序）；未探测过返回 nil。
-func (r *Ranker) Results(kind Kind) []ProbeResult {
-	if r == nil {
+// Results 返回本策略最近一次探测的结果，未探测过返回 nil。
+func (r *Ranker) Results(kind Kind, policy Policy) []ProbeResult {
+	if r == nil || policy.Offline() {
 		return nil
 	}
+	base, err := BuildPlan(r.catalog, policy.OrDefault(), kind)
+	if err != nil {
+		return nil
+	}
+	pinned, _ := policy.Preferred(kind)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	results, ok := r.results[kind]
-	if !ok {
-		return nil
-	}
-	return append([]ProbeResult(nil), results...)
+	return append([]ProbeResult(nil), r.results[probeKeyFor(base, pinned)]...)
 }
 
 // PackageProbeTarget 优先使用本次要取的锁内制品。无锁的查询与监督使用公开的通用 wheel，
@@ -206,10 +207,7 @@ func (r *Ranker) CachedPackages(ctx context.Context, h PackageHistory) (PackageP
 }
 
 func (r *Ranker) packagePlans(ctx context.Context, h PackageHistory, target *ProbeTarget) (PackagePlans, error) {
-	// 嵌入式监督器允许省略策略，此时与启动时的目录规划使用相同的缺省策略。
-	if h.Policy.preferred == nil {
-		h.Policy.preferred = make(map[Kind]string)
-	}
+	h.Policy = h.Policy.OrDefault()
 	base, err := r.basePlan(ctx, h.Policy, KindPackageIndex)
 	if err != nil {
 		return PackagePlans{}, err
@@ -217,13 +215,18 @@ func (r *Ranker) packagePlans(ctx context.Context, h PackageHistory, target *Pro
 	if base.Offline() {
 		return h.Plans(ctx, base), nil
 	}
-	ranked, results, err := r.rank(ctx, h.Policy, base, target)
+	if h.Clock == nil {
+		h.Clock = r.cache.now
+	}
+	ranked, results, err := r.rank(ctx, h.Policy, base, target, h.now)
 	if err != nil {
 		return PackagePlans{}, err
 	}
-	plans := h.packagePlans(base, ranked, h.RecordProbe(ctx, results))
-	plans.Probes = results
-	return plans, nil
+	if target == nil {
+		// 纯缓存查询不升级旧文件，也不为另一个工作区回写进程测量。
+		return h.packagePlans(base, h.Snapshot(ctx), ranked, results), nil
+	}
+	return h.packagePlans(base, h.RecordProbe(ctx, results), ranked, results), nil
 }
 
 // PlanFunc 返回可注入各消费方的尝试顺序构造函数。
@@ -241,10 +244,11 @@ func (r *Ranker) Warm(ctx context.Context, policy Policy, kinds ...Kind) error {
 	return nil
 }
 
-// Plan 是 PlanFunc 的实现：目录顺序 → 缓存命中直接返回 → 否则有目标就探测并排序。
+// Plan 对包索引仅返回策略允许的目录顺序，不能把制品测速或其缓存带入元数据规划。
+// 其他类别优先复用缓存，未命中且有目标时才探测并排序。
 func (r *Ranker) Plan(ctx context.Context, policy Policy, kind Kind) (Plan, error) {
 	base, err := r.basePlan(ctx, policy, kind)
-	if err != nil || base.Offline() {
+	if err != nil || base.Offline() || kind == KindPackageIndex {
 		return base, err
 	}
 	r.mu.Lock()
@@ -254,7 +258,7 @@ func (r *Ranker) Plan(ctx context.Context, policy Policy, kind Kind) (Plan, erro
 	if ok {
 		target = &registered
 	}
-	ranked, _, err := r.rank(ctx, policy, base, target)
+	ranked, _, err := r.rank(ctx, policy, base, target, r.cache.now)
 	return ranked, err
 }
 
@@ -271,15 +275,20 @@ func (r *Ranker) basePlan(ctx context.Context, policy Policy, kind Kind) (Plan, 
 	return BuildPlan(r.catalog, policy, kind)
 }
 
-// rank 将探针和顺序一起返回。并发请求不能以另一个策略最后写入的 Results 为准。
-func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *ProbeTarget) (Plan, []ProbeResult, error) {
-	kind := base.Kind()
-	seal := base.Seal()
-	pinned, _ := policy.Preferred(kind)
-	if kind == KindPackageIndex && pinned != "" {
-		// 显式 pypi 与缺省目录的顺序相同，但前者禁止将官方源排到测速胜者之后。
-		seal += ":" + pinned
+// 指定目录首项时基础顺序不变，但该项必须始终置顶，不能与未指定首选的测量共用排名。
+func probeKeyFor(base Plan, pinned string) probeKey {
+	key := probeKey{base.Kind(), base.Seal()}
+	if pinned != "" {
+		key.seal += ":" + pinned
 	}
+	return key
+}
+
+// rank 将探针和顺序一起返回。并发请求不能以另一个策略最后写入的 Results 为准。
+func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *ProbeTarget, clock func() time.Time) (Plan, []ProbeResult, error) {
+	kind := base.Kind()
+	pinned, _ := policy.Preferred(kind)
+	key := probeKeyFor(base, pinned)
 	// 缓存查找与在途登记必须连续。等待者在前一轮取消或缓存被替换后重新检查。
 	var done chan struct{}
 	for {
@@ -287,8 +296,8 @@ func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *Pro
 			return Plan{}, nil, err
 		}
 		r.mu.Lock()
-		if ranked, results, ok := r.cache.Lookup(kind, seal); ok {
-			r.results[kind] = results
+		if ranked, results, ok := r.cache.lookup(key, clock); ok {
+			r.results[key] = results
 			r.mu.Unlock()
 			return ranked, append([]ProbeResult(nil), results...), nil
 		}
@@ -296,7 +305,7 @@ func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *Pro
 			r.mu.Unlock()
 			return base, nil, nil
 		}
-		if waiter, running := r.inflight[seal]; running {
+		if waiter, running := r.inflight[key]; running {
 			r.mu.Unlock()
 			select {
 			case <-waiter:
@@ -306,13 +315,13 @@ func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *Pro
 			}
 		}
 		done = make(chan struct{})
-		r.inflight[seal] = done
+		r.inflight[key] = done
 		r.mu.Unlock()
 		break
 	}
 	defer func() {
 		r.mu.Lock()
-		delete(r.inflight, seal)
+		delete(r.inflight, key)
 		r.mu.Unlock()
 		close(done)
 	}()
@@ -321,15 +330,16 @@ func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *Pro
 	if err != nil {
 		return Plan{}, nil, err
 	}
+	// 一轮只取一次完成时间，磁盘摘要与进程缓存从此刻分别计算有效期。
+	at := clock()
 	if kind == KindPackageIndex {
-		at := r.cache.now().UTC()
 		for i := range results {
 			results[i].probedAt = at
 		}
 	}
 	r.mu.Lock()
-	r.results[kind] = append([]ProbeResult(nil), results...)
-	r.cache.Store(kind, seal, ranked, results)
+	r.results[key] = append([]ProbeResult(nil), results...)
+	r.cache.storeAt(key, ranked, results, at)
 	r.mu.Unlock()
 	if r.ranked != nil {
 		if err := r.ranked(kind, ranked, append([]ProbeResult(nil), results...)); err != nil {

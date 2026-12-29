@@ -6,6 +6,11 @@ import "github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 // 索引只用该源自己的制品前缀重写链接。
 func PackageUpstreams(plans mirror.PackagePlans) map[Route][]Upstream {
 	ranges := make(map[string]bool, len(plans.Probes))
+	if plans.HasRecentProbe {
+		for key, state := range plans.State {
+			ranges[key] = state.AcceptRanges != nil && *state.AcceptRanges
+		}
+	}
 	for _, probe := range plans.Probes {
 		ranges[probe.Source.Key()] = probe.OK && probe.AcceptRanges
 	}

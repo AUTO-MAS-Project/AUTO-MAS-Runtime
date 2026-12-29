@@ -15,7 +15,7 @@ M7 GitHub CI/CD 发布均已完成；设计和审查记录分别归档到
 
 当前工作：
 
-- [T14.16 PyPI 单一真源与分层加速](./M14/设计-T14.16-PyPI单一真源与分层加速.md)（2026-12-29）。已合入本地 `main` 并通过合并复验。实施计划由 Git 历史追溯（`34968b8`）。
+- [T14.16 PyPI 单一真源与分层加速](./M14/设计-T14.16-PyPI单一真源与分层加速.md)（2026-12-29）。[PR #91](https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/pull/91) 审查中，实施计划由 Git 历史追溯。
 - [M11 macOS 支持路径](./M11/设计-T11.1-macOS支持路径.md)（T11.2~T11.9 分期实施）：
   首期 Apple Silicon、最低系统跟随可原生验收的 GitHub Runner，覆盖平台边界、文件系统、
   launchd 监督、工具部署、Actions 矩阵及发行/宿主接入；Intel 与 Linux 后续；

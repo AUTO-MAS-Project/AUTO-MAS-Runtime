@@ -212,7 +212,7 @@ func TestDependencies_RelayOrders(t *testing.T) {
 }
 
 func TestDependencies_RelayWithoutPlannedArtifact(t *testing.T) {
-	f := newRelayFixture(t, &fakeRelayFactory{})
+	f := newRelayFixture(t, &fakeRelayFactory{err: errors.New("bind: address in use")})
 	now := time.Date(2026, 12, 29, 7, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 	probes := 0
@@ -246,6 +246,14 @@ func TestDependencies_RelayWithoutPlannedArtifact(t *testing.T) {
 	if err != nil || probes != 1 || plans.Metadata.Sources()[1].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" {
 		t.Fatalf("no planned artifact: metadata=%v artifacts=%v probes=%d err=%v", plans.Metadata.Sources(), plans.Artifacts.Sources(), probes, err)
 	}
+	// 中继起不来时，逐源同步仍应复用进程实测顺序，不回退到已过期的磁盘摘要。
+	h.Remember(t.Context(), "pypi", "")
+	f.runner.responses = []fakeRunnerResponse{{}, {}}
+	result, err := f.service.Sync(t.Context(), f.request(t, mirror.PolicySpec{}))
+	if err != nil || probes != 1 || result.Source != "tencent" || result.AttemptCount != 1 {
+		t.Fatalf("fallback ignored live probe: %+v, probes=%d, err=%v", result, probes, err)
+	}
+	h.Remember(t.Context(), "pypi", "")
 	// 进程缓存也到期后，不能用另一个阶段登记的目标触发探测。
 	now = now.Add(15 * time.Minute)
 	ranker.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget("unrelated.whl"))

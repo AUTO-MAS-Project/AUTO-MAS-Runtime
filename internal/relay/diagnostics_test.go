@@ -94,7 +94,7 @@ func TestRelay_LocalFailureDiagnostics(t *testing.T) {
 	})
 	t.Run("publish", func(t *testing.T) {
 		attempt := AttemptOutcome{}
-		_, ok := e.publish(fileSpec{}, filepath.Join(t.TempDir(), "missing.part"), filepath.Join(t.TempDir(), "output"), nil, &attempt)
+		_, ok := e.publish(t.Context(), fileSpec{}, filepath.Join(t.TempDir(), "missing.part"), filepath.Join(t.TempDir(), "output"), nil, &attempt)
 		if ok || attempt.FailureKind != "filesystem_publish" || attempt.Operation != "publish" {
 			t.Fatalf("attempt=%#v, want filesystem_publish", attempt)
 		}

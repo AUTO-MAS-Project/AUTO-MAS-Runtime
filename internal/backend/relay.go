@@ -91,8 +91,8 @@ func (s *ManagedSupervisor) startSupervisedRelay(
 	backendPort int,
 	diagnostics *relayDiagnostics,
 ) (*supervisedRelay, uv.SupervisionInfrastructure, error) {
-	history := mirror.PackageHistory{Layout: s.layout, Policy: s.deps.MirrorPolicy}
-	plans, err := planSupervision(ctx, history, s.planFunc())
+	history := mirror.PackageHistory{Layout: s.layout, Policy: s.deps.MirrorPolicy, Clock: s.deps.Clock}
+	plans, err := planSupervision(ctx, history)
 	if err != nil {
 		return nil, uv.SupervisionInfrastructure{}, err
 	}
@@ -163,14 +163,6 @@ func relayLogger(diagnostics *relayDiagnostics) func(level, message string, fiel
 	return func(level, message string, fields map[string]any) {
 		diagnostics.record(context.Background(), fmt.Sprintf("[%s] %s %v", level, message, fields))
 	}
-}
-
-// planFunc 返回监督器使用的尝试顺序来源：有测速器用它，否则目录顺序。
-func (s *ManagedSupervisor) planFunc() mirror.PlanFunc {
-	if s.deps.Ranker != nil {
-		return s.deps.Ranker.PlanFunc()
-	}
-	return nil
 }
 
 const (

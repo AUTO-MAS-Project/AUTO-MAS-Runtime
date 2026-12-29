@@ -67,7 +67,8 @@ func NewManagedSupervisor(layout *config.Layout, deps Dependencies) (*ManagedSup
 		return nil, errors.New("backend process identity paths are incomplete")
 	}
 	// 构造期只校验目录与策略。开始监督时重新读取健康快照。
-	plans, err := planSupervision(context.Background(), mirror.PackageHistory{Policy: deps.MirrorPolicy}, nil)
+	deps.MirrorPolicy = deps.MirrorPolicy.OrDefault()
+	plans, err := planSupervision(context.Background(), mirror.PackageHistory{Policy: deps.MirrorPolicy, Clock: deps.Clock})
 	if err != nil {
 		return nil, err
 	}
@@ -79,22 +80,27 @@ type supervisionPlans struct {
 	python   mirror.Plan
 }
 
-// planSupervision 仅从目录与本地快照解析包源，避免共享测速器遗留的制品目标阻塞 spawn。
-// Python 分发沿用原有独立策略。
-func planSupervision(ctx context.Context, history mirror.PackageHistory, pythonPlan mirror.PlanFunc) (supervisionPlans, error) {
+// planSupervision 只读目录与本地快照。启动路径不等待安装阶段遗留的任何网络探测。
+func planSupervision(ctx context.Context, history mirror.PackageHistory) (supervisionPlans, error) {
 	catalog, err := mirror.DefaultCatalog()
 	if err != nil {
 		return supervisionPlans{}, fmt.Errorf("build backend mirror catalog: %w", err)
 	}
 	direct := mirror.CatalogPlanFunc(catalog)
-	base, err := buildPlanOrDefault(ctx, direct, history.Policy, mirror.KindPackageIndex)
+	plan := func(kind mirror.Kind) (mirror.Plan, error) {
+		built, err := direct(ctx, history.Policy, kind)
+		if errors.Is(err, mirror.ErrPolicyRejected) {
+			return mirror.Plan{}, newError(protocol.CodeInvalidArgument, protocol.StageBackendSpawn, "镜像源选择无效", map[string]any{
+				"sourceKind": kind.String(),
+			}, err)
+		}
+		return built, err
+	}
+	base, err := plan(mirror.KindPackageIndex)
 	if err != nil {
 		return supervisionPlans{}, err
 	}
-	if pythonPlan == nil {
-		pythonPlan = direct
-	}
-	python, err := buildPlanOrDefault(ctx, pythonPlan, history.Policy, mirror.KindPython)
+	python, err := plan(mirror.KindPython)
 	if err != nil {
 		return supervisionPlans{}, err
 	}
@@ -115,31 +121,6 @@ func (p supervisionPlans) infrastructure(layout *config.Layout) uv.SupervisionIn
 		UVCacheDir: layout.UVCacheDir(), PythonInstallDir: layout.PythonDir(),
 		PackageIndexSources: addresses(p.packages.Metadata), PythonSources: addresses(p.python),
 	}
-}
-
-// buildPlanOrDefault 按策略取顺序；显式源选不出来失败关闭，零值策略退回目录默认顺序，取消原样上抛。
-func buildPlanOrDefault(ctx context.Context, plan mirror.PlanFunc, policy mirror.Policy, kind mirror.Kind) (mirror.Plan, error) {
-	built, err := plan(ctx, policy, kind)
-	if err == nil {
-		return built, nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return mirror.Plan{}, err
-	}
-	if errors.Is(err, mirror.ErrPolicyRejected) {
-		return mirror.Plan{}, newError(protocol.CodeInvalidArgument, protocol.StageBackendSpawn, "镜像源选择无效", map[string]any{
-			"sourceKind": kind.String(),
-		}, err)
-	}
-	defaultPolicy, defaultErr := mirror.NewPolicy(mirror.PolicySpec{Preferred: map[mirror.Kind]string{}})
-	if defaultErr != nil {
-		return mirror.Plan{}, fmt.Errorf("build default backend mirror policy: %w", defaultErr)
-	}
-	built, defaultErr = plan(ctx, defaultPolicy, kind)
-	if defaultErr != nil {
-		return mirror.Plan{}, fmt.Errorf("build backend mirror plan: %w", errors.Join(err, defaultErr))
-	}
-	return built, nil
 }
 
 // Supervise 启动并长驻监督指定模式的后端，直到调用方取消或 Job 根进程退出。

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +55,48 @@ func TestChunkPlan_DemotedRetryFailureTerminates(t *testing.T) {
 	next := e.rangeSources(t.Context(), RoutePackages, plan)
 	if len(next) != 0 || plan.remaining() != 1 || len(plan.attempts) != 1 || plan.attempts[0].HTTPStatus != http.StatusServiceUnavailable {
 		t.Fatalf("retried slow source still eligible or missing failure: next=%+v pending=%d attempts=%+v", next, plan.remaining(), plan.attempts)
+	}
+}
+
+// 判慢时写锁被占用，发布时已经解锁。贡献最多的源可计入统计，但不能据此成为首选。
+func TestChunkPlan_SlowContributorDoesNotBecomePreferred(t *testing.T) {
+	cfg := chunkedConfig(nil, newFakeMirror(t, true))
+	h := relayPackageHistory(t)
+	h.Remember(t.Context(), "ustc", "")
+	cfg.PackageHistory = h
+	f := startFixture(t, fixtureOptions{cfg: cfg})
+	e := f.server.fetcher.(*engine)
+	plan := newChunkPlan(f.clock.now)
+	plan.credit("pypi", 4096)
+	plan.credit("aliyun", 1024)
+	plan.slow["pypi"] = true
+	spec := fileSpec{key: fileKey{route: RoutePackages, path: bigWheel[len("packages/"):]}, size: 5120}
+	target := filepath.Join(t.TempDir(), "wheel")
+	if err := os.WriteFile(target+".part", testContent(5120, 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.publish(t.Context(), spec, target+".part", target, plan); !ok {
+		t.Fatal("publish failed")
+	}
+	if got := h.Snapshot(t.Context()).LastSuccessfulSource; got != "ustc" {
+		t.Fatalf("slow contributor replaced the preferred source: %q", got)
+	}
+	if got := f.server.Summary().BySource["pypi"]; got != 4096 {
+		t.Fatalf("delivered bytes lost: %d", got)
+	}
+	// 另一文件恰好完成时，进程内刚降级的慢源仍不能覆盖首选。
+	e.demoteUpstream(RoutePackages, "pypi")
+	other := newChunkPlan(f.clock.now)
+	other.credit("pypi", 5120)
+	spec.key.path = wheelPath[len("packages/"):]
+	if err := os.WriteFile(target+".part", testContent(5120, 2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.publish(t.Context(), spec, target+".part", target+"2", other); !ok {
+		t.Fatal("second publish failed")
+	}
+	if got := h.Snapshot(t.Context()).LastSuccessfulSource; got != "ustc" {
+		t.Fatalf("concurrent file promoted a locally demoted source: %q", got)
 	}
 }
 
@@ -148,7 +191,7 @@ func TestFetch_ChunkChecksumRetriesIndividually(t *testing.T) {
 		if got.err != nil || got.status != http.StatusOK || !bytes.Equal(got.body, content) {
 			t.Fatalf("attempt %d: status=%d size=%d err=%v", i, got.status, len(got.body), got.err)
 		}
-		if n := len(f.server.fetcher.(*engine).snapshotUpstreams(RoutePackages)); n != 2-i {
+		if n := len(f.server.fetcher.(*engine).packageQueue(t.Context(), RoutePackages)); n != 2-i {
 			t.Fatalf("after %d verified mismatches %d upstreams remain", i+1, n)
 		}
 	}
