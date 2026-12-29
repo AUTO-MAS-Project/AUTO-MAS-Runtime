@@ -208,11 +208,12 @@ func TestBackendSupervise_AsyncArtifactProbe(t *testing.T) {
 	}
 	// 上次只测过一个源，不能使其他源跳过本次后台探测。
 	src, _ := catalog.Source(mirror.KindPackageIndex, "tsinghua")
-	history.RecordProbe(t.Context(), []mirror.ProbeResult{{Source: src, OK: true, BytesPerSecond: 1 << 20}})
+	history.RecordProbe(t.Context(), []mirror.ProbeResult{{Source: src, OK: true, BytesPerSecond: 1 << 20, AcceptRanges: true}})
 	history.Clock = func() time.Time { return time.Unix(1, 0) }
 	var target mirror.ProbeTarget
 	only := testMirrorPolicy(t, mirror.PolicySpec{MirrorOnly: true})
-	f.ranker, err = mirror.NewRanker(catalog, mirror.WithRankerProbeFunc(func(ctx context.Context, base mirror.Plan, probe mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+	cache := mirror.NewProbeCache(history.Clock, mirror.DefaultProbeCacheTTL)
+	f.ranker, err = mirror.NewRanker(catalog, mirror.WithRankerCache(cache), mirror.WithRankerProbeFunc(func(ctx context.Context, base mirror.Plan, probe mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
 		if probe.Kind != mirror.KindPackageIndex {
 			t.Errorf("supervision unexpectedly waited on %s probe", probe.Kind)
 			return nil, nil
@@ -271,7 +272,7 @@ func TestBackendSupervise_AsyncArtifactProbe(t *testing.T) {
 	}
 	infrastructure := f.uv.options.Infrastructure
 	simple, packages := session.config.Upstreams[relay.RouteSimple], session.config.Upstreams[relay.RoutePackages]
-	if len(simple) != 6 || simple[0].Key != "pypi" || len(packages) != 6 || packages[0].Key != "tsinghua" || !session.config.ClientCache {
+	if len(simple) != 6 || simple[0].Key != "pypi" || len(packages) != 6 || packages[0].Key != "tsinghua" || !packages[0].AcceptRange || !session.config.ClientCache {
 		t.Fatalf("initial routes=%+v", session.config.Upstreams)
 	}
 	if infrastructure.RelayBaseURL != session.baseURL || len(infrastructure.PackageIndexSources) != len(simple) {
@@ -391,6 +392,11 @@ func TestBackendSupervise_UsesHistoryWithoutProbing(t *testing.T) {
 	}
 	var probes []mirror.ProbeResult
 	for _, src := range catalog.Sources(mirror.KindPackageIndex) {
+		// 已测过整组，单个镜像暂时超时，不应触发整组重测或丢失其他源的能力。
+		if src.Key() == "ustc" {
+			probes = append(probes, mirror.ProbeResult{Source: src, Err: context.DeadlineExceeded})
+			continue
+		}
 		rate := int64(1 << 20)
 		if src.Key() == "tsinghua" {
 			rate = 2 << 20

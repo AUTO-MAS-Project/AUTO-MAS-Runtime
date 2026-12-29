@@ -83,7 +83,7 @@ func TestFetch_SlowChunkSourceIsDemoted(t *testing.T) {
 	if !ok {
 		t.Fatal("server fetcher is not the engine")
 	}
-	order := engine.packageQueue(t.Context(), RoutePackages)
+	order := engine.routeUpstreams(t.Context(), RoutePackages)
 	if len(order) != 2 || order[0].Key != "aliyun" || order[1].Key != "pypi" {
 		t.Fatalf("upstream order after demotion = %+v, want the slow source moved last", order)
 	}
@@ -169,7 +169,7 @@ func TestFetch_AllSlowSourcesAreNotDemoted(t *testing.T) {
 		t.Fatalf("status = %d, body %d bytes", response.StatusCode, len(body))
 	}
 	engine := fixture.server.fetcher.(*engine)
-	order := engine.packageQueue(t.Context(), RoutePackages)
+	order := engine.routeUpstreams(t.Context(), RoutePackages)
 	if order[0].Key != "a" || order[1].Key != "b" {
 		t.Fatalf("upstream order changed without any laggard: %+v", order)
 	}

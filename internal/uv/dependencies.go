@@ -229,10 +229,15 @@ func (s *DependenciesService) install(ctx context.Context, request DependenciesR
 	if err != nil {
 		return DependenciesResult{}, err
 	}
-	if result, handled, err := s.syncWithRelay(ctx, request, lock, projectFile); handled {
+	// 中继启动失败后沿用同一份策略和时钟，避免在回退时误判冷却已经过期。
+	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
+	if s.intel != nil {
+		history.Clock = s.intel.ProbeTime
+	}
+	if result, handled, err := s.syncWithRelay(ctx, request, lock, projectFile, history); handled {
 		return result, err
 	}
-	return s.syncWithMirrors(ctx, request, lock, projectFile)
+	return s.syncWithMirrors(ctx, request, lock, projectFile, history)
 }
 
 func (s *DependenciesService) syncOffline(

@@ -204,8 +204,8 @@ func TestSimple_ArtifactRefreshPreservesIndexQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(h.Plans(t.Context(), base)), strikes: make(map[Route]map[string]int)}
-	before := e.packageQueue(t.Context(), RouteSimple)
-	order := e.packageQueue(t.Context(), RoutePackages)
+	before := e.routeUpstreams(t.Context(), RouteSimple)
+	order := e.routeUpstreams(t.Context(), RoutePackages)
 	order[0], order[1] = order[1], order[0]
 	e.setUpstreams(RoutePackages, order)
 	fast, ok := catalog.Source(mirror.KindPackageIndex, "tencent")
@@ -214,18 +214,18 @@ func TestSimple_ArtifactRefreshPreservesIndexQueue(t *testing.T) {
 	}
 	h.RecordProbe(t.Context(), []mirror.ProbeResult{{Source: fast, OK: true, BytesPerSecond: 8 << 20, TTFB: time.Millisecond}})
 	// 另一个进程刚写入的测量不能推翻当前中继已经收到的实测顺序。
-	if got := e.packageQueue(t.Context(), RoutePackages); got[0].Key != order[0].Key {
+	if got := e.routeUpstreams(t.Context(), RoutePackages); got[0].Key != order[0].Key {
 		t.Fatalf("disk snapshot overrode active artifact order: %v", got)
 	}
 	// 制品探测结果可以为下一次启动预排序，但当前回环索引应继续跟随后端已拿到的 HTTPS 列表。
-	after := e.packageQueue(t.Context(), RouteSimple)
+	after := e.routeUpstreams(t.Context(), RouteSimple)
 	for i, src := range before {
 		if after[i].Key != src.Key {
 			t.Fatalf("live index changed at position %d from %q to %q", i, src.Key, after[i].Key)
 		}
 	}
 	h.RecordFailure(t.Context(), "pypi", "", "timeout")
-	if got := e.packageQueue(t.Context(), RouteSimple); got[0].Key != before[1].Key {
+	if got := e.routeUpstreams(t.Context(), RouteSimple); got[0].Key != before[1].Key {
 		t.Fatalf("cooled official must fall back to original next index: %+v", got)
 	}
 }
@@ -245,11 +245,11 @@ func TestSimple_OfficialReturnsAfterCooldown(t *testing.T) {
 	}
 	// 启动时官方在冷却组。常驻中继不能等下次重启才恢复撤包核验优先级。
 	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(h.Plans(t.Context(), base))}
-	if got := e.packageQueue(t.Context(), RouteSimple); got[0].Key == "pypi" {
+	if got := e.routeUpstreams(t.Context(), RouteSimple); got[0].Key == "pypi" {
 		t.Fatalf("cooled source first: %+v", got)
 	}
 	now = now.Add(2 * time.Minute)
-	if got := e.packageQueue(t.Context(), RouteSimple); got[0].Key != "pypi" {
+	if got := e.routeUpstreams(t.Context(), RouteSimple); got[0].Key != "pypi" {
 		t.Fatalf("official did not recover: %+v", got)
 	}
 }

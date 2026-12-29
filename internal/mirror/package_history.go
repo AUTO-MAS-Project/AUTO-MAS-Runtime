@@ -87,21 +87,20 @@ func (h PackageHistory) readSnapshot(ctx context.Context) (PackageSnapshot, bool
 	if err != nil {
 		return emptySnapshot(), errors.Is(err, filesystem.ErrStateFileTooLarge)
 	}
-	// 先读版本，再解释字段。新版即使改变了 sources 的结构，也不能当作损坏的 v2 覆写。
-	var header struct {
-		SchemaVersion int `json:"schemaVersion"`
-	}
-	if len(data) > maxSourceRecordBytes || json.Unmarshal(data, &header) != nil {
+	if len(data) > maxSourceRecordBytes {
 		return emptySnapshot(), true
 	}
-	if header.SchemaVersion != 0 && header.SchemaVersion != 1 && header.SchemaVersion != 2 {
+	// 只解析一次顶层。先识别版本，再判断已知字段的格式，避免覆盖结构变化的新版记录。
+	var record struct {
+		SchemaVersion        int             `json:"schemaVersion"`
+		LastSuccessfulSource string          `json:"lastSuccessfulSource"`
+		Sources              json.RawMessage `json:"sources"`
+	}
+	err = json.Unmarshal(data, &record)
+	if record.SchemaVersion != 0 && record.SchemaVersion != 1 && record.SchemaVersion != 2 {
 		return emptySnapshot(), false
 	}
-	var record struct {
-		LastSuccessfulSource string                     `json:"lastSuccessfulSource"`
-		Sources              map[string]json.RawMessage `json:"sources"`
-	}
-	if json.Unmarshal(data, &record) != nil {
+	if err != nil {
 		return emptySnapshot(), true
 	}
 	catalog, err := DefaultCatalog()
@@ -112,9 +111,14 @@ func (h PackageHistory) readSnapshot(ctx context.Context) (PackageSnapshot, bool
 	if _, ok := catalog.Source(KindPackageIndex, record.LastSuccessfulSource); ok {
 		clean.LastSuccessfulSource = record.LastSuccessfulSource
 	}
-	if header.SchemaVersion == 2 {
+	if record.SchemaVersion == 2 && record.Sources != nil {
+		// 按源单独校验，避免一个损坏的时间戳使其他源的测量失效。
+		var sources map[string]json.RawMessage
+		if json.Unmarshal(record.Sources, &sources) != nil {
+			return emptySnapshot(), true
+		}
 		now := h.now()
-		for key, raw := range record.Sources {
+		for key, raw := range sources {
 			if _, ok := catalog.Source(KindPackageIndex, key); !ok {
 				continue
 			}

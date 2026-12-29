@@ -40,7 +40,7 @@ func (e *engine) serveSimple(
 	}
 	relayPrefix := []byte(e.baseURL + "/" + RoutePackages.String() + "/")
 	var attempts []AttemptOutcome
-	for _, upstream := range e.packageQueue(ctx, RouteSimple) {
+	for _, upstream := range e.routeUpstreams(ctx, RouteSimple) {
 		attempt := AttemptOutcome{Source: upstream.Key}
 		startedAt := e.now()
 		body, contentType, outcome := e.fetchIndex(ctx, upstream, name, headers, &attempt)

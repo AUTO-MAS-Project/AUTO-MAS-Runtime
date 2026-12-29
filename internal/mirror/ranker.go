@@ -36,11 +36,15 @@ type Ranker struct {
 	ranked  RankedFunc
 	logger  func(message string)
 
-	mu      sync.Mutex // 保护 targets、results 与 inflight
+	mu      sync.Mutex // 保护 targets 与 rounds
 	targets map[Kind]ProbeTarget
-	results map[probeKey][]ProbeResult
-	// 同一输入顺序及显式首选共用一轮探测，不同策略不能互相代替。
-	inflight map[probeKey]chan struct{}
+	rounds  map[probeKey]*probeRound
+}
+
+// 同一策略共用在途探测。完成后只记本次操作用过的缓存编号，避免把另一操作的新测量归给本次。
+type probeRound struct {
+	done       chan struct{}
+	generation uint64
 }
 
 // RankerOption 配置构造后只读的 Ranker 依赖。
@@ -137,11 +141,10 @@ func NewRanker(catalog *Catalog, options ...RankerOption) (*Ranker, error) {
 		return nil, fmt.Errorf("%w: catalog", ErrInvalidRankerOption)
 	}
 	ranker := &Ranker{
-		catalog:  catalog,
-		cache:    NewProbeCache(time.Now, DefaultProbeCacheTTL),
-		targets:  make(map[Kind]ProbeTarget, len(AllKinds())),
-		results:  make(map[probeKey][]ProbeResult, len(AllKinds())),
-		inflight: make(map[probeKey]chan struct{}, len(AllKinds())),
+		catalog: catalog,
+		cache:   NewProbeCache(time.Now, DefaultProbeCacheTTL),
+		targets: make(map[Kind]ProbeTarget, len(AllKinds())),
+		rounds:  make(map[probeKey]*probeRound, len(AllKinds())),
 	}
 	for _, option := range options {
 		if option == nil {
@@ -181,9 +184,19 @@ func (r *Ranker) Results(kind Kind, policy Policy) []ProbeResult {
 		return nil
 	}
 	pinned, _ := policy.Preferred(kind)
+	key := probeKeyFor(base, pinned)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]ProbeResult(nil), r.results[probeKeyFor(base, pinned)]...)
+	round := r.rounds[key]
+	if round == nil {
+		return nil
+	}
+	return r.cache.measurements(key, round.generation)
+}
+
+// ProbeTime 为依赖同步的健康记录提供与进程探测缓存相同的时钟。
+func (r *Ranker) ProbeTime() time.Time {
+	return r.cache.now()
 }
 
 // PackageProbeTarget 优先使用本次要取的锁内制品。无锁的查询与监督使用公开的通用 wheel，
@@ -216,9 +229,9 @@ func (r *Ranker) packagePlans(ctx context.Context, h PackageHistory, target *Pro
 		return h.Plans(ctx, base), nil
 	}
 	if h.Clock == nil {
-		h.Clock = r.cache.now
+		h.Clock = r.ProbeTime
 	}
-	ranked, results, err := r.rank(ctx, h.Policy, base, target, h.now)
+	ranked, results, err := r.rank(ctx, h.Policy, base, target)
 	if err != nil {
 		return PackagePlans{}, err
 	}
@@ -258,7 +271,7 @@ func (r *Ranker) Plan(ctx context.Context, policy Policy, kind Kind) (Plan, erro
 	if ok {
 		target = &registered
 	}
-	ranked, _, err := r.rank(ctx, policy, base, target, r.cache.now)
+	ranked, _, err := r.rank(ctx, policy, base, target)
 	return ranked, err
 }
 
@@ -285,27 +298,32 @@ func probeKeyFor(base Plan, pinned string) probeKey {
 }
 
 // rank 将探针和顺序一起返回。并发请求不能以另一个策略最后写入的 Results 为准。
-func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *ProbeTarget, clock func() time.Time) (Plan, []ProbeResult, error) {
+func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *ProbeTarget) (Plan, []ProbeResult, error) {
 	kind := base.Kind()
 	pinned, _ := policy.Preferred(kind)
 	key := probeKeyFor(base, pinned)
 	// 缓存查找与在途登记必须连续。等待者在前一轮取消或缓存被替换后重新检查。
-	var done chan struct{}
+	var round *probeRound
 	for {
 		if err := ctx.Err(); err != nil {
 			return Plan{}, nil, err
 		}
 		r.mu.Lock()
-		if ranked, results, ok := r.cache.lookup(key, clock); ok {
-			r.results[key] = results
+		round = r.rounds[key]
+		if round == nil {
+			round = &probeRound{}
+			r.rounds[key] = round
+		}
+		if entry, ok := r.cache.lookup(key); ok {
+			round.generation = entry.generation
 			r.mu.Unlock()
-			return ranked, append([]ProbeResult(nil), results...), nil
+			return entry.plan, entry.results, nil
 		}
 		if target == nil {
 			r.mu.Unlock()
 			return base, nil, nil
 		}
-		if waiter, running := r.inflight[key]; running {
+		if waiter := round.done; waiter != nil {
 			r.mu.Unlock()
 			select {
 			case <-waiter:
@@ -314,32 +332,30 @@ func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *Pro
 				return Plan{}, nil, ctx.Err()
 			}
 		}
-		done = make(chan struct{})
-		r.inflight[key] = done
+		round.done = make(chan struct{})
 		r.mu.Unlock()
 		break
 	}
 	defer func() {
 		r.mu.Lock()
-		delete(r.inflight, key)
+		close(round.done)
+		round.done = nil
 		r.mu.Unlock()
-		close(done)
 	}()
 
 	ranked, results, err := r.probeAndRank(ctx, base, *target, pinned)
 	if err != nil {
 		return Plan{}, nil, err
 	}
-	// 一轮只取一次完成时间，磁盘摘要与进程缓存从此刻分别计算有效期。
-	at := clock()
 	if kind == KindPackageIndex {
+		// 同一轮的测量时间随结果保留，缓存命中时不刷新磁盘摘要的时间。
+		at := r.ProbeTime().UTC()
 		for i := range results {
 			results[i].probedAt = at
 		}
 	}
 	r.mu.Lock()
-	r.results[key] = append([]ProbeResult(nil), results...)
-	r.cache.storeAt(key, ranked, results, at)
+	round.generation = r.cache.store(key, ranked, results)
 	r.mu.Unlock()
 	if r.ranked != nil {
 		if err := r.ranked(kind, ranked, append([]ProbeResult(nil), results...)); err != nil {

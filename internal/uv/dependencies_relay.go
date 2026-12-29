@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
@@ -40,6 +41,7 @@ func ProductionRelayFactory() RelayFactory {
 
 // packageIntel 把本次锁的目标、策略与测量关联起来，避免读取其他调用的最近结果。
 type packageIntel interface {
+	ProbeTime() time.Time
 	ProbePackages(ctx context.Context, history mirror.PackageHistory, path string) (mirror.PackagePlans, error)
 	CachedPackages(ctx context.Context, history mirror.PackageHistory) (mirror.PackagePlans, error)
 }
@@ -75,6 +77,7 @@ func (s *DependenciesService) syncWithRelay(
 	request DependenciesRequest,
 	lock string,
 	projectFile syncProject,
+	history mirror.PackageHistory,
 ) (result DependenciesResult, handled bool, returnErr error) {
 	if s.relay == nil {
 		return DependenciesResult{}, false, nil
@@ -87,7 +90,6 @@ func (s *DependenciesService) syncWithRelay(
 		}
 		relayLogf(request.RelayLog, "warning", "relay lock planning unavailable; uv retains frozen verification", map[string]any{"failureKind": "lock_plan_invalid"})
 	}
-	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
 	plans, err := s.relayPlans(ctx, history, plan.Largest.Path)
 	if err != nil {
 		return DependenciesResult{}, true, err
@@ -107,7 +109,7 @@ func (s *DependenciesService) syncWithRelay(
 		Items:          items,
 	}, relay.Deps{PinStaging: func(ctx context.Context, dir string) (io.Closer, error) {
 		return filesystem.EnsureManagedDirectory(ctx, s.layout, dir)
-	}, Progress: request.Progress, Logger: request.RelayLog})
+	}, Clock: history.Clock, Progress: request.Progress, Logger: request.RelayLog})
 	if err != nil {
 		relayLogf(request.RelayLog, "warning", "relay start failed, falling back to per-source rotation", map[string]any{"error": err.Error()})
 		return DependenciesResult{}, false, nil

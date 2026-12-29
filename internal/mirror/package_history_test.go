@@ -39,6 +39,8 @@ func TestPackageHistory_Snapshot(t *testing.T) {
 	h := testPackageHistory(t)
 	for _, tc := range []struct{ name, input, want string }{
 		{"v1", `{"lastSuccessfulSource":"aliyun"}`, "aliyun"},
+		{"v1 ignores sources", `{"schemaVersion":1,"lastSuccessfulSource":"aliyun","sources":["pypi"]}`, "aliyun"},
+		{"v2 rejects malformed sources", `{"schemaVersion":2,"lastSuccessfulSource":"aliyun","sources":["pypi"]}`, ""},
 		{"v2", `{"schemaVersion":2,"lastSuccessfulSource":"ustc","sources":{}}`, "ustc"},
 		{"unknown", `{"lastSuccessfulSource":"https://private.example/simple"}`, ""},
 		{"invalid unknown entry", `{"schemaVersion":2,"lastSuccessfulSource":"ustc","sources":{"unknown":{"probedAt":"not a time"}}}`, "ustc"},
@@ -61,6 +63,7 @@ func TestPackageHistory_UnknownSchemaIsReadOnly(t *testing.T) {
 	for _, newer := range []string{
 		`{"schemaVersion":3,"lastSuccessfulSource":"ustc"}`,
 		`{"schemaVersion":3,"sources":["aliyun"]}`,
+		`{"lastSuccessfulSource":{"key":"ustc"},"sources":[],"schemaVersion":3}`,
 	} {
 		writePackageHistory(t, h, newer)
 		h.Remember(t.Context(), "pypi", "")
@@ -76,6 +79,7 @@ func TestPackageHistory_WriteRetainsOnlySafeHealth(t *testing.T) {
 	h.Clock = func() time.Time { return time.Date(2026, 12, 29, 6, 1, 0, 0, time.UTC) }
 	writePackageHistory(t, h, `{"schemaVersion":2,"lastSuccessfulSource":"pypi","sources":{
 		"aliyun":{"ttfbMs":85,"bytesPerSecond":2500000,"probedAt":"2026-12-29T06:00:00Z","url":"https://private.example"},
+		"ustc":{"probedAt":"not a time"},
 		"https://private.example":{"bytesPerSecond":1500},
 		"tencent":{"lastFailureKind":"https://private.example"}
 	}}`)
@@ -296,8 +300,8 @@ func TestPackageHistory_ProbeSummary(t *testing.T) {
 		all = append(all, ProbeResult{Source: src, OK: true, BytesPerSecond: 1 << 20, AcceptRanges: src.Official()})
 	}
 	h.RecordProbe(t.Context(), all)
-	if h.Plans(t.Context(), base).HasRecentProbe {
-		t.Fatal("cooling source incorrectly suppresses background probing")
+	if !h.Plans(t.Context(), base).HasRecentProbe {
+		t.Fatal("cooling one source triggered a redundant full probe")
 	}
 	now = now.Add(PackageSlowCooldown)
 	if !h.Plans(t.Context(), base).HasRecentProbe {
@@ -330,7 +334,7 @@ func TestPackageHistory_ProbeCoverageFollowsPolicy(t *testing.T) {
 	if !only.Plans(t.Context(), restricted).HasRecentProbe || h.Plans(t.Context(), full).HasRecentProbe {
 		t.Fatal("mirror-only snapshot incorrectly applied to a different source list")
 	}
-	// 老版本摘要缺少 Range 标志，不能把未知当作不支持。
+	// 老版本摘要缺少 Range 标志，仍然能证明该源已测过。
 	state := snapshot.Sources["aliyun"]
 	state.AcceptRanges = nil
 	snapshot.Sources["aliyun"] = state
@@ -339,8 +343,45 @@ func TestPackageHistory_ProbeCoverageFollowsPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	writePackageHistory(t, only, string(data))
-	if only.Plans(t.Context(), restricted).HasRecentProbe {
-		t.Fatal("legacy snapshot suppressed the capability check")
+	if !only.Plans(t.Context(), restricted).HasRecentProbe {
+		t.Fatal("missing Range flag invalidated recent probe coverage")
+	}
+}
+
+func TestPackageHistory_RecentProbeNeedsOneHealthySource(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Unix(1, 0)
+	h.Clock = func() time.Time { return now }
+	base, err := BuildPlan(mustDefaultCatalog(t), h.Policy, KindPackageIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probes []ProbeResult
+	for _, src := range base.Sources() {
+		if src.Key() == "aliyun" {
+			probes = append(probes, ProbeResult{Source: src, OK: true, BytesPerSecond: 1 << 20})
+		} else {
+			probes = append(probes, ProbeResult{Source: src, Err: errProbeBudgetExceeded})
+		}
+	}
+	h.RecordProbe(t.Context(), probes)
+	now = now.Add(10 * time.Second)
+	if !h.Plans(t.Context(), base).HasRecentProbe {
+		t.Fatal("recent failed probes triggered a redundant full probe")
+	}
+	h.RecordFailure(t.Context(), "aliyun", "", "slow")
+	if h.Plans(t.Context(), base).HasRecentProbe {
+		t.Fatal("no healthy source left, want a fresh probe")
+	}
+	now = now.Add(PackageSlowCooldown)
+	if !h.Plans(t.Context(), base).HasRecentProbe {
+		t.Fatal("healthy source did not return after cooldown")
+	}
+	// 单个制品缺失不触发冷却，但全源都没有成功的测量仍需重新探测。
+	aliyun, _ := mustDefaultCatalog(t).Source(KindPackageIndex, "aliyun")
+	h.RecordProbe(t.Context(), []ProbeResult{{Source: aliyun, httpStatus: 404}})
+	if h.Plans(t.Context(), base).HasRecentProbe {
+		t.Fatal("failed measurements without cooldown suppressed the probe")
 	}
 }
 

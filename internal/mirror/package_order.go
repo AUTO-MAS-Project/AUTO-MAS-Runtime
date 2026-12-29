@@ -13,7 +13,7 @@ const packageProbeTTL = 15 * time.Minute
 type PackagePlans struct {
 	Metadata       Plan
 	Artifacts      Plan
-	Probes         []ProbeResult // 与本轮顺序配对的制品探测结果，仅供中继读取 Range 能力。
+	AcceptRanges   map[string]bool // 逐源确认的制品 Range 能力，与是否需要整组补测无关。
 	State          map[string]PackageSourceState
 	HasRecentProbe bool
 }
@@ -28,19 +28,32 @@ func (h PackageHistory) Plans(ctx context.Context, base Plan) PackagePlans {
 
 // 索引只参考短期磁盘摘要。进程内已有制品实测排名时，只需将仍在冷却的源移到末尾。
 func (h PackageHistory) packagePlans(base Plan, snapshot PackageSnapshot, ranked Plan, probes []ProbeResult) PackagePlans {
-	plans := PackagePlans{State: make(map[string]PackageSourceState), Probes: probes}
+	plans := PackagePlans{State: make(map[string]PackageSourceState), AcceptRanges: make(map[string]bool)}
 	now := h.now()
 	pin, _ := h.Policy.Preferred(KindPackageIndex)
-	// 只有策略允许的整组源均有可用测量时，常驻中继才可以省去后台探测。
-	plans.HasRecentProbe = len(base.sources) > 0
+	// 已探测的失败源也算覆盖。只有缺测或没有健康源时才需要重测整组。
+	covered, healthy := true, false
 	for _, src := range base.sources {
 		state, ok := snapshot.Sources[src.key]
 		if ok {
 			plans.State[src.key] = state
 		}
-		if !state.recent(now) || state.BytesPerSecond <= 0 || state.AcceptRanges == nil || now.Before(state.CooldownUntil) {
-			plans.HasRecentProbe = false
+		if !state.recent(now) {
+			covered = false
+			continue
 		}
+		if state.BytesPerSecond > 0 && !now.Before(state.CooldownUntil) {
+			healthy = true
+			if state.AcceptRanges != nil && *state.AcceptRanges {
+				plans.AcceptRanges[src.key] = true
+			}
+		}
+	}
+	plans.HasRecentProbe = covered && healthy
+	// 与实测排序配套的进程探测优先于磁盘摘要，失败或不支持时也要覆盖旧值。
+	for _, probe := range probes {
+		key := probe.Source.Key()
+		plans.AcceptRanges[key] = probe.OK && probe.AcceptRanges && !now.Before(plans.State[key].CooldownUntil)
 	}
 	plans.Metadata = orderPackages(base, snapshot, now, pin, true)
 	if len(probes) == 0 {

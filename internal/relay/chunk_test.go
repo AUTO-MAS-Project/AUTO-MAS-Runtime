@@ -191,7 +191,7 @@ func TestFetch_ChunkChecksumRetriesIndividually(t *testing.T) {
 		if got.err != nil || got.status != http.StatusOK || !bytes.Equal(got.body, content) {
 			t.Fatalf("attempt %d: status=%d size=%d err=%v", i, got.status, len(got.body), got.err)
 		}
-		if n := len(f.server.fetcher.(*engine).packageQueue(t.Context(), RoutePackages)); n != 2-i {
+		if n := len(f.server.fetcher.(*engine).routeUpstreams(t.Context(), RoutePackages)); n != 2-i {
 			t.Fatalf("after %d verified mismatches %d upstreams remain", i+1, n)
 		}
 	}

@@ -168,8 +168,10 @@ func TestDependencies_SyncUsesRelayAndSingleAttempt(t *testing.T) {
 func TestDependencies_RelayOrders(t *testing.T) {
 	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39172"}
 	f := newRelayFixture(t, &fakeRelayFactory{session: session})
+	now := time.Unix(1, 0).UTC()
+	cache := mirror.NewProbeCache(func() time.Time { return now }, mirror.DefaultProbeCacheTTL)
 	var targets []mirror.ProbeTarget
-	ranker, err := mirror.NewRanker(f.service.catalog, mirror.WithRankerProbeFunc(func(_ context.Context, plan mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+	ranker, err := mirror.NewRanker(f.service.catalog, mirror.WithRankerCache(cache), mirror.WithRankerProbeFunc(func(_ context.Context, plan mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
 		targets = append(targets, target)
 		var probes []mirror.ProbeResult
 		for _, source := range plan.Sources() {
@@ -205,8 +207,12 @@ func TestDependencies_RelayOrders(t *testing.T) {
 			t.Errorf("simple upstream=%+v", u)
 		}
 	}
-	if state := session.config.PackageHistory.Snapshot(t.Context()); state.Sources["aliyun"].BytesPerSecond != 4<<20 {
-		t.Fatalf("probe state=%+v", state)
+	history := session.config.PackageHistory
+	now = now.Add(time.Minute)
+	history.RecordFailure(t.Context(), "aliyun", "", "slow")
+	state := history.Snapshot(t.Context()).Sources["aliyun"]
+	if state.BytesPerSecond != 4<<20 || !state.ProbedAt.Equal(now.Add(-time.Minute)) || !state.CooldownUntil.Equal(now.Add(mirror.PackageSlowCooldown)) {
+		t.Fatalf("relay and probe clocks differ: state=%+v, now=%s", state, now)
 	}
 	f.assertRepositoryUntouched(t)
 }
@@ -253,13 +259,16 @@ func TestDependencies_RelayWithoutPlannedArtifact(t *testing.T) {
 	if err != nil || probes != 1 || result.Source != "tencent" || result.AttemptCount != 1 {
 		t.Fatalf("fallback ignored live probe: %+v, probes=%d, err=%v", result, probes, err)
 	}
-	h.Remember(t.Context(), "pypi", "")
+	// 直连同步即使成功也可能完全命中 uv 本地缓存，没有单文件速率证据。
+	if got := h.Snapshot(t.Context()).LastSuccessfulSource; got != "pypi" {
+		t.Fatalf("direct sync changed artifact preference to %q, want pypi", got)
+	}
 	// 进程缓存也到期后，不能用另一个阶段登记的目标触发探测。
 	now = now.Add(15 * time.Minute)
 	ranker.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget("unrelated.whl"))
 	plans, err = f.service.relayPlans(t.Context(), h, "")
-	if err != nil || probes != 1 || plans.Artifacts.Sources()[0].Key() != "pypi" || len(plans.Probes) != 0 {
-		t.Fatalf("stale probe reused: probes=%d cached=%d err=%v", probes, len(plans.Probes), err)
+	if err != nil || probes != 1 || plans.Artifacts.Sources()[0].Key() != "pypi" || len(plans.AcceptRanges) != 0 {
+		t.Fatalf("stale probe reused: probes=%d cached=%d err=%v", probes, len(plans.AcceptRanges), err)
 	}
 }
 

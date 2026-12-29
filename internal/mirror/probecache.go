@@ -14,9 +14,10 @@ type probeKey struct {
 }
 
 type cachedRanking struct {
-	plan     Plan
-	results  []ProbeResult
-	storedAt time.Time
+	plan       Plan
+	results    []ProbeResult
+	storedAt   time.Time
+	generation uint64
 }
 
 // ProbeCache 按源类别和策略分别保留实测顺序，过期即未命中。
@@ -25,8 +26,9 @@ type ProbeCache struct {
 	clock func() time.Time
 	ttl   time.Duration
 
-	mu      sync.Mutex // 保护 entries 及其中每一项
-	entries map[probeKey]cachedRanking
+	mu         sync.Mutex // 保护 entries 与每次写入的编号
+	entries    map[probeKey]cachedRanking
+	generation uint64
 }
 
 // NewProbeCache 构造缓存；clock 为 nil 时用 time.Now，ttl 非正时用 DefaultProbeCacheTTL。
@@ -46,22 +48,35 @@ func (c *ProbeCache) Lookup(kind Kind, seal string) (Plan, []ProbeResult, bool) 
 	if c == nil || !kind.Valid() || seal == "" {
 		return Plan{}, nil, false
 	}
-	return c.lookup(probeKey{kind, seal}, c.now)
+	entry, ok := c.lookup(probeKey{kind, seal})
+	return entry.plan, entry.results, ok
 }
 
-func (c *ProbeCache) lookup(key probeKey, clock func() time.Time) (Plan, []ProbeResult, bool) {
+func (c *ProbeCache) lookup(key probeKey) (cachedRanking, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
 	if !ok {
-		return Plan{}, nil, false
+		return cachedRanking{}, false
 	}
 	// 必须在读到条目后取时，避免把刚刚并发写入的较新条目误判成时钟回拨。
-	if age := clock().Sub(entry.storedAt); age < 0 || age >= c.effectiveTTL() {
+	if age := c.now().Sub(entry.storedAt); age < 0 || age >= c.effectiveTTL() {
 		delete(c.entries, key)
-		return Plan{}, nil, false
+		return cachedRanking{}, false
 	}
-	return entry.plan, append([]ProbeResult(nil), entry.results...), true
+	entry.results = append([]ProbeResult(nil), entry.results...)
+	return entry, true
+}
+
+// measurements 只读取尚在缓存中的诊断。长操作收口时不因经过 TTL 主动淘汰本轮结果。
+func (c *ProbeCache) measurements(key probeKey, generation uint64) []ProbeResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok || entry.generation != generation {
+		return nil
+	}
+	return append([]ProbeResult(nil), entry.results...)
 }
 
 // Store 只替换同一策略的实测顺序。输入不自洽时跳过本次写入。
@@ -69,12 +84,13 @@ func (c *ProbeCache) Store(kind Kind, seal string, plan Plan, results []ProbeRes
 	if c == nil || !kind.Valid() || seal == "" || !validPlan(plan) || plan.kind != kind {
 		return
 	}
-	c.storeAt(probeKey{kind, seal}, plan, results, c.now())
+	c.store(probeKey{kind, seal}, plan, results)
 }
 
-func (c *ProbeCache) storeAt(id probeKey, plan Plan, results []ProbeResult, now time.Time) {
+func (c *ProbeCache) store(id probeKey, plan Plan, results []ProbeResult) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now()
 	if c.entries == nil {
 		c.entries = make(map[probeKey]cachedRanking, len(AllKinds()))
 	}
@@ -83,11 +99,14 @@ func (c *ProbeCache) storeAt(id probeKey, plan Plan, results []ProbeResult, now 
 			delete(c.entries, key)
 		}
 	}
+	c.generation++
 	c.entries[id] = cachedRanking{
-		plan:     plan,
-		results:  append([]ProbeResult(nil), results...),
-		storedAt: now,
+		plan:       plan,
+		results:    append([]ProbeResult(nil), results...),
+		storedAt:   now,
+		generation: c.generation,
 	}
+	return c.generation
 }
 
 func (c *ProbeCache) now() time.Time {

@@ -151,13 +151,13 @@ func (s *DependenciesService) syncWithMirrors(
 	request DependenciesRequest,
 	lock string,
 	projectFile syncProject,
+	history mirror.PackageHistory,
 ) (DependenciesResult, error) {
 	digest := sha256.Sum256([]byte(lock))
 	target, err := mirror.NewTarget(mirror.TargetSpec{LockDigest: hex.EncodeToString(digest[:])})
 	if err != nil {
 		return DependenciesResult{}, fmt.Errorf("build package index mirror target: %w", err)
 	}
-	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
 	plan, err := s.artifactPlan(ctx, history)
 	if err != nil {
 		return DependenciesResult{}, err
@@ -173,7 +173,7 @@ func (s *DependenciesService) syncWithMirrors(
 		},
 	)
 	if rotationErr == nil {
-		history.Remember(ctx, rotationResult.Source.Key(), rotationResult.Source.BaseURL())
+		// 直连同步可能只命中本地缓存。只有中继能按文件确认实际下载和速率。
 		return DependenciesResult{
 			LockfileChecked: true,
 			Synchronized:    true,

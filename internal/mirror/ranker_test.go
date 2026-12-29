@@ -175,6 +175,9 @@ func TestRanker_PackageCacheRetainsResults(t *testing.T) {
 			t.Fatal(err)
 		}
 		h := testPackageHistory(t)
+		if results := r.Results(KindPackageIndex, h.Policy); results != nil {
+			t.Fatalf("unused ranker inherited %d diagnostics from another operation", len(results))
+		}
 		plans, err := r.ProbePackages(t.Context(), h, "shared.whl")
 		if err != nil {
 			t.Fatal(err)
@@ -186,13 +189,77 @@ func TestRanker_PackageCacheRetainsResults(t *testing.T) {
 	}
 }
 
+func TestRanker_DiagnosticsFollowCachedMeasurements(t *testing.T) {
+	clock := newFakeProbeClock()
+	p := &fakeRankerProber{speeds: map[string]int64{"aliyun": 2 << 20}}
+	cache := NewProbeCache(clock.Now, DefaultProbeCacheTTL)
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p), WithRankerCache(cache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := PackageHistory{Policy: rankerTestPolicy(t, PolicySpec{})}
+	if _, err := r.ProbePackages(t.Context(), h, "demo.whl"); err != nil {
+		t.Fatal(err)
+	}
+	// 长时间运行的命令仍可报告本轮测量，取诊断本身不触发缓存过期。
+	clock.Advance(DefaultProbeCacheTTL)
+	got := r.Results(KindPackageIndex, h.Policy)
+	if len(got) != 6 {
+		t.Fatalf("diagnostics lost before cache refresh: %v", got)
+	}
+	got[0].BytesPerSecond = 0
+	if again := r.Results(KindPackageIndex, h.Policy); len(again) != 6 || again[0].BytesPerSecond != 2<<20 {
+		t.Fatalf("caller changed cached measurements: %v", again)
+	}
+	if _, err := r.CachedPackages(t.Context(), h); err != nil {
+		t.Fatal(err)
+	}
+	if stale := r.Results(KindPackageIndex, h.Policy); stale != nil {
+		t.Fatalf("diagnostics retained %d evicted measurements", len(stale))
+	}
+	// 另一轮操作复用相同策略并重新测速，不能把结果归入之前的操作。
+	other, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p), WithRankerCache(cache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.ProbePackages(t.Context(), h, "new.whl"); err != nil {
+		t.Fatal(err)
+	}
+	if stale := r.Results(KindPackageIndex, h.Policy); stale != nil {
+		t.Fatalf("diagnostics attributed %d measurements to the previous operation", len(stale))
+	}
+}
+
+func TestRanker_PackageCacheOwnsClock(t *testing.T) {
+	clock := newFakeProbeClock()
+	p := &fakeRankerProber{speeds: map[string]int64{"aliyun": 2 << 20}}
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p),
+		WithRankerCache(NewProbeCache(clock.Now, DefaultProbeCacheTTL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 调用方可能为独立工作区注入不同的墙钟。切换工作区不应误删共享的进程缓存。
+	h := PackageHistory{Clock: func() time.Time { return clock.Now().Add(time.Hour) }}
+	for i, history := range []PackageHistory{h, {}, h, {}} {
+		plans, err := r.ProbePackages(t.Context(), history, "demo.whl")
+		if err != nil || plans.Artifacts.Sources()[0].Key() != "aliyun" || p.probeCalls() != 1 {
+			t.Fatalf("caller %d changed process cache, probes=%d, want 1, err=%v", i, p.probeCalls(), err)
+		}
+	}
+	clock.Advance(DefaultProbeCacheTTL)
+	if _, err := r.ProbePackages(t.Context(), h, "demo.whl"); err != nil || p.probeCalls() != 2 {
+		t.Fatalf("cache TTL ignored, probes=%d, want 2, err=%v", p.probeCalls(), err)
+	}
+}
+
 func TestRanker_PackageCacheKeepsViewsSeparate(t *testing.T) {
 	h := testPackageHistory(t)
 	now := time.Date(2026, 12, 29, 7, 0, 0, 0, time.UTC)
 	h.Clock = func() time.Time { return now }
 	p := &fakeRankerProber{speeds: map[string]int64{"pypi": 500000, "tencent": 2000000, "aliyun": 1000000}}
-	// 只注入一次时钟，进程缓存与磁盘摘要应使用同一时基。
-	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p))
+	// 进程缓存与磁盘摘要分别按同一时钟计算各自的有效期。
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p),
+		WithRankerCache(NewProbeCache(h.Clock, DefaultProbeCacheTTL)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +276,7 @@ func TestRanker_PackageCacheKeepsViewsSeparate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plans.Metadata.Sources()[1].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" || p.probeCalls() != 1 {
+	if plans.Metadata.Sources()[1].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" || !plans.AcceptRanges["tencent"] || p.probeCalls() != 1 {
 		t.Fatalf("stale metadata inherited artifact order: %s / %s, probes=%d", planKeys(plans.Metadata), planKeys(plans.Artifacts), p.probeCalls())
 	}
 	h.RecordFailure(t.Context(), "tencent", "", "slow")
@@ -219,7 +286,7 @@ func TestRanker_PackageCacheKeepsViewsSeparate(t *testing.T) {
 	}
 	now = now.Add(14 * time.Minute)
 	plans, err = r.CachedPackages(t.Context(), h)
-	if err != nil || len(plans.Probes) != 0 || plans.Artifacts.Sources()[0].Key() != "pypi" {
+	if err != nil || len(plans.AcceptRanges) != 0 || plans.Artifacts.Sources()[0].Key() != "pypi" {
 		t.Fatalf("expired measurements displaced history: %s, err=%v", planKeys(plans.Artifacts), err)
 	}
 }

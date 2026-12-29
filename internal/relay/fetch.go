@@ -129,10 +129,10 @@ func (e *engine) fetch(ctx context.Context, route Route, path string) (string, e
 	spec := e.describe(route, path)
 	if spec.digest == nil && route != RoutePackages {
 		// Python 分发沿用原策略，从首个可测长的源获取分片大小。
-		for _, src := range e.packageQueue(ctx, route) {
+		for _, src := range e.routeUpstreams(ctx, route) {
 			size, outcome := e.probeSize(ctx, spec.key, src, nil)
 			if outcome == OutcomeCancelled {
-				return "", errAllSourcesFailed
+				return "", ctx.Err()
 			}
 			if outcome == "" {
 				spec.size = size
@@ -258,8 +258,8 @@ func (e *engine) setUpstreams(route Route, upstreams []Upstream) {
 	}
 }
 
-// packageQueue 只重排本路由已有上游，不补回被剔除的源。
-func (e *engine) packageQueue(ctx context.Context, route Route) []Upstream {
+// routeUpstreams 返回路由的上游快照。包索引和制品按冷却情况重排，已剔除的源不补回。
+func (e *engine) routeUpstreams(ctx context.Context, route Route) []Upstream {
 	e.mu.Lock()
 	list := append([]Upstream(nil), e.upstreams[route]...)
 	var slow []string
@@ -378,7 +378,7 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 	}
 	var queue, deferredSlow []Upstream
 	if spec.key.route == RoutePackages {
-		queue = e.packageQueue(ctx, spec.key.route)
+		queue = e.routeUpstreams(ctx, spec.key.route)
 	}
 	retryingSlow := false
 	for ctx.Err() == nil {

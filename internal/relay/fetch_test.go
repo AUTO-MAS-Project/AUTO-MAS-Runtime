@@ -610,6 +610,40 @@ type testHTTPClient func(*http.Request) (*http.Response, error)
 
 func (f testHTTPClient) Do(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestFetch_PythonHEADCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"cancel", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				var calls []string
+				client := testHTTPClient(func(req *http.Request) (*http.Response, error) {
+					calls = append(calls, req.Method+" "+req.URL.Host)
+					if tc.want == context.Canceled {
+						cancel()
+					}
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				})
+				cfg := Config{MaxFiles: 1, ConnectTimeout: DefaultConnectTimeout, Upstreams: map[Route][]Upstream{
+					RoutePython: {{Key: "first", Base: "https://first.invalid/"}, {Key: "next", Base: "https://next.invalid/"}},
+				}}
+				e := newEngine(cfg, Deps{Client: client, Clock: time.Now}, internals{timers: newRuntimeTimer}, nil, "", nil)
+				_, err := e.fetch(ctx, RoutePython, "python.tar.gz")
+				if !errors.Is(err, tc.want) || !slices.Equal(calls, []string{"HEAD first.invalid"}) {
+					t.Fatalf("Python HEAD calls=%v, err=%v, want one HEAD and %v", calls, err, tc.want)
+				}
+			})
+		})
+	}
+}
+
 func TestFetch_UnregisteredHEADCancelled(t *testing.T) {
 	h := relayPackageHistory(t)
 	cfg := Config{PackageHistory: h, Upstreams: map[Route][]Upstream{RoutePackages: {
