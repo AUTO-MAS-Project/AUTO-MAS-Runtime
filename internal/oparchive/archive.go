@@ -1,4 +1,4 @@
-// Package oparchive manages the three user-data directories while Runtime holds the mutation lock.
+// Package oparchive manages operation backups while Runtime holds the mutation lock.
 package oparchive
 
 import (
@@ -25,7 +25,8 @@ import (
 	"golang.org/x/text/cases"
 )
 
-var directories = []string{"config", "data", "history"}
+var directories = []string{"config", "data"}
+var legacyDirectories = []string{"config", "data", "history"}
 var sha256Tag = regexp.MustCompile("^sha256:[0-9a-f]{64}$")
 
 type Record struct {
@@ -111,7 +112,7 @@ func digest(r io.Reader) (string, error) {
 	return fmt.Sprintf("sha256:%x", h.Sum(nil)), nil
 }
 
-func validName(name string) bool {
+func validName(name string, directories []string) bool {
 	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\:<>\x22|?*") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
 		return false
 	}
@@ -140,7 +141,7 @@ func windowsDevice(part string) bool {
 }
 
 // validateEntries 在读取或解压内容之前校验整个归档命名空间。
-func validateEntries(z *zip.Reader) error {
+func validateEntries(z *zip.Reader, directories []string) error {
 	seen := map[string]bool{}
 	folded := map[string]bool{}
 	for _, f := range z.File {
@@ -149,7 +150,7 @@ func validateEntries(z *zip.Reader) error {
 		key := cases.Fold().String(n)
 		mode := f.Mode()
 		validType := mode.Type() == 0 && !dir || mode.Type() == fs.ModeDir && dir && f.UncompressedSize64 == 0
-		if !validName(n) || folded[key] || !validType {
+		if !validName(n, directories) || folded[key] || !validType {
 			return fmt.Errorf("unsafe or duplicate archive entry %q", f.Name)
 		}
 		// 常规归档只用 Store 和 Deflate。其它方法请 zip.Reader 确认有解码器，
@@ -234,7 +235,7 @@ func consume(ctx context.Context, f *zip.File, name string, extract bool) error 
 }
 
 // 摘要与目录校验使用同一个句柄。只有显式核验和恢复需要解压条目。
-func checkArchive(ctx context.Context, filename, want string, check func(*zip.Reader) error) (sum, comment string, err error) {
+func checkArchive(ctx context.Context, filename, want string, directories []string, check func(*zip.Reader) error) (sum, comment string, err error) {
 	info, err := os.Lstat(filename)
 	if err != nil {
 		return "", "", err
@@ -258,7 +259,7 @@ func checkArchive(ctx context.Context, filename, want string, check func(*zip.Re
 	if err != nil {
 		return "", "", err
 	}
-	if err := validateEntries(z); err != nil {
+	if err := validateEntries(z, directories); err != nil {
 		return "", "", err
 	}
 	sum, err = digest(cancelReader{ctx.Err, f})
@@ -275,7 +276,7 @@ func checkArchive(ctx context.Context, filename, want string, check func(*zip.Re
 }
 
 func checkRecord(id string, r Record) error {
-	if r.BackupID != id || r.ArchivePath != archiveName(id) || !sha256Tag.MatchString(r.ArchiveSHA256) || !slices.Equal(r.Directories, directories) {
+	if r.BackupID != id || r.ArchivePath != archiveName(id) || !sha256Tag.MatchString(r.ArchiveSHA256) || (!slices.Equal(r.Directories, directories) && !slices.Equal(r.Directories, legacyDirectories)) {
 		return errors.New("backup does not identify the operation archive")
 	}
 	if r.Lifecycle && (r.Executor != "python_online" || r.VerifiedAtStop == "rebacked_up" || !r.RestoreRequiredBeforeConfigLoad || (r.VerifiedAtStop != "pending" && !sha256Tag.MatchString(r.PostDigest))) || !r.Lifecycle && r.PostDigest != "" {
@@ -320,7 +321,7 @@ func verify(ctx context.Context, root, id string, r Record, check func(*zip.Read
 	if err := checkRecord(id, r); err != nil {
 		return err
 	}
-	_, _, err := checkArchive(ctx, filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, check)
+	_, _, err := checkArchive(ctx, filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, r.Directories, check)
 	return err
 }
 
@@ -338,14 +339,14 @@ func VerifyAtStop(ctx context.Context, root, id string, r Record) error {
 		return errors.New("backup has not been verified at stop")
 	}
 	// 停稳备份由本进程写出并记录 SHA-256，复用的在线备份已由旧端逐项校验。
-	// 复核相同字节、目录结构与三目录水位即可，无需再次解压到空设备。
-	_, watermark, err := checkArchive(ctx, filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, func(z *zip.Reader) error {
+	// 复核相同字节、目录结构与归档目录水位即可，无需再次解压到空设备。
+	_, watermark, err := checkArchive(ctx, filepath.Join(root, r.ArchivePath), r.ArchiveSHA256, r.Directories, func(z *zip.Reader) error {
 		return checkRestoreSpace(ctx, root, z)
 	})
 	if err != nil {
 		return err
 	}
-	current, err := scan(ctx, root, nil)
+	current, err := scanSource(ctx, root, nil, make(sourceSnapshot), r.Directories)
 	if err != nil {
 		return err
 	}
@@ -358,7 +359,35 @@ func VerifyAtStop(ctx context.Context, root, id string, r Record) error {
 	return nil
 }
 
-func Backup(ctx context.Context, root, id string, online *Record) (Record, error) {
+// Directories 只接受两种已发布的范围。旧 Electron 显式要求三目录，未声明时使用新默认值。
+func Directories(requested []string) ([]string, error) {
+	switch {
+	case requested == nil, slices.Equal(requested, directories):
+		return slices.Clone(directories), nil
+	case slices.Equal(requested, legacyDirectories):
+		return slices.Clone(legacyDirectories), nil
+	default:
+		return nil, errors.New("invalid backup directories")
+	}
+}
+
+func Backup(ctx context.Context, root, id string, request *Record) (Record, error) {
+	var requested []string
+	var online *Record
+	if request != nil {
+		requested = request.Directories
+		switch request.Executor {
+		case "python_online":
+			online = request
+		case "runtime_startup", "none", "":
+		default:
+			return Record{}, errors.New("invalid backup executor")
+		}
+	}
+	roots, err := Directories(requested)
+	if err != nil {
+		return Record{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return Record{}, err
 	}
@@ -366,14 +395,11 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	if err != nil {
 		return Record{}, err
 	}
-	result := Record{Executor: "runtime_startup", BackupID: id, ArchivePath: archiveName(id), Directories: slices.Clone(directories), VerifiedAtStop: "created_quiescent", RestoreRequiredBeforeConfigLoad: true}
+	result := Record{Executor: "runtime_startup", BackupID: id, ArchivePath: archiveName(id), Directories: roots, VerifiedAtStop: "created_quiescent", RestoreRequiredBeforeConfigLoad: true}
 	dest := filepath.Join(root, result.ArchivePath)
 	if online != nil {
 		if err := checkRecord(id, *online); err != nil {
 			return Record{}, err
-		}
-		if online.Executor != "python_online" {
-			return Record{}, errors.New("invalid online executor")
 		}
 		result = *online
 		// 执行后的变更只能与旧端最后刷盘的清单比较，禁止重备覆盖原归档。
@@ -384,9 +410,9 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 			}
 			return result, nil
 		}
-		_, watermark, err := checkArchive(ctx, dest, online.ArchiveSHA256, nil)
+		_, watermark, err := checkArchive(ctx, dest, online.ArchiveSHA256, online.Directories, nil)
 		if err == nil && watermark != "" {
-			current, err := scan(ctx, root, nil)
+			current, err := scanSource(ctx, root, nil, make(sourceSnapshot), online.Directories)
 			if err != nil {
 				return Record{}, err
 			}
@@ -399,7 +425,7 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 		}
 		result.VerifiedAtStop = "rebacked_up"
 	}
-	if err := checkBackupSpace(ctx, root); err != nil {
+	if err := checkBackupSpace(ctx, root, roots); err != nil {
 		return Record{}, err
 	}
 	tmp, err := os.CreateTemp(dir, ".operation-*.zip")
@@ -412,7 +438,7 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	z.RegisterCompressor(zip.Deflate, func(w io.Writer) (io.WriteCloser, error) { return flate.NewWriter(w, flate.BestSpeed) })
 	cutoff := time.Now().Add(-2 * time.Second)
 	snapshot := make(sourceSnapshot)
-	captured, err := scanSource(ctx, root, z, snapshot)
+	captured, err := scanSource(ctx, root, z, snapshot, roots)
 	if err == nil {
 		err = z.SetComment(captured)
 	}
@@ -420,7 +446,7 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	if err != nil {
 		return Record{}, err
 	}
-	if err := snapshot.recheck(ctx, root, cutoff); err != nil {
+	if err := snapshot.recheck(ctx, root, cutoff, roots); err != nil {
 		return Record{}, err
 	}
 	// 发布前仍检查目录、重名和数据库伴随文件。换入前 VerifyAtStop 复核原字节的 SHA-256。
@@ -428,7 +454,7 @@ func Backup(ctx context.Context, root, id string, online *Record) (Record, error
 	if err != nil {
 		return Record{}, err
 	}
-	if err = errors.Join(validateEntries(&archive.Reader), archive.Close()); err != nil {
+	if err = errors.Join(validateEntries(&archive.Reader, roots), archive.Close()); err != nil {
 		return Record{}, err
 	}
 	result.ArchiveSHA256 = fmt.Sprintf("sha256:%x", archiveHash.Sum(nil))

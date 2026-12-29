@@ -17,7 +17,7 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 )
 
-// 插件发现和配置加载也可能早于迁移写盘。停稳后以同批三目录的实际水位为准。
+// 插件发现和配置加载也可能早于迁移写盘。停稳后以同批备份目录的实际水位为准。
 func retainCurrent(ctx context.Context, l *config.Layout, root string, m manifest, a filesystem.Auditor, result map[string]any) (map[string]any, error) {
 	id := m.OperationID
 	result["recoveryResult"] = "retained_current"

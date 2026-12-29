@@ -158,6 +158,7 @@ type Capability string
 
 // 协议 v1 的能力标识全集，逐项含义见 doc/架构设计.md「能力标识全集」。
 const (
+	CapabilityTwoDirBackup       Capability = "operation.two_dir_backup.v1"
 	CapabilityPruneBackups       Capability = "operation.rotation.v1"
 	CapabilityOperationLifecycle Capability = "operation.lifecycle.v1"
 	CapabilityOperationHandoff   Capability = "operation.handoff.v1"
@@ -187,6 +188,7 @@ var knownCapabilities = []Capability{
 	CapabilityStartupResources,
 	CapabilityCandidateSolveV1,
 	CapabilityOperationHandoff,
+	CapabilityTwoDirBackup,
 	CapabilityPruneBackups,
 	CapabilityOperationLifecycle,
 }
