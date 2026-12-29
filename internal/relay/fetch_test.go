@@ -2,10 +2,14 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
@@ -349,6 +353,58 @@ func relayPackageHistory(t *testing.T) *mirror.PackageHistory {
 	return &mirror.PackageHistory{Layout: layout, Policy: policy}
 }
 
+// burstClient 收到首段后一直不返回下一字节，直到中继主动取消。
+type burstClient struct{ size int }
+
+type silentTail struct{ ctx context.Context }
+
+func (s silentTail) Read([]byte) (int, error) {
+	<-s.ctx.Done()
+	return 0, s.ctx.Err()
+}
+
+func (c burstClient) Do(req *http.Request) (*http.Response, error) {
+	body := io.MultiReader(bytes.NewReader(make([]byte, c.size)), silentTail{ctx: req.Context()})
+	return &http.Response{StatusCode: http.StatusOK, Request: req, ContentLength: 2 << 20, Body: io.NopCloser(body)}, nil
+}
+
+func TestFetch_SlowPackageIdleTail(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		size     int
+		backup   bool
+		want     Outcome
+		deadline time.Duration
+		slow     bool
+	}{
+		{"enough bytes", 512 << 10, true, OutcomeSlowSource, 3 * time.Second, true},
+		{"strict rate boundary", 768 << 10, true, OutcomeSlowSource, 3*time.Second + time.Nanosecond, true},
+		{"insufficient bytes", (512 << 10) - 1, true, OutcomeReadTimeout, 15 * time.Second, false},
+		{"last source", 512 << 10, false, OutcomeReadTimeout, 15 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			part := filepath.Join(t.TempDir(), "artifact.part")
+			synctest.Test(t, func(t *testing.T) {
+				e := &engine{
+					cfg:    Config{ConnectTimeout: time.Second, StallTimeout: 15 * time.Second, MaxUnregisteredBytes: 2 << 20},
+					client: burstClient{size: tc.size}, timers: newRuntimeTimer, clock: time.Now,
+					tracker: newTracker(time.Now, nil, nil),
+				}
+				spec := fileSpec{key: fileKey{route: RoutePackages, path: wheelPath}, size: 2 << 20}
+				start := time.Now()
+				slow := false
+				n, got := e.singleStream(t.Context(), spec, Upstream{Base: "https://mirror.invalid/"}, part, map[string]int64{}, func() bool {
+					slow = true
+					return tc.backup
+				})
+				if elapsed := time.Since(start); got != tc.want || elapsed != tc.deadline || n != int64(tc.size) || slow != tc.slow {
+					t.Fatalf("received=%d outcome=%q at %s slow=%t, want %d %q at %s slow=%t", n, got, elapsed, slow, tc.size, tc.want, tc.deadline, tc.slow)
+				}
+			})
+		})
+	}
+}
+
 func TestFetch_SlowPackageStream(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -391,6 +447,60 @@ func TestFetch_SlowPackageStream(t *testing.T) {
 			}
 			if s := f.server.Summary(); s.Files != 1 || s.BySource[want] != int64(len(data)) || len(s.Failures) != 0 {
 				t.Fatalf("summary %+v, want one successful file from %s", s, want)
+			}
+		})
+	}
+}
+
+// 已经收到完整内容时应先校验。若在中途切源而其他站点都缺件，低速源仍能兜底。
+func TestFetch_SlowPackageStillAvailable(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		size                       int
+		registered                 bool
+		wantSlowGET, wantBackupGET int
+	}{
+		{"complete locked", 512 << 10, true, 1, 0},
+		{"complete dynamic", 512 << 10, false, 1, 0},
+		{"incomplete with missing backup", 900 << 10, true, 2, 1},
+		{"dynamic with missing backup", 900 << 10, false, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := testContent(tc.size, 77)
+			slow, missing := newFakeMirror(t, false), newFakeMirror(t, false)
+			slow.put(wheelPath, data)
+			cfg := packagesConfig(nil, slow, missing)
+			cfg.Upstreams[RoutePackages][0].Key = "pypi"
+			cfg.Upstreams[RoutePackages][1].Key = "aliyun"
+			if tc.registered {
+				cfg.Items = []Item{itemFor(wheelPath[len("packages/"):], data)}
+			}
+			cfg.PackageHistory = relayPackageHistory(t)
+			cfg.PackageHistory.Remember(t.Context(), "ustc", "")
+			f := startFixture(t, fixtureOptions{cfg: cfg}, slow, missing)
+			f.clock.setStep(time.Second)
+			resp, got := f.get(t, relayPath(wheelPath))
+			if resp.StatusCode != http.StatusOK || !bytes.Equal(got, data) {
+				t.Fatalf("status=%d, received=%d, want valid %d-byte artifact", resp.StatusCode, len(got), len(data))
+			}
+			for upstream, want := range map[*fakeMirror]int{slow: tc.wantSlowGET, missing: tc.wantBackupGET} {
+				n := 0
+				for _, req := range upstream.recorded() {
+					if req.method == http.MethodGet {
+						n++
+					}
+				}
+				if n != want {
+					t.Fatalf("GET count = %d, want %d, requests=%+v", n, want, upstream.recorded())
+				}
+			}
+			state := cfg.PackageHistory.Snapshot(t.Context())
+			if state.LastSuccessfulSource != "ustc" || state.Sources["pypi"].LastFailureKind != "slow" {
+				t.Fatalf("slow source must cool without becoming preferred: %+v", state)
+			}
+			s := f.server.Summary()
+			if s.Files != 1 || s.BySource["pypi"] != int64(len(data)) || len(s.Failures) != 0 {
+				t.Fatalf("incorrect retry accounting: %+v", s)
 			}
 		})
 	}

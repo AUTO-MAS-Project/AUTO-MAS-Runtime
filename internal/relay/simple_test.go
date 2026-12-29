@@ -144,6 +144,7 @@ func TestSimple_HealthAndFirstByteBudget(t *testing.T) {
 	}{
 		{"headers", mirrorBehavior{gate: make(chan struct{})}, 1, "timeout"},
 		{"first byte", mirrorBehavior{hang: true}, 2, "timeout"},
+		{"request timeout", mirrorBehavior{status: 408}, 0, "timeout"},
 		{"rate limited", mirrorBehavior{status: 429}, 0, "http_429"},
 		{"unavailable", mirrorBehavior{status: 503}, 0, "http_5xx"},
 		{"missing", mirrorBehavior{status: 404}, 0, ""},
@@ -202,7 +203,7 @@ func TestSimple_ArtifactRefreshPreservesIndexQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(h.Plans(t.Context(), base), nil)}
+	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(h.Plans(t.Context(), base))}
 	before := e.packageQueue(t.Context(), RouteSimple)
 	fast, ok := catalog.Source(mirror.KindPackageIndex, "tencent")
 	if !ok {
@@ -236,7 +237,7 @@ func TestSimple_OfficialReturnsAfterCooldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 启动时官方在冷却组。常驻中继不能等下次重启才恢复撤包核验优先级。
-	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(h.Plans(t.Context(), base), nil)}
+	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(h.Plans(t.Context(), base))}
 	if got := e.packageQueue(t.Context(), RouteSimple); got[0].Key == "pypi" {
 		t.Fatalf("cooled source first: %+v", got)
 	}

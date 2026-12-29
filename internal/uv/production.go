@@ -17,7 +17,7 @@ type ProductionEnvironment struct {
 	// plan 给出全部网络源的尝试顺序；nil 表示各服务各自按目录顺序。
 	plan mirror.PlanFunc
 	// intel 为测速器（登记探针目标、读取实测结果）；nil 表示不登记。
-	intel sourceIntel
+	intel *mirror.Ranker
 	// relay 为回环中继工厂；生产默认启用，nil 表示不经中继（测试用）。
 	relay RelayFactory
 }
@@ -27,12 +27,12 @@ type ProductionOption func(*productionOptions) error
 
 type productionOptions struct {
 	plan     mirror.PlanFunc
-	intel    sourceIntel
+	intel    *mirror.Ranker
 	relay    RelayFactory
 	relaySet bool
 }
 
-// WithProductionRanker 注入测速器：既提供实测顺序，也接收 python / package-index 的探针目标登记。
+// WithProductionRanker 注入测速器：提供实测顺序、Python 探针目标登记及按锁选择的制品探测。
 func WithProductionRanker(ranker *mirror.Ranker) ProductionOption {
 	return func(options *productionOptions) error {
 		if options == nil || ranker == nil {

@@ -38,11 +38,16 @@ func ProductionRelayFactory() RelayFactory {
 	}
 }
 
-// sourceIntel 是各服务从测速器读取的最小能力：登记探针目标、读取实测结果（Accept-Ranges 等）。
-// 生产实现是 *mirror.Ranker；不注入时探针目标无处登记，中继上游的 Range 能力由中继自行探知。
+// sourceIntel 是 Python 分发阶段登记目标和读取结果的接口。
 type sourceIntel interface {
 	SetTarget(kind mirror.Kind, target mirror.ProbeTarget)
 	Results(kind mirror.Kind) []mirror.ProbeResult
+}
+
+// packageIntel 把本次锁的目标、策略与测量关联起来，避免读取其他调用的最近结果。
+type packageIntel interface {
+	ProbePackages(ctx context.Context, history mirror.PackageHistory, path string) (mirror.PackagePlans, error)
+	CachedPackages(ctx context.Context, history mirror.PackageHistory) (mirror.PackagePlans, error)
 }
 
 // WithDependenciesRelay 启用经回环中继的依赖同步（增补 2 C17）；nil 工厂视为参数错误。
@@ -56,8 +61,8 @@ func WithDependenciesRelay(factory RelayFactory) DependenciesOption {
 	}
 }
 
-// WithDependenciesIntel 注入测速器，用于登记包索引探针目标并把 Accept-Ranges 能力交给中继。
-func WithDependenciesIntel(intel sourceIntel) DependenciesOption {
+// WithDependenciesIntel 注入按锁探测制品并返回两种顺序和 Range 能力的测速器。
+func WithDependenciesIntel(intel packageIntel) DependenciesOption {
 	return func(options *dependenciesOptions) error {
 		if options == nil || intel == nil {
 			return errors.New("dependencies source intel is invalid")
@@ -88,17 +93,12 @@ func (s *DependenciesService) syncWithRelay(
 		}
 		relayLogf(request.RelayLog, "warning", "relay lock planning unavailable; uv retains frozen verification", map[string]any{"failureKind": "lock_plan_invalid"})
 	}
-	if planErr == nil && s.intel != nil && plan.Largest.Path != "" {
-		s.intel.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget(plan.Largest.Path))
-	}
-	sourcePlan, err := s.buildPackageIndexPlan(ctx, request.MirrorPolicy)
+	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
+	plans, err := s.relayPlans(ctx, history, plan.Largest.Path)
 	if err != nil {
 		return DependenciesResult{}, true, err
 	}
-	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
-	probes := s.results(mirror.KindPackageIndex)
-	history.RecordProbe(ctx, probes)
-	upstreams := relay.PackageUpstreams(history.Plans(ctx, sourcePlan), probes)
+	upstreams := relay.PackageUpstreams(plans)
 	if len(upstreams[relay.RoutePackages]) == 0 {
 		return DependenciesResult{}, false, nil
 	}
@@ -222,12 +222,25 @@ func relayLogf(log func(level, message string, fields map[string]any), level, me
 	log(level, message, fields)
 }
 
-// results 返回测速器记录的探测结果；没有测速器时为 nil。
-func (s *DependenciesService) results(kind mirror.Kind) []mirror.ProbeResult {
-	if s.intel == nil {
-		return nil
+func (s *DependenciesService) relayPlans(ctx context.Context, history mirror.PackageHistory, path string) (mirror.PackagePlans, error) {
+	if s.intel != nil {
+		var plans mirror.PackagePlans
+		var err error
+		if path == "" {
+			plans, err = s.intel.CachedPackages(ctx, history)
+		} else {
+			plans, err = s.intel.ProbePackages(ctx, history, path)
+		}
+		if errors.Is(err, mirror.ErrPolicyRejected) {
+			return mirror.PackagePlans{}, invalidPackageIndexPolicy(err)
+		}
+		return plans, err
 	}
-	return s.intel.Results(kind)
+	plan, err := s.buildPackageIndexPlan(ctx, history.Policy)
+	if err != nil {
+		return mirror.PackagePlans{}, err
+	}
+	return history.Plans(ctx, plan), nil
 }
 
 // dominantSource 返回贡献字节最多的源 key；没有字节记录时返回 relay。

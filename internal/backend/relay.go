@@ -100,7 +100,7 @@ func (s *ManagedSupervisor) startSupervisedRelay(
 	if s.deps.Relay == nil || s.deps.MirrorPolicy.Offline() {
 		return nil, infrastructure, nil
 	}
-	upstreams := relay.PackageUpstreams(plans.packages, nil)
+	upstreams := relay.PackageUpstreams(plans.packages)
 	for _, source := range plans.python.Sources() {
 		upstreams[relay.RoutePython] = append(upstreams[relay.RoutePython], relay.Upstream{Key: source.Key(), Base: source.BaseURL() + "/"})
 	}
@@ -134,7 +134,7 @@ func (s *ManagedSupervisor) startSupervisedRelay(
 				diagnostics.record(probeCtx, "package artifact probe failed, keeping initial order")
 				return
 			}
-			updates := relay.PackageUpstreams(ranked, ranker.Results(mirror.KindPackageIndex))
+			updates := relay.PackageUpstreams(ranked)
 			if err := session.SetUpstreams(relay.RoutePackages, updates[relay.RoutePackages]); err != nil {
 				diagnostics.record(probeCtx, "package upstream refresh failed, keeping initial order")
 			}

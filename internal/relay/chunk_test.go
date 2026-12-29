@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,32 @@ func rangeStart(t *testing.T, spec string) int64 {
 		t.Fatalf("parse range %q: %v", spec, err)
 	}
 	return start
+}
+
+// 快源失败后，上一轮被降速的源可以接手。此时真正的错误必须结束它的尝试，
+// 否则分片调度会不断派回同一段，永远不能退到整件或结束。
+func TestChunkPlan_DemotedRetryFailureTerminates(t *testing.T) {
+	slow := newFakeMirror(t, true)
+	slow.put(bigWheel, testContent(1024, 1))
+	slow.behave(bigWheel, mirrorBehavior{status: http.StatusServiceUnavailable})
+	cfg := chunkedConfig(nil, slow)
+	f := startFixture(t, fixtureOptions{cfg: cfg}, slow)
+	e := f.server.fetcher.(*engine)
+	upstream := cfg.Upstreams[RoutePackages][0]
+	plan := newChunkPlan(f.clock.now)
+	plan.slow[upstream.Key] = true
+	plan.push(chunk{start: 0, end: 1023})
+	file, err := os.CreateTemp(t.TempDir(), "wheel-*.part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	spec := fileSpec{key: fileKey{route: RoutePackages, path: bigWheel[len("packages/"):]}}
+	e.chunkWorker(t.Context(), spec, upstream, file, plan)
+	next := e.rangeSources(t.Context(), RoutePackages, plan)
+	if len(next) != 0 || plan.remaining() != 1 || len(plan.attempts) != 1 || plan.attempts[0].HTTPStatus != http.StatusServiceUnavailable {
+		t.Fatalf("retried slow source still eligible or missing failure: next=%+v pending=%d attempts=%+v", next, plan.remaining(), plan.attempts)
+	}
 }
 
 func TestFetch_ChunksAcrossRangeSources(t *testing.T) {
@@ -131,6 +158,28 @@ func TestFetch_ChunkChecksumRetriesIndividually(t *testing.T) {
 	}
 	if summary := f.server.Summary(); summary.BySource["pypi"] != 0 || summary.BySource["aliyun"] != 2*int64(len(content)) {
 		t.Fatalf("credited invalid bytes: %+v", summary)
+	}
+}
+
+func TestFetch_PackageRangeIgnoredFallsBackToWhole(t *testing.T) {
+	content := testContent(128<<10, 7)
+	a, b := newFakeMirror(t, false), newFakeMirror(t, false)
+	a.put(bigWheel, content)
+	b.put(bigWheel, content)
+	cfg := chunkedConfig([]Item{itemFor(bigWheel[len("packages/"):], content)}, a, b)
+	cfg.PackageHistory = relayPackageHistory(t)
+	// 探测的 wheel 支持 Range，不保证本次请求的资源也会返回 206。
+	for i := range cfg.Upstreams[RoutePackages] {
+		cfg.Upstreams[RoutePackages][i].AcceptRange = true
+	}
+	f := startFixture(t, fixtureOptions{cfg: cfg}, a, b)
+	resp, got := f.get(t, relayPath(bigWheel))
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(got, content) {
+		t.Fatalf("status=%d, bytes=%d, want a verified whole download", resp.StatusCode, len(got))
+	}
+	requests := a.recorded()
+	if len(requests) != 2 || requests[0].rangeSpec == "" || requests[1].rangeSpec != "" || len(b.recorded()) != 1 {
+		t.Fatalf("want a single full retry in artifact order, got %v / %v", requests, b.recorded())
 	}
 }
 

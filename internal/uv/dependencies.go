@@ -79,7 +79,7 @@ type DependenciesService struct {
 	// relay 非 nil 时在线同步先经回环中继（增补 2 C17）；中继起不来退回逐源轮换。
 	relay RelayFactory
 	// intel 为测速器，登记包索引探针目标并提供 Accept-Ranges 能力；可为 nil。
-	intel              sourceIntel
+	intel              packageIntel
 	validateVenvPython func(context.Context, string) error
 }
 

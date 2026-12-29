@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 )
 
 // singleSourcePlan 返回只含指定 key 的 Plan，用来证明消费方拿的是注入顺序而不是目录顺序。
@@ -217,6 +218,45 @@ func TestProductionEnvironment_CandidateOnlyPlansMetadata(t *testing.T) {
 	sources, _, err = service.resolveSources(t.Context(), input, policy, "")
 	if err != nil || len(sources) != 2 || sources[0] != input.Sources[0] || sources[1] != input.Sources[1] {
 		t.Fatalf("explicit order changed: %+v, %v", sources, err)
+	}
+}
+
+func TestCandidateService_ExplicitSourcesRespectMirrorOnly(t *testing.T) {
+	service := &CandidateService{plan: func(context.Context, mirror.Policy, mirror.Kind) (mirror.Plan, error) {
+		t.Fatal("explicit sources must not probe or supplement the input list")
+		return mirror.Plan{}, nil
+	}}
+	input := SolverInput{Sources: []SolverSource{
+		{Key: "pypi", SimpleURL: "https://pypi.org/simple/"},
+		{Key: "a", SimpleURL: "https://a.example/simple"},
+		{Key: "renamed", SimpleURL: "https://PYPI.ORG:443/simple"},
+		{Key: "b", SimpleURL: "https://pypi.org.example/simple"},
+	}}
+	only, err := mirror.NewPolicy(mirror.PolicySpec{MirrorOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := input.Digest()
+	got, _, err := service.resolveSources(t.Context(), input, only, protocol.StageCandidateSolve)
+	if err != nil || len(got) != 2 || got[0] != input.Sources[1] || got[1] != input.Sources[3] || before != input.Digest() {
+		t.Errorf("mirror-only explicit order: got %+v, %v, want a then b with input unchanged", got, err)
+	}
+	var rejected *Error
+	_, _, err = service.resolveSources(t.Context(), SolverInput{Sources: input.Sources[:1]}, only, protocol.StageCandidateSolve)
+	if !errors.As(err, &rejected) || rejected.Code() != protocol.CodeInvalidArgument {
+		t.Errorf("official only: got %v, want INVALID_ARGUMENT", err)
+	}
+	invalid, err := mirror.NewPolicy(mirror.PolicySpec{MirrorOnly: true, Preferred: map[mirror.Kind]string{mirror.KindPackageIndex: "pypi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = service.resolveSources(t.Context(), input, invalid, protocol.StageCandidateSolve)
+	if !errors.As(err, &rejected) || rejected.Code() != protocol.CodeInvalidArgument {
+		t.Errorf("conflicting explicit pin: got %v, want INVALID_ARGUMENT", err)
+	}
+	got, _, err = service.resolveSources(t.Context(), input, mirror.Policy{}, protocol.StageCandidateSolve)
+	if err != nil || len(got) != 4 || got[0] != input.Sources[0] {
+		t.Fatalf("plain explicit sources changed: %+v, %v", got, err)
 	}
 }
 

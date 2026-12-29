@@ -13,17 +13,22 @@ const packageProbeTTL = 15 * time.Minute
 type PackagePlans struct {
 	Metadata       Plan
 	Artifacts      Plan
+	Probes         []ProbeResult // 与本轮顺序配对的制品探测结果，仅供中继读取 Range 能力。
 	State          map[string]PackageSourceState
 	HasRecentProbe bool
 }
 
 // Plans 对策略已允许的包源分别排序，绝不从缓存补入被排除的源。
 func (h PackageHistory) Plans(ctx context.Context, base Plan) PackagePlans {
-	plans := PackagePlans{Metadata: base, Artifacts: base, State: make(map[string]PackageSourceState)}
 	if base.kind != KindPackageIndex || base.offline {
-		return plans
+		return PackagePlans{Metadata: base, Artifacts: base, State: make(map[string]PackageSourceState)}
 	}
-	snapshot := h.Snapshot(ctx)
+	return h.packagePlans(base, base, h.Snapshot(ctx))
+}
+
+// 索引从策略目录起排，制品从本轮测速顺序起排。两者的有效期和稳定排序基准不同。
+func (h PackageHistory) packagePlans(base, artifacts Plan, snapshot PackageSnapshot) PackagePlans {
+	plans := PackagePlans{State: make(map[string]PackageSourceState)}
 	now := h.now()
 	pin, _ := h.Policy.Preferred(KindPackageIndex)
 	for _, src := range base.sources {
@@ -34,13 +39,13 @@ func (h PackageHistory) Plans(ctx context.Context, base Plan) PackagePlans {
 			}
 		}
 	}
-	order := func(metadata bool) Plan {
-		sources := base.Sources()
+	order := func(input Plan, metadata bool) Plan {
+		sources := input.Sources()
 		slices.SortStableFunc(sources, packageComparator(snapshot, now, pin, metadata))
 		return newPlan(base.kind, sources)
 	}
-	plans.Metadata = order(true)
-	plans.Artifacts = order(false)
+	plans.Metadata = order(base, true)
+	plans.Artifacts = order(artifacts, false)
 	return plans
 }
 

@@ -207,7 +207,11 @@ func TestBackendSupervise_AsyncArtifactProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	var target mirror.ProbeTarget
+	only := testMirrorPolicy(t, mirror.PolicySpec{MirrorOnly: true})
 	f.ranker, err = mirror.NewRanker(catalog, mirror.WithRankerProbeFunc(func(ctx context.Context, base mirror.Plan, probe mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		if probe.Path == "other.whl" {
+			return nil, nil
+		}
 		target = probe
 		close(entered)
 		select {
@@ -224,6 +228,13 @@ func TestBackendSupervise_AsyncArtifactProbe(t *testing.T) {
 			results = append(results, mirror.ProbeResult{Source: source, OK: true, BytesPerSecond: rate, AcceptRanges: true})
 		}
 		return results, nil
+	}), mirror.WithRankerRanked(func(_ mirror.Kind, plan mirror.Plan, _ []mirror.ProbeResult) error {
+		// 在监督器更新中继前插入另一轮探测。原顺序和 Range 能力仍应成对交付。
+		if len(plan.Sources()) == 6 {
+			_, err := f.ranker.ProbePackages(t.Context(), mirror.PackageHistory{Policy: only}, "other.whl")
+			return err
+		}
+		return nil
 	}))
 	if err != nil {
 		t.Fatal(err)

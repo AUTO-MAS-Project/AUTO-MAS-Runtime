@@ -4,9 +4,9 @@ import "github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 
 // PackageUpstreams 为临时和常驻中继生成同一对上游。Range 能力只属于制品站点，
 // 索引只用该源自己的制品前缀重写链接。
-func PackageUpstreams(plans mirror.PackagePlans, probes []mirror.ProbeResult) map[Route][]Upstream {
-	ranges := make(map[string]bool, len(probes))
-	for _, probe := range probes {
+func PackageUpstreams(plans mirror.PackagePlans) map[Route][]Upstream {
+	ranges := make(map[string]bool, len(plans.Probes))
+	for _, probe := range plans.Probes {
 		ranges[probe.Source.Key()] = probe.OK && probe.AcceptRanges
 	}
 	upstreams := make(map[Route][]Upstream, 2)

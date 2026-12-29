@@ -363,10 +363,17 @@ func TestCandidateService_SolveSourceBudget(t *testing.T) {
 			if !ok || time.Until(deadline) != 90*time.Second || opts.Environment["UV_HTTP_TIMEOUT"] != "30" {
 				t.Fatalf("deadline=%v, env=%v", deadline, opts.Environment)
 			}
-			if len(caches) == 1 {
+			switch len(caches) {
+			case 1:
 				// 虚拟时间推进到单源上限，父请求继续查询剩余源。
 				<-ctx.Done()
 				return uv.UVResult{ExitCode: -1, Stderr: "partial query"}, ctx.Err()
+			case 2:
+				return uv.UVResult{ExitCode: 2, Stderr: "HTTP status client error (408 Request Timeout)"}, errors.New("timeout")
+			case 3:
+				return uv.UVResult{ExitCode: 2, Stderr: "error sending request: operation timed out"}, errors.New("read")
+			case 4:
+				return uv.UVResult{ExitCode: 2, Stderr: "connection refused"}, errors.New("connect")
 			}
 			return uv.UVResult{ExitCode: 1, Stderr: "No solution found: Because only plugin-a<=1.0 is available and you require plugin-a>=2.0"}, errors.New("missing version")
 		}}
@@ -395,7 +402,14 @@ func TestCandidateService_SolveSourceBudget(t *testing.T) {
 		if first.Source != "pypi" || first.Status != "network_error" || !first.QueryIncomplete || first.DurationMS != 90_000 || first.Stderr != "partial query" {
 			t.Fatalf("timeout evidence=%+v", first)
 		}
-		if state := history.Snapshot(t.Context()); state.Sources["pypi"].LastFailureKind != "timeout" || len(state.Sources) != 1 || state.LastSuccessfulSource != "aliyun" {
+		state := history.Snapshot(t.Context())
+		for i, kind := range []string{"timeout", "timeout", "timeout", "connection", "", ""} {
+			src := ev.SourceAttempts[i]
+			if !src.QueryIncomplete || state.Sources[src.Source].LastFailureKind != kind {
+				t.Errorf("attempt %d: %+v, health=%+v, want incomplete and cooldown %q", i, src, state.Sources[src.Source], kind)
+			}
+		}
+		if ev.SourceAttempts[1].HTTPStatus != 408 || len(state.Sources) != 4 || state.LastSuccessfulSource != "aliyun" {
 			t.Fatalf("unexpected state=%+v", state)
 		}
 	})

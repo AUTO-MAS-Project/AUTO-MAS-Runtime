@@ -359,6 +359,15 @@ func (e *engine) tryChunked(ctx context.Context, spec fileSpec, part string, pla
 		}
 		sources = e.rangeSources(ctx, spec.key.route, plan)
 	}
+	// 探针测的是另一个制品。当前请求被当作整件返回或不接受该范围时，
+	// 停止给它分片，仍允许在整件回退中验证一次。真实传输故障继续跳过。
+	if spec.key.route == RoutePackages {
+		for _, attempt := range plan.attempts {
+			if attempt.Outcome == OutcomeHTTPStatus && (attempt.HTTPStatus == http.StatusOK || attempt.HTTPStatus == http.StatusRequestedRangeNotSatisfiable) {
+				delete(plan.failed, attempt.Source)
+			}
+		}
+	}
 	// 所有 worker 退出后再落盘，不在分片调度锁内做文件 I/O。
 	if h := e.cfg.PackageHistory; h != nil && spec.key.route == RoutePackages {
 		for key := range plan.slow {
@@ -448,7 +457,9 @@ func (e *engine) chunkWorker(
 			}
 			continue
 		}
-		if plan.isSlow(upstream.Key) && ctx.Err() == nil {
+		// slow 跨轮次保留。曾被降级的源可能在其余源耗尽后重新接手，
+		// 只有本片确实因降级被取消，才可把错误当成调度交接。
+		if chunkCtx.Err() != nil && ctx.Err() == nil && plan.isSlow(upstream.Key) {
 			// 被判慢：已写下的字节有效并计入贡献，剩余范围与注销在同一把锁内生效；本 worker 退出，不算失败。
 			plan.credit(upstream.Key, received)
 			var remaining *chunk
@@ -497,10 +508,10 @@ func (e *engine) fetchChunk(
 		return 0, OutcomeNetwork
 	}
 	writer := io.NewOffsetWriter(file, piece.start)
-	received, outcome := e.readBody(ctx, handle, writer, piece.length(), func(count int64) Outcome {
+	received, outcome := e.readBody(ctx, handle, writer, piece.length(), func(count int64) (Outcome, time.Duration) {
 		e.tracker.add(spec.key, spec.name, upstream.Key, count)
 		plan.progress(upstream.Key, count)
-		return ""
+		return "", 0
 	}, diagnostics...)
 	if outcome != "" {
 		return received, outcome

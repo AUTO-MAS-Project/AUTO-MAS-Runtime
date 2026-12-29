@@ -1,6 +1,7 @@
 package mirror
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -40,6 +41,7 @@ func TestPackageHistory_Snapshot(t *testing.T) {
 		{"v1", `{"lastSuccessfulSource":"aliyun"}`, "aliyun"},
 		{"v2", `{"schemaVersion":2,"lastSuccessfulSource":"ustc","sources":{}}`, "ustc"},
 		{"unknown", `{"lastSuccessfulSource":"https://private.example/simple"}`, ""},
+		{"invalid unknown entry", `{"schemaVersion":2,"lastSuccessfulSource":"ustc","sources":{"unknown":{"probedAt":"not a time"}}}`, "ustc"},
 		{"future", `{"schemaVersion":3,"lastSuccessfulSource":"pypi"}`, ""},
 		{"corrupt", `{"lastSuccessfulSource":"pypi"`, ""},
 		{"within limit", `{"lastSuccessfulSource":"pypi"}` + strings.Repeat(" ", 2048), "pypi"},
@@ -54,8 +56,24 @@ func TestPackageHistory_Snapshot(t *testing.T) {
 	}
 }
 
+func TestPackageHistory_UnknownSchemaIsReadOnly(t *testing.T) {
+	h := testPackageHistory(t)
+	for _, newer := range []string{
+		`{"schemaVersion":3,"lastSuccessfulSource":"ustc"}`,
+		`{"schemaVersion":3,"sources":["aliyun"]}`,
+	} {
+		writePackageHistory(t, h, newer)
+		h.Remember(t.Context(), "pypi", "")
+		h.RecordFailure(t.Context(), "tencent", "", "slow")
+		if raw, err := os.ReadFile(h.Layout.PyPISourceFile()); err != nil || string(raw) != newer {
+			t.Fatalf("older reader replaced unsupported state: %s, %v", raw, err)
+		}
+	}
+}
+
 func TestPackageHistory_WriteRetainsOnlySafeHealth(t *testing.T) {
 	h := testPackageHistory(t)
+	h.Clock = func() time.Time { return time.Date(2026, 12, 29, 6, 1, 0, 0, time.UTC) }
 	writePackageHistory(t, h, `{"schemaVersion":2,"lastSuccessfulSource":"pypi","sources":{
 		"aliyun":{"ttfbMs":85,"bytesPerSecond":2500000,"probedAt":"2026-12-29T06:00:00Z","url":"https://private.example"},
 		"https://private.example":{"bytesPerSecond":1500},
@@ -175,6 +193,28 @@ func TestPackageHistory_SlowDoesNotBecomePreferred(t *testing.T) {
 	}
 }
 
+func TestPackageHistory_FutureDatesCannotPinSources(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+	h.Clock = func() time.Time { return now }
+	writePackageHistory(t, h, `{"schemaVersion":2,"sources":{
+		"pypi":{"probedAt":"2099-01-01T00:00:00Z","bytesPerSecond":1,"cooldownUntil":"2099-01-01T00:05:00Z","lastFailureKind":"slow"},
+		"aliyun":{"cooldownUntil":"2099-01-01T00:02:00Z","lastFailureKind":"timeout"},
+		"ustc":{"cooldownUntil":"2026-12-29T06:02:00Z"},
+		"tencent":{"cooldownUntil":"2099-01-01T00:02:00Z"}
+	}}`)
+	catalog := mustDefaultCatalog(t)
+	pypi, _ := catalog.Source(KindPackageIndex, "pypi")
+	h.RecordProbe(t.Context(), []ProbeResult{{Source: pypi, OK: true, BytesPerSecond: 1234567}})
+	got := h.Snapshot(t.Context())
+	if src := got.Sources["pypi"]; !src.ProbedAt.Equal(now) || src.BytesPerSecond != 1234567 || !src.CooldownUntil.IsZero() || !got.Sources["aliyun"].CooldownUntil.IsZero() {
+		t.Fatalf("impossible cache times blocked fresh probe or disabled sources: %+v", got)
+	}
+	if !got.Sources["ustc"].CooldownUntil.Equal(now.Add(2*time.Minute)) || !got.Sources["tencent"].CooldownUntil.IsZero() {
+		t.Fatalf("cooldown without an optional reason must still be bounded: %+v", got)
+	}
+}
+
 func TestPackageHistory_Cooldown(t *testing.T) {
 	h := testPackageHistory(t)
 	now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
@@ -280,6 +320,43 @@ func TestPackageHistory_OfflineDoesNotTouchState(t *testing.T) {
 	}
 	if _, err := os.Stat(h.Layout.StateDir()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("offline created state directory: %v", err)
+	}
+}
+
+func TestPackageHistory_ProbeDuringLockContention(t *testing.T) {
+	h := testPackageHistory(t)
+	writePackageHistory(t, h, `{"lastSuccessfulSource":"ustc"}`)
+	lock, err := filesystem.TryLockFile(h.Layout.PyPISourceLockFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	r, err := NewRanker(mustDefaultCatalog(t), WithRankerProbeFunc(func(_ context.Context, plan Plan, _ ProbeTarget, _ func(ProbeResult)) ([]ProbeResult, error) {
+		var results []ProbeResult
+		for _, src := range plan.Sources() {
+			speed, delay := int64(500000), 500*time.Millisecond
+			switch src.Key() {
+			case "tencent":
+				speed = 9000000
+			case "aliyun":
+				delay = time.Millisecond
+			}
+			results = append(results, ProbeResult{Source: src, OK: true, BytesPerSecond: speed, TTFB: delay})
+		}
+		return results, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, err := r.ProbePackages(t.Context(), h, "test.whl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plans.Metadata.Sources()[1].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" || plans.State["tencent"].BytesPerSecond != 9000000 {
+		t.Fatalf("lock contention leaked throughput order into metadata or lost live results: %s / %s, state=%+v", planKeys(plans.Metadata), planKeys(plans.Artifacts), plans.State)
+	}
+	if raw, err := os.ReadFile(h.Layout.PyPISourceFile()); err != nil || string(raw) != `{"lastSuccessfulSource":"ustc"}` {
+		t.Fatalf("changed locked cache: %s, %v", raw, err)
 	}
 }
 

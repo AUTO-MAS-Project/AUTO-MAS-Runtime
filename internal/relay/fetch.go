@@ -358,12 +358,23 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 		}
 		plan.attempts = append(plan.attempts, attempt)
 	}
-	var queue []Upstream
+	var queue, deferredSlow []Upstream
 	if ordered {
 		queue = e.packageQueue(ctx, spec.key.route)
 	}
+	retryingSlow := false
 	for ctx.Err() == nil {
 		upstream, ok := e.nextUpstream(spec.key.route, queue, plan.failed, "")
+		if !ok && len(deferredSlow) != 0 {
+			// 备选可能缺件或在切换时被并发剔除。低速源尚未真正失败，按原顺序
+			// 各给一次整件兜底机会，不再因速度中断，也不放回已校验失败的源。
+			queue, deferredSlow = deferredSlow, nil
+			retryingSlow = true
+			for _, slow := range queue {
+				delete(plan.failed, slow.Key)
+			}
+			continue
+		}
 		if !ok {
 			break
 		}
@@ -373,6 +384,9 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 		slow := false
 		onSlow := func() bool {
 			slow = true
+			if retryingSlow {
+				return false
+			}
 			// 判断时再查剔除表，不能把别的下载刚淘汰的源算作备选。
 			_, available := e.nextUpstream(spec.key.route, queue, plan.failed, upstream.Key)
 			return available
@@ -387,6 +401,9 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 			}
 		}
 		received, outcome := e.singleStream(ctx, trial, upstream, part, contributions, onSlow, &attempt)
+		if outcome == OutcomeSlowSource {
+			deferredSlow = append(deferredSlow, upstream)
+		}
 		if slow && ordered {
 			e.cfg.PackageHistory.RecordFailure(ctx, upstream.Key, "", "slow")
 		}
@@ -396,7 +413,7 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 				e.tracker.addTotal(received)
 			}
 			if path, ok := e.publish(trial, part, target, contributions, &attempt); ok {
-				if ordered && !slow {
+				if ordered && !slow && !retryingSlow {
 					e.cfg.PackageHistory.Remember(ctx, upstream.Key, "")
 				}
 				return path, nil
@@ -497,22 +514,33 @@ func (e *engine) singleStream(
 	if spec.digest == nil && (limit == 0 || limit > e.cfg.MaxUnregisteredBytes) {
 		limit = e.cfg.MaxUnregisteredBytes
 	}
+	// 低速恰好在最后一块触发时，保留已收齐的内容做长度与摘要校验。
+	length := expected
+	if length == 0 {
+		length = response.ContentLength
+	}
 	// 从响应体开始计时，HEAD 和连接建立耗时由各自的超时处理。
 	started := e.now()
 	var transferred int64
-	received, outcome := e.readBody(ctx, handle, io.MultiWriter(out, hasher), limit, func(count int64) Outcome {
+	received, outcome := e.readBody(ctx, handle, io.MultiWriter(out, hasher), limit, func(count int64) (Outcome, time.Duration) {
 		e.tracker.add(spec.key, spec.name, upstream.Key, count)
 		transferred += count
-		if spec.key.route == RoutePackages && onSlow != nil && transferred >= minSlowBytes {
-			if elapsed := e.now().Sub(started); elapsed >= minSlowDuration && float64(transferred) < minPackageRate*elapsed.Seconds() {
-				if onSlow() {
-					return OutcomeSlowSource
-				}
-				// 最后一源可继续到正常校验和交付，不重复打断弱网下载。
-				onSlow = nil
-			}
+		if spec.key.route != RoutePackages || onSlow == nil || transferred < minSlowBytes {
+			return "", 0
 		}
-		return ""
+		complete := length > 0 && transferred >= length
+		wait := slowCheckAfter(transferred, e.now().Sub(started))
+		if wait <= 0 {
+			if onSlow() && !complete {
+				return OutcomeSlowSource, 0
+			}
+			// 已收齐或已无备选，继续到正常校验和交付。
+			onSlow = nil
+		}
+		if complete {
+			return "", 0
+		}
+		return "", wait
 	}, diagnostics...)
 	if closeErr := out.Close(); closeErr != nil && outcome == "" {
 		diagnoseAttempt(diagnostics, "filesystem_close", "close", 0, closeErr)
@@ -531,6 +559,14 @@ func (e *engine) singleStream(
 	}
 	contributions[upstream.Key] += received
 	return received, ""
+}
+
+// slowCheckAfter 返回没有新数据时首次满足低速条件的剩余时间。
+// 均速恰好等于阈值仍正常，按整秒和余数分开换算以免大文件乘法溢出。
+func slowCheckAfter(received int64, elapsed time.Duration) time.Duration {
+	at := time.Duration(received/minPackageRate)*time.Second +
+		time.Duration(received%minPackageRate)*time.Second/minPackageRate + time.Nanosecond
+	return max(minSlowDuration, at) - elapsed
 }
 
 // upstreamHandle 持有一个已返回响应头的上游响应及其取消函数。
@@ -677,12 +713,13 @@ func pumpBody(ctx context.Context, body io.Reader, chunks chan<- bodyChunk, done
 }
 
 // readBody 把响应体写入 writer，读空闲超过 StallTimeout 判失速，expected 大于零时超量即失败。
+// onProgress 可返回提前复查的间隔，届时以 0 字节回调，不重置读空闲预算。
 func (e *engine) readBody(
 	ctx context.Context,
 	handle *upstreamHandle,
 	writer io.Writer,
 	expected int64,
-	onBytes func(count int64) Outcome,
+	onProgress func(count int64) (Outcome, time.Duration),
 	diagnostics ...*AttemptOutcome,
 ) (int64, Outcome) {
 	requestCtx := handle.response.Request.Context()
@@ -694,6 +731,15 @@ func (e *engine) readBody(
 		timeout = min(timeout, simpleFirstByteTimeout)
 	}
 	stallTimer := e.timers(timeout)
+	var idleLeft time.Duration
+	resetTimer := func(idle, checkAfter time.Duration) {
+		wait := idle
+		if checkAfter > 0 && checkAfter < idle {
+			wait = checkAfter
+		}
+		idleLeft = idle - wait
+		stallTimer.Reset(wait)
+	}
 
 	var (
 		received int64
@@ -704,6 +750,7 @@ loop:
 		select {
 		case chunk := <-chunks:
 			stopAndDrainTimer(stallTimer)
+			var checkAfter time.Duration
 			if len(chunk.data) > 0 {
 				count := int64(len(chunk.data))
 				if expected > 0 && received+count > expected {
@@ -721,8 +768,11 @@ loop:
 					break loop
 				}
 				received += count
-				if onBytes != nil {
-					if outcome = onBytes(count); outcome != "" {
+				if onProgress != nil {
+					detected, after := onProgress(count)
+					checkAfter = after
+					if detected != "" && chunk.err == nil {
+						outcome = detected
 						diagnoseAttempt(diagnostics, outcome.String(), "read", 0, nil)
 						break loop
 					}
@@ -739,8 +789,18 @@ loop:
 				outcome = OutcomeCancelled
 				break loop
 			}
-			stallTimer.Reset(e.cfg.StallTimeout)
+			resetTimer(e.cfg.StallTimeout, checkAfter)
 		case <-stallTimer.C():
+			if idleLeft > 0 && ctx.Err() == nil {
+				detected, after := onProgress(0)
+				if detected != "" {
+					outcome = detected
+					diagnoseAttempt(diagnostics, outcome.String(), "read", 0, nil)
+					break loop
+				}
+				resetTimer(idleLeft, after)
+				continue
+			}
 			diagnoseAttempt(diagnostics, "read_timeout", "read", 0, nil)
 			outcome = OutcomeReadTimeout
 			if ctx.Err() != nil {

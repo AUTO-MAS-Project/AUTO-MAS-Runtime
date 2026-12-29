@@ -45,7 +45,7 @@ type dependenciesOptions struct {
 	stagingRemover TreeRemover
 	plan           mirror.PlanFunc
 	relay          RelayFactory
-	intel          sourceIntel
+	intel          packageIntel
 }
 
 // WithDependenciesPlanner 注入包索引源尝试顺序的构造函数（增补 2 C16 的实测排序）；默认按目录顺序。
@@ -202,13 +202,7 @@ func (s *DependenciesService) buildPackageIndexPlan(ctx context.Context, policy 
 		return mirror.Plan{}, err
 	}
 	if errors.Is(err, mirror.ErrPolicyRejected) {
-		return mirror.Plan{}, newError(
-			protocol.CodeInvalidArgument,
-			protocol.StageDependenciesSync,
-			"镜像源选择无效",
-			map[string]any{"sourceKind": mirror.KindPackageIndex.String()},
-			err,
-		)
+		return mirror.Plan{}, invalidPackageIndexPolicy(err)
 	}
 	defaultPolicy, defaultErr := mirror.NewPolicy(mirror.PolicySpec{Preferred: map[mirror.Kind]string{}})
 	if defaultErr != nil {
@@ -219,6 +213,11 @@ func (s *DependenciesService) buildPackageIndexPlan(ctx context.Context, policy 
 		return mirror.Plan{}, fmt.Errorf("build package index mirror plan: %w", errors.Join(err, defaultErr))
 	}
 	return plan, nil
+}
+
+func invalidPackageIndexPolicy(err error) error {
+	return newError(protocol.CodeInvalidArgument, protocol.StageDependenciesSync, "镜像源选择无效",
+		map[string]any{"sourceKind": mirror.KindPackageIndex.String()}, err)
 }
 
 // mirrorSyncState 累积轮换过程中的可变事实，只在 Rotator 的串行回调里被写。

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -108,6 +109,84 @@ func TestRanker_PackageArtifacts(t *testing.T) {
 	wg.Wait()
 	if p.probeCalls() != 1 || p.targets[0] != target || len(r.Results(KindPackageIndex)) != 6 {
 		t.Fatalf("probes=%d targets=%v, want one shared probe", p.probeCalls(), p.targets)
+	}
+}
+
+func TestRanker_PackageConcurrentPolicies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		p := &fakeRankerProber{speeds: map[string]int64{"pypi": 8000000, "tencent": 2000000}}
+		r, err := NewRanker(mustDefaultCatalog(t), WithRankerProbeFunc(func(ctx context.Context, plan Plan, target ProbeTarget, report func(ProbeResult)) ([]ProbeResult, error) {
+			if target.Path == "first.whl" {
+				close(started)
+				<-release
+			}
+			return p.Probe(ctx, plan, target, report)
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := PackageHistory{Policy: rankerTestPolicy(t, PolicySpec{})}
+		only := PackageHistory{Policy: rankerTestPolicy(t, PolicySpec{MirrorOnly: true})}
+		var wg sync.WaitGroup
+		check := func(h PackageHistory, path, want string) {
+			plans, err := r.ProbePackages(t.Context(), h, path)
+			if err != nil || planKeys(plans.Artifacts) != want {
+				t.Errorf("%s got %s, %v, want %s", path, planKeys(plans.Artifacts), err, want)
+			}
+		}
+		wg.Go(func() { check(first, "first.whl", "pypi,tencent,aliyun,tsinghua,ustc,huawei") })
+		<-started
+		wg.Go(func() { check(only, "second.whl", "tencent,aliyun,tsinghua,ustc,huawei") })
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+		if p.probeCalls() != 2 {
+			t.Fatalf("got %d probes, want one per distinct policy", p.probeCalls())
+		}
+	})
+}
+
+func TestRanker_PackageCacheRetainsResults(t *testing.T) {
+	p := &fakeRankerProber{speeds: map[string]int64{"tencent": 2000000, "pypi": 300000}}
+	cache := NewProbeCache(nil, DefaultProbeCacheTTL)
+	for i := range 2 {
+		r, err := NewRanker(mustDefaultCatalog(t), WithRankerCache(cache), withRankerSourceProber(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := testPackageHistory(t)
+		plans, err := r.ProbePackages(t.Context(), h, "shared.whl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		results := r.Results(KindPackageIndex)
+		if len(results) != 6 || !results[0].AcceptRanges || plans.State["tencent"].BytesPerSecond != 2000000 || p.probeCalls() != 1 {
+			t.Fatalf("ranker %d lost cached Range or timing data: %d results, state=%+v, probes=%d", i, len(results), plans.State, p.probeCalls())
+		}
+	}
+}
+
+func TestRanker_PackageCacheKeepsViewsSeparate(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Date(2026, 12, 29, 7, 0, 0, 0, time.UTC)
+	h.Clock = func() time.Time { return now }
+	p := &fakeRankerProber{speeds: map[string]int64{"pypi": 500000, "tencent": 2000000, "aliyun": 1000000}}
+	r, err := NewRanker(mustDefaultCatalog(t), WithRankerCache(NewProbeCache(h.Clock, DefaultProbeCacheTTL)), withRankerSourceProber(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ProbePackages(t.Context(), h, "first.whl"); err != nil {
+		t.Fatal(err)
+	}
+	// 进程内吞吐排序仍有效，索引不应被已过期的健康摘要或制品顺序重排。
+	now = now.Add(16 * time.Minute)
+	plans, err := r.ProbePackages(t.Context(), h, "second.whl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plans.Metadata.Sources()[1].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" || p.probeCalls() != 1 {
+		t.Fatalf("stale metadata inherited artifact order: %s / %s, probes=%d", planKeys(plans.Metadata), planKeys(plans.Artifacts), p.probeCalls())
 	}
 }
 

@@ -211,6 +211,88 @@ func TestDependencies_RelayOrders(t *testing.T) {
 	f.assertRepositoryUntouched(t)
 }
 
+func TestDependencies_RelayWithoutPlannedArtifact(t *testing.T) {
+	f := newRelayFixture(t, &fakeRelayFactory{})
+	now := time.Date(2026, 12, 29, 7, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	probes := 0
+	ranker, err := mirror.NewRanker(f.service.catalog, mirror.WithRankerCache(mirror.NewProbeCache(clock, mirror.DefaultProbeCacheTTL)),
+		mirror.WithRankerProbeFunc(func(_ context.Context, plan mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+			probes++
+			var results []mirror.ProbeResult
+			for _, source := range plan.Sources() {
+				rate := int64(512 << 10)
+				if source.Key() == "tencent" {
+					rate = 4 << 20
+				}
+				results = append(results, mirror.ProbeResult{Source: source, OK: true, BytesPerSecond: rate})
+			}
+			return results, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.plan, f.service.intel = ranker.PlanFunc(), ranker
+	policy, err := mirror.NewPolicy(mirror.PolicySpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := mirror.PackageHistory{Layout: f.layout, Policy: policy, Clock: clock}
+	if _, err := f.service.relayPlans(t.Context(), h, "first.whl"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(16 * time.Minute)
+	plans, err := f.service.relayPlans(t.Context(), h, "")
+	if err != nil || probes != 1 || plans.Metadata.Sources()[1].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" {
+		t.Fatalf("no planned artifact: metadata=%v artifacts=%v probes=%d err=%v", plans.Metadata.Sources(), plans.Artifacts.Sources(), probes, err)
+	}
+	// 进程缓存也到期后，不能用另一个阶段登记的目标触发探测。
+	now = now.Add(15 * time.Minute)
+	ranker.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget("unrelated.whl"))
+	plans, err = f.service.relayPlans(t.Context(), h, "")
+	if err != nil || probes != 1 || plans.Artifacts.Sources()[0].Key() != "pypi" || len(plans.Probes) != 0 {
+		t.Fatalf("stale probe reused: probes=%d cached=%d err=%v", probes, len(plans.Probes), err)
+	}
+}
+
+func TestDependencies_RelayUsesOwnProbeResults(t *testing.T) {
+	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39172"}
+	f := newRelayFixture(t, &fakeRelayFactory{session: session})
+	only, err := mirror.NewPolicy(mirror.PolicySpec{MirrorOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ranker *mirror.Ranker
+	ranker, err = mirror.NewRanker(f.service.catalog, mirror.WithRankerProbeFunc(func(_ context.Context, plan mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		var probes []mirror.ProbeResult
+		for _, source := range plan.Sources() {
+			probes = append(probes, mirror.ProbeResult{Source: source, OK: true, BytesPerSecond: 500000, AcceptRanges: target.Path != "other.whl"})
+		}
+		return probes, nil
+	}), mirror.WithRankerRanked(func(_ mirror.Kind, plan mirror.Plan, _ []mirror.ProbeResult) error {
+		if len(plan.Sources()) == 6 {
+			// 首轮排序已确定、组装中继之前，另一策略完成了不支持 Range 的探测。
+			_, err := ranker.ProbePackages(t.Context(), mirror.PackageHistory{Policy: only}, "other.whl")
+			return err
+		}
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.plan, f.service.intel = ranker.PlanFunc(), ranker
+	if _, err := f.service.Sync(t.Context(), f.request(t, mirror.PolicySpec{})); err != nil {
+		t.Fatal(err)
+	}
+	packages := session.config.Upstreams[relay.RoutePackages]
+	if len(packages) != 6 || !packages[0].AcceptRange || !packages[1].AcceptRange {
+		t.Fatalf("another probe replaced the lock's Range capabilities: %+v", packages)
+	}
+	if got := len(session.config.PackageHistory.Snapshot(t.Context()).Sources); got != 6 {
+		t.Fatalf("cached %d sources for the original probe, want 6", got)
+	}
+}
+
 func TestDependencies_RelayLimitsConcurrentDownloads(t *testing.T) {
 	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39172"}
 	fixture := newRelayFixture(t, &fakeRelayFactory{session: session})
