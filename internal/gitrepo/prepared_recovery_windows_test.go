@@ -5,15 +5,34 @@ package gitrepo
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
+	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	"golang.org/x/sys/windows"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
 )
 
-func TestService_PreparedResReadDeniedPreservesStage(t *testing.T) {
+func TestService_PreparedReadDeniedPreservesStage(t *testing.T) {
+	for _, scenario := range []struct {
+		name string
+		want error
+	}{
+		{name: "HEAD", want: git.ErrRepositoryNotExists},
+		{name: "branch", want: plumbing.ErrReferenceNotFound},
+		{name: "res-tree", want: os.ErrPermission},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			assertPreparedReadDeniedPreservesStage(t, scenario.name, scenario.want)
+		})
+	}
+}
+
+func assertPreparedReadDeniedPreservesStage(t *testing.T, name string, want error) {
+	t.Helper()
 	s, layout, req, calls := stagingFixture(t)
 	if _, err := s.Stage(t.Context(), req); err != nil {
 		t.Fatal(err)
@@ -26,7 +45,15 @@ func TestService_PreparedResReadDeniedPreservesStage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	obj := preparedTreeObjectPath(t, path, true)
+	var obj string
+	switch name {
+	case "HEAD":
+		obj = filepath.Join(path, ".git", "HEAD")
+	case "branch":
+		obj = filepath.Join(path, ".git", "refs", "heads", filepath.FromSlash(req.Target.Branch()))
+	case "res-tree":
+		obj = preparedTreeObjectPath(t, path, true)
+	}
 	original, err := windows.GetNamedSecurityInfo(obj, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +76,9 @@ func TestService_PreparedResReadDeniedPreservesStage(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		if _, err := os.Stat(obj); errors.Is(err, os.ErrNotExist) {
+			return
+		}
 		if err := windows.SetNamedSecurityInfo(obj, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 			t.Error(err)
 		}
@@ -57,9 +87,10 @@ func TestService_PreparedResReadDeniedPreservesStage(t *testing.T) {
 		t.Fatalf("fixture must deny reading its object: %v", err)
 	}
 	_, err = s.readPreparedFetch(t.Context(), tx, req.Target)
-	t.Logf("denied res inspection: %v", err)
-	if !errors.Is(err, os.ErrPermission) {
-		t.Fatalf("read error lost permission cause: %v", err)
+	t.Logf("denied %s inspection: %v", name, err)
+	var unavailable *unavailablePreparedError
+	if !errors.Is(err, want) || errors.As(err, &unavailable) {
+		t.Errorf("permission or ambiguous metadata error eligible for cleanup: %v", err)
 	}
 	for _, tc := range []struct {
 		version string
@@ -72,9 +103,11 @@ func TestService_PreparedResReadDeniedPreservesStage(t *testing.T) {
 		req.Target = componentTarget(t, tc.version)
 		req.UseCurrent = true
 		result, err := s.Sync(t.Context(), req)
-		assertGitrepoCode(t, err, protocol.CodeUpdateStateAmbiguous)
-		if !errors.Is(err, os.ErrPermission) || result.Changed || *calls != 1 {
-			t.Fatalf("unsafe recovery for %s: %+v %v calls=%d", tc.version, result, err, *calls)
+		t.Logf("denied %s on %s: %+v %v", name, tc.version, result, err)
+		if !errors.Is(err, want) || result.Changed || *calls != 1 {
+			t.Errorf("unsafe recovery for %s: %+v %v calls=%d", tc.version, result, err, *calls)
+		} else {
+			assertGitrepoCode(t, err, protocol.CodeUpdateStateAmbiguous)
 		}
 		pending, err := readPreparedRecoveryState(t, layout, state.TransactionUpdate)
 		if err != nil || pending != tx {

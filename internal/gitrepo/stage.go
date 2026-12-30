@@ -7,6 +7,9 @@ import (
 	"strings"
 	"time"
 
+	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/logging"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
@@ -208,6 +211,11 @@ func isUnreadablePrepared(ctx context.Context, err error) bool {
 	if err == nil || isCancellation(ctx, err) || errors.Is(err, os.ErrPermission) ||
 		isAmbiguousFilesystemError(err) || errors.Is(err, errInvalidRepositoryID) ||
 		errors.Is(err, errVersionFileTooLarge) || errors.Is(err, errRepositoryReadCleanup) {
+		return false
+	}
+	// go-git reports permission-denied HEAD/ref files as these missing-repository
+	// or missing-reference errors. Neither proves a discardable stage.
+	if errors.Is(err, git.ErrRepositoryNotExists) || errors.Is(err, plumbing.ErrReferenceNotFound) {
 		return false
 	}
 	// reader 可能把读取、关闭错误合并；不能仅凭其中一个读取错误忽略其他失败。

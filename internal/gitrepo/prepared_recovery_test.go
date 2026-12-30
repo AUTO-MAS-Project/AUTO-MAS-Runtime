@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
@@ -84,12 +85,17 @@ func preparedTreeObjectPath(t *testing.T, path string, resTree bool) string {
 
 func corruptPreparedTree(t *testing.T, path, damage string) {
 	t.Helper()
-	obj := preparedTreeObjectPath(t, path, damage == "res")
+	obj := preparedTreeObjectPath(t, path, damage == "res" || damage == "res-missing")
 	if err := os.Chmod(obj, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var payload []byte
 	switch damage {
+	case "res-missing":
+		if err := os.Remove(obj); err != nil {
+			t.Fatal(err)
+		}
+		return
 	case "truncated":
 		if err := os.Truncate(obj, 2); err != nil {
 			t.Fatal(err)
@@ -144,6 +150,8 @@ func TestPreparedUnreadableRequiresSingleCause(t *testing.T) {
 		{name: "other EOF", err: io.EOF, want: true},
 		{name: "other unreadable", err: errors.New("zlib reading error"), want: true},
 		{name: "permission", err: os.ErrPermission},
+		{name: "masked HEAD error", err: git.ErrRepositoryNotExists},
+		{name: "masked branch error", err: plumbing.ErrReferenceNotFound},
 		{name: "identity changed", err: filesystem.ErrIdentityChanged},
 		{name: "invalid repository identity", err: errInvalidRepositoryID},
 		{name: "invalid version size", err: errVersionFileTooLarge},
@@ -167,6 +175,7 @@ func TestService_UnavailablePreparedStageRecovers(t *testing.T) {
 		{name: "bootstrap-empty", damage: "empty", useCurrent: true},
 		{name: "bootstrap-zero", damage: "zero", useCurrent: true},
 		{name: "bootstrap-res", damage: "res", useCurrent: true},
+		{name: "bootstrap-res-missing", damage: "res-missing", useCurrent: true},
 		{name: "bootstrap-invalid", damage: "invalid", useCurrent: true},
 		{name: "sync-truncated", damage: "truncated"},
 		{name: "sync-zero-remote-new", damage: "zero", remoteNew: true},
