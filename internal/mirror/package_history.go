@@ -243,6 +243,12 @@ func (p ProbeResult) packageFailure() string {
 	}
 }
 
+// 单件缺失不否定整源吞吐，缓存回放也不能覆盖同刻或更新的测量。
+func (p ProbeResult) appliesTo(state PackageSourceState) bool {
+	return (p.cachedAt.IsZero() || p.cachedAt.After(state.ProbedAt)) &&
+		(p.OK || p.httpStatus != 404 || state.BytesPerSecond == 0)
+}
+
 // RecordProbe 返回与本轮测量一致的快照，一轮只写一次。探测不等于业务成功。
 // 缓存不可写时只合并到本次调用的快照，保留仍可读的冷却记录和本轮测量。
 func (h PackageHistory) RecordProbe(ctx context.Context, probes []ProbeResult) PackageSnapshot {
@@ -263,27 +269,24 @@ func (h PackageHistory) RecordProbe(ctx context.Context, probes []ProbeResult) P
 				continue
 			}
 			state := record.Sources[key]
-			// 同刻新测量可覆盖旧值。缓存回放只能补入较旧的记录，不能撤销之后发生的故障。
-			at := now
-			if !p.cachedAt.IsZero() {
-				at = p.cachedAt
-				if !at.After(state.ProbedAt) {
-					continue
-				}
-			}
-			// 单件缺失不能使之前有效的整源测速失效，也不续期。
-			if !p.OK && p.httpStatus == 404 && state.BytesPerSecond > 0 {
+			if !p.appliesTo(state) {
 				continue
+			}
+			at := p.cachedAt
+			if at.IsZero() {
+				at = now
+			}
+			// 只有上次失败探针本身设置的冷却可由新探针解除。索引和制品可能在不同主机。
+			kind := state.LastFailureKind
+			if p.OK && p.cachedAt.IsZero() && kind != "" && kind != "slow" && state.BytesPerSecond == 0 &&
+				state.ProbedAt.Add(cooldownFor(kind)).Equal(state.CooldownUntil) {
+				state.LastFailureKind, state.CooldownUntil = "", time.Time{}
 			}
 			state.ProbedAt = at
 			if p.OK {
 				state.TTFBMs = p.TTFB.Milliseconds()
 				state.BytesPerSecond = p.BytesPerSecond
 				state.AcceptRanges = new(p.AcceptRanges)
-				// 探测只证明网络恢复，不解除实际下载的低速冷却，也不清除较新的故障。
-				if kind := state.LastFailureKind; kind != "" && kind != "slow" && p.cachedAt.IsZero() && !at.Add(cooldownFor(kind)).Before(state.CooldownUntil) {
-					state.LastFailureKind, state.CooldownUntil = "", time.Time{}
-				}
 			} else {
 				state.TTFBMs, state.BytesPerSecond, state.AcceptRanges = 0, 0, nil
 				state.coolDown(at, p.packageFailure())

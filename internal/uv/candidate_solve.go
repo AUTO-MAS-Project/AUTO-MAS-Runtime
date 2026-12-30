@@ -580,7 +580,7 @@ var onlyAvailable = regexp.MustCompile(`(?i)\bonly [^ {}]+(\{[^{}]*\}[^ ]*)? is 
 
 // “all versions of … depend on …” 仅描述当前索引可见的版本，不能证明其他源也无解。
 func indexDependentConflict(result UVResult) bool {
-	diagnostic := strings.Join(strings.Fields(strings.ToLower(result.Stderr+"\n"+result.Stdout)), " ")
+	diagnostic := strings.Join(strings.Fields(solveDiagnostic(result)), " ")
 	for _, hint := range []string{"not found", "no version", "no matching distribution", "only the following versions", "only versions", "all versions of ", "no wheels"} {
 		if strings.Contains(diagnostic, hint) {
 			return true

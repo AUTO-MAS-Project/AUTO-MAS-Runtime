@@ -609,3 +609,58 @@ func TestRanker_RetryFailedPackageProbe(t *testing.T) {
 		t.Fatalf("calls=%d order=%s err=%v", p.probeCalls(), planKeys(plans.Artifacts), err)
 	}
 }
+
+func TestRanker_PackageProbePrecedence(t *testing.T) {
+	for _, missing := range []bool{true, false} {
+		h := testPackageHistory(t)
+		now := time.Unix(100, 0)
+		h.Clock = func() time.Time { return now }
+		catalog := mustDefaultCatalog(t)
+		src, _ := catalog.Source(KindPackageIndex, "tencent")
+		success := []ProbeResult{{Source: src, OK: true, BytesPerSecond: 8 << 20, AcceptRanges: true}}
+		if missing {
+			h.RecordProbe(t.Context(), success)
+		}
+		now = now.Add(time.Minute)
+		var reported string
+		r, err := NewRanker(catalog, WithRankerCache(NewProbeCache(h.Clock, DefaultProbeCacheTTL)),
+			WithRankerProbeFunc(func(_ context.Context, base Plan, _ ProbeTarget, _ func(ProbeResult)) ([]ProbeResult, error) {
+				var results []ProbeResult
+				for _, s := range base.Sources() {
+					p := ProbeResult{Source: s, OK: true, BytesPerSecond: 1 << 20}
+					if s == src {
+						p = ProbeResult{Source: s, Err: context.DeadlineExceeded}
+						if missing {
+							p.Err, p.httpStatus = errProbeHTTPStatus, 404
+						}
+					}
+					results = append(results, p)
+				}
+				return results, nil
+			}), WithRankerRanked(func(_ Kind, plan Plan, _ []ProbeResult) error { reported = planKeys(plan); return nil }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(plans PackagePlans, err error) {
+			t.Helper()
+			if err != nil || plans.Artifacts.Sources()[0] != src || !plans.AcceptRanges[src.Key()] {
+				t.Errorf("404=%t: order=%s Range=%v err=%v", missing, planKeys(plans.Artifacts), plans.AcceptRanges, err)
+			}
+		}
+		first, err := r.ProbePackages(t.Context(), h, "first.whl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if missing {
+			check(first, err)
+			if reported != planKeys(first.Artifacts) || !strings.HasPrefix(reported, "tencent,") {
+				t.Errorf("reported %s", reported)
+			}
+		} else {
+			now = now.Add(4 * time.Minute)
+			h.RecordProbe(t.Context(), success)
+		}
+		check(r.CachedPackages(t.Context(), h))
+		check(r.ProbePackages(t.Context(), h, "other.whl"))
+	}
+}

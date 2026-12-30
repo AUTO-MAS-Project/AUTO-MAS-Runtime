@@ -322,6 +322,10 @@ func (p *Prober) probeSource(
 		result.Err = classifyProbeTransportError(operationCtx, budgetCtx, budgetCtx.Err())
 		return result
 	}
+	if read == 0 && errors.Is(readErr, io.EOF) {
+		result.Err = errors.New("empty probe response body")
+		return result
+	}
 	if errors.Is(readErr, io.EOF) {
 		readErr = nil
 	}

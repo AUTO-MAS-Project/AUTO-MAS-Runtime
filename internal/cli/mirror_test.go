@@ -262,6 +262,15 @@ func TestMirrorResolve_Probe(t *testing.T) {
 		artifacts, _ := details["artifactOrder"].([]any)
 		state, _ := details["sourceState"].(map[string]any)
 		fast, _ := state["tencent"].(map[string]any)
+		for _, raw := range state {
+			for key := range raw.(map[string]any) {
+				switch key {
+				case "ttfbMs", "bytesPerSecond", "acceptRanges", "probedAt", "cooldownUntil", "lastFailureKind":
+				default:
+					t.Errorf("unexpected sourceState field %q", key)
+				}
+			}
+		}
 		network, reported := details["networkProbe"].(map[string]any)
 		if reported != probe {
 			t.Fatalf("probe=%t unexpected networkProbe=%v", probe, details["networkProbe"])

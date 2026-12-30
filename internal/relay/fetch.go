@@ -234,7 +234,7 @@ func (e *engine) probeSize(ctx context.Context, key fileKey, upstream Upstream, 
 	return max(0, response.ContentLength), ""
 }
 
-// setUpstreams 替换路由的上游顺序；已被剔除（两次哈希不符）的源保持剔除，AcceptRange 保留已探知的值。
+// setUpstreams 替换路由的上游顺序；已被剔除（两次哈希不符）的源保持剔除，AcceptRange 采用新一轮探测值。
 func (e *engine) setUpstreams(route Route, upstreams []Upstream) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -411,11 +411,11 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 		attempt := AttemptOutcome{Source: upstream.Key}
 		startedAt := e.now()
 		slow := false
-		onSlow := func() bool {
+		onSlow := func(canSwitch bool) bool {
 			slow = true
 			// 同一中继的后续文件立即降级，不依赖跨进程缓存写入成功。
 			e.demoteUpstream(spec.key.route, upstream.Key)
-			if retryingSlow {
+			if !canSwitch || retryingSlow {
 				return false
 			}
 			// 判断时再查剔除表，不能把别的下载刚淘汰的源算作备选。
@@ -531,7 +531,7 @@ func (e *engine) singleStream(
 	upstream Upstream,
 	part string,
 	contributions map[string]int64,
-	onSlow func() bool,
+	onSlow func(canSwitch bool) bool,
 	diagnostics ...*AttemptOutcome,
 ) (int64, Outcome) {
 	url := upstream.Base + spec.key.path
@@ -583,7 +583,7 @@ func (e *engine) singleStream(
 		complete := length > 0 && transferred >= length
 		wait := slowCheckAfter(transferred, e.now().Sub(started))
 		if wait <= 0 {
-			if onSlow() && (length <= 0 || length-transferred > minSlowBytes) {
+			if onSlow(length <= 0 || length-transferred > minSlowBytes) {
 				return OutcomeSlowSource, 0
 			}
 			// 接近完成或已无可用备选，继续到正常校验和交付。

@@ -717,3 +717,14 @@ func TestProber_EmptyBudget(t *testing.T) {
 		t.Fatalf("empty probe: %+v", got)
 	}
 }
+
+func TestProber_EmptyBody(t *testing.T) {
+	p := mustProber(t, WithProbeClient(httpClientFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Request: req, Body: http.NoBody}, nil
+	})))
+	src, _ := mustDefaultCatalog(t).Source(KindPackageIndex, "pypi")
+	got := p.probeSource(t.Context(), t.Context(), src, "https://files.pythonhosted.org/packages/test.whl", probeTestWindow)
+	if got.OK || got.Err == nil || errors.Is(got.Err, errProbeBudgetExceeded) {
+		t.Fatalf("empty body: %+v", got)
+	}
+}

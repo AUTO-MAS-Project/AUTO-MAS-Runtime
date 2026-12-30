@@ -62,6 +62,15 @@ func (h PackageHistory) packagePlans(base Plan, snapshot PackageSnapshot, probes
 		for _, p := range probes {
 			key := p.Source.Key()
 			state := snapshot.Sources[key]
+			if !p.appliesTo(state) {
+				// 同轮进程缓存比磁盘摘要有效期长。仅复用同刻的磁盘值，不覆盖它或给索引续期。
+				if p.cachedAt.Equal(state.ProbedAt) && p.OK && state.BytesPerSecond > 0 && state.AcceptRanges != nil {
+					state.ProbedAt = now
+					snapshot.Sources[key] = state
+					plans.AcceptRanges[key] = *state.AcceptRanges
+				}
+				continue
+			}
 			state.ProbedAt, state.TTFBMs, state.BytesPerSecond = now, 0, 0
 			if p.OK {
 				state.TTFBMs, state.BytesPerSecond = p.TTFB.Milliseconds(), p.BytesPerSecond

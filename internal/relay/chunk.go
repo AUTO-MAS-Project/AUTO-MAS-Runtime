@@ -282,7 +282,8 @@ func (p *chunkPlan) credit(key string, count int64) {
 	p.mu.Unlock()
 }
 
-// rangeSources 返回该路由中支持 Range 且本文件尚未失败的源；有非慢源时不再分派给本文件内已判慢的源。
+// rangeSources 返回该路由中支持 Range 且本文件尚未失败的源；优先选本文件未判慢的源。
+// 制品源在冷却期间不接分片，耗尽时从头走单流。Python 路由仍可用慢源接手剩余片。
 func (e *engine) rangeSources(ctx context.Context, route Route, plan *chunkPlan) []Upstream {
 	upstreams, ready := e.upstreamSnapshot(ctx, route)
 	var sources, fast []Upstream
@@ -457,7 +458,7 @@ func (e *engine) chunkWorker(
 			}
 			continue
 		}
-		// slow 跨轮次保留。曾被降级的源可能在其余源耗尽后重新接手，
+		// slow 跨轮次保留。Python 慢源或冷却到期的制品源可能重新接手，
 		// 只有本片确实因降级被取消，才可把错误当成调度交接。
 		if chunkCtx.Err() != nil && ctx.Err() == nil && plan.isSlow(upstream.Key) {
 			// 被判慢：已写下的字节有效并计入贡献，剩余范围与注销在同一把锁内生效；本 worker 退出，不算失败。

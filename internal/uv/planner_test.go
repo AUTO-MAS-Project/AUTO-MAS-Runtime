@@ -414,7 +414,7 @@ func TestCandidateService_LockAtDeadline(t *testing.T) {
 }
 
 func TestSolveFinalDiagnostic(t *testing.T) {
-	const retry = "warning: HTTP status server error (503 Busy)\n"
+	const retry = "warning: cached version not found, retrying HTTP status server error (503 Busy)\n"
 	for _, tc := range []struct {
 		final  string
 		code   int
@@ -426,6 +426,9 @@ func TestSolveFinalDiagnostic(t *testing.T) {
 		result := UVResult{ExitCode: 1, Stderr: retry + tc.final}
 		code := solveHTTPStatus(result)
 		status, _, _ := classifyUVSolveFailure(result, nil, false, code)
+		if tc.status == "unsolvable" && indexDependentConflict(result) {
+			t.Error("retry warning changed a definite conflict into an incomplete query")
+		}
 		if status != tc.status || code != tc.code {
 			t.Errorf("%s: %s %d", tc.final, status, code)
 		}

@@ -568,3 +568,38 @@ func TestPackageHistory_ProbeRecovery(t *testing.T) {
 		t.Errorf("404 changed measurement: %+v", state)
 	}
 }
+
+func TestPackageHistory_ArtifactProbeKeepsIndexCooldown(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Unix(100, 0)
+	h.Clock = func() time.Time { return now }
+	src, _ := mustDefaultCatalog(t).Source(KindPackageIndex, "pypi")
+	for _, kind := range []string{"timeout", "connection", "http_429", "http_5xx"} {
+		now = now.Add(3 * time.Minute)
+		h.RecordFailure(t.Context(), src.Key(), src.BaseURL(), kind)
+		now = now.Add(time.Second)
+		got := h.RecordProbe(t.Context(), []ProbeResult{{Source: src, OK: true, BytesPerSecond: 1 << 20}}).Sources[src.Key()]
+		if got.LastFailureKind != kind || !got.CooldownUntil.After(now) {
+			t.Errorf("%s lost: %+v", kind, got)
+		}
+	}
+}
+
+func TestPackageHistory_CacheReplayKeepsMeasurementTime(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Unix(100, 0)
+	h.Clock = func() time.Time { now = now.Add(time.Millisecond); return now }
+	prober := &fakeRankerProber{speeds: map[string]int64{"aliyun": 1 << 20}}
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(prober), WithRankerCache(NewProbeCache(h.Clock, DefaultProbeCacheTTL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := r.ProbePackages(t.Context(), h, "first.whl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := r.ProbePackages(t.Context(), h, "next.whl")
+	if err != nil || !first.State["aliyun"].ProbedAt.Equal(next.State["aliyun"].ProbedAt) {
+		t.Fatalf("replay moved probe time: %v -> %v, %v", first.State["aliyun"].ProbedAt, next.State["aliyun"].ProbedAt, err)
+	}
+}

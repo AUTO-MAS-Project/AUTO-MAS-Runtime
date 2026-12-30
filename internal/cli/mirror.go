@@ -105,30 +105,6 @@ func runMirrorResolve(ctx context.Context, deps *deps, kind mirror.Kind, probe b
 	if !policy.Offline() {
 		message = "元数据顺序 " + strings.Join(metadata, " → ") + "，制品顺序 " + strings.Join(artifacts, " → ")
 	}
-	// 仅公开查询契约中的字段，磁盘摘要扩展时不自动增加输出。
-	states := make(map[string]map[string]any, len(plans.State))
-	for key, state := range plans.State {
-		entry := make(map[string]any)
-		if state.TTFBMs > 0 {
-			entry["ttfbMs"] = state.TTFBMs
-		}
-		if state.BytesPerSecond > 0 {
-			entry["bytesPerSecond"] = state.BytesPerSecond
-		}
-		if state.AcceptRanges != nil {
-			entry["acceptRanges"] = *state.AcceptRanges
-		}
-		if !state.ProbedAt.IsZero() {
-			entry["probedAt"] = state.ProbedAt
-		}
-		if !state.CooldownUntil.IsZero() {
-			entry["cooldownUntil"] = state.CooldownUntil
-		}
-		if state.LastFailureKind != "" {
-			entry["lastFailureKind"] = state.LastFailureKind
-		}
-		states[key] = entry
-	}
 	return sessionSuccess{message: message, details: map[string]any{
 		"kind":          kind.String(),
 		"offline":       policy.Offline(),
@@ -136,6 +112,6 @@ func runMirrorResolve(ctx context.Context, deps *deps, kind mirror.Kind, probe b
 		"sources":       directory,
 		"metadataOrder": metadata,
 		"artifactOrder": artifacts,
-		"sourceState":   states,
+		"sourceState":   plans.State,
 	}}, nil
 }

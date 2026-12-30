@@ -383,6 +383,7 @@ func TestFetch_SlowPackageIdleTail(t *testing.T) {
 		{"strict rate boundary", 768 << 10, true, OutcomeSlowSource, 3*time.Second + time.Nanosecond, true},
 		{"insufficient bytes", (512 << 10) - 1, true, OutcomeReadTimeout, 15 * time.Second, false},
 		{"last source", 512 << 10, false, OutcomeReadTimeout, 15 * time.Second, true},
+		{"512 KiB left", 1536 << 10, true, OutcomeReadTimeout, 15 * time.Second, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			part := filepath.Join(t.TempDir(), "artifact.part")
@@ -395,9 +396,12 @@ func TestFetch_SlowPackageIdleTail(t *testing.T) {
 				spec := fileSpec{key: fileKey{route: RoutePackages, path: wheelPath}, size: 2 << 20}
 				start := time.Now()
 				slow := false
-				n, got := e.singleStream(t.Context(), spec, Upstream{Base: "https://mirror.invalid/"}, part, map[string]int64{}, func() bool {
+				n, got := e.singleStream(t.Context(), spec, Upstream{Base: "https://mirror.invalid/"}, part, map[string]int64{}, func(canSwitch bool) bool {
 					slow = true
-					return tc.backup
+					if canSwitch != (2<<20-tc.size > minSlowBytes) {
+						t.Errorf("unexpected switch eligibility: %t", canSwitch)
+					}
+					return canSwitch && tc.backup
 				})
 				if elapsed := time.Since(start); got != tc.want || elapsed != tc.deadline || n != int64(tc.size) || slow != tc.slow {
 					t.Fatalf("received=%d outcome=%q at %s slow=%t, want %d %q at %s slow=%t", n, got, elapsed, slow, tc.size, tc.want, tc.deadline, tc.slow)
