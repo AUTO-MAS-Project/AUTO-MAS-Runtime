@@ -156,6 +156,9 @@ func runMutatingDependencyAction(
 			returnErr = errors.Join(returnErr, mutationCloseError(closeErr))
 		}
 	}()
+	if err := requireLegacyDependencyEnvironment(deps.global.layout, stage); err != nil {
+		return sessionSuccess{}, err
+	}
 	if err := recoverM5Transaction(ctx, store, deps.global.layout); err != nil {
 		return sessionSuccess{}, err
 	}

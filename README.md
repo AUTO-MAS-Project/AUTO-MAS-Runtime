@@ -118,6 +118,8 @@ Runtime 有两类调用：
 `workspace sync` 只负责仓库，不会同步依赖，也不会启动或停止后端。需要准备
 正式运行环境时，通常直接使用 `bootstrap`。
 
+已由插件联合求解接管的现役 venv 不再接受旧的 `bootstrap`、`repair`、`dependencies sync` / `rebuild`，请通过主程序启动接管或插件环境修复；上述命令对旧基础环境与首次安装保持可用。
+
 ## 常用调用流程
 
 ### 正式安装模式（managed）
