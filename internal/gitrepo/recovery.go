@@ -359,9 +359,9 @@ type recoveryPath struct {
 }
 
 type recoveryPathPolicy struct {
-	allowUnreadable        bool
-	allowInvalidIdentity   bool
-	allowTruncatedPrepared bool
+	allowUnreadable         bool
+	allowInvalidIdentity    bool
+	allowUnreadablePrepared bool
 }
 
 func (p recoveryPath) exists() bool {
@@ -417,7 +417,7 @@ func (r *Recovery) classifyPath(
 	}
 	if err != nil {
 		if (policy.allowUnreadable && !isCancellation(ctx, err) && !errors.Is(err, os.ErrPermission)) ||
-			(policy.allowTruncatedPrepared && isTruncatedPrepared(ctx, err)) {
+			(policy.allowUnreadablePrepared && isUnreadablePrepared(ctx, err)) {
 			return recoveryPath{kind: recoveryPathIncomplete, directoryIdentity: directoryIdentity}, nil
 		}
 		return recoveryPath{}, fmt.Errorf("inspect recovery repository: %w", err)
@@ -475,7 +475,7 @@ func (r *Recovery) recoverUnavailablePrepared(ctx context.Context, request Recov
 	if previous.Exists {
 		return RecoveryResult{}, recoveryAmbiguousError(tx.Stage, "staged_update_previous_exists", errRecoveryIdentityUnknown)
 	}
-	update, err := r.classifyPath(ctx, paths.update, recoveryPathPolicy{allowTruncatedPrepared: true})
+	update, err := r.classifyPath(ctx, paths.update, recoveryPathPolicy{allowUnreadablePrepared: true})
 	diagnostics.update = describeRecoveryDirectory(update, err)
 	if err != nil {
 		return RecoveryResult{}, r.classificationError(ctx, tx.Stage, "staged_update_unknown", err)

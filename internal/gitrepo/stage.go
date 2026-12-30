@@ -3,7 +3,6 @@ package gitrepo
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"strings"
 	"time"
@@ -177,7 +176,7 @@ func (s *Service) inspectPrepared(ctx context.Context, path, expectedCommit stri
 	closeErr := lease.Close()
 	if inspectErr != nil || closeErr != nil {
 		failure := serviceAmbiguousError(protocol.StageWorkspaceVerify, "prepared_update_unreadable", errors.Join(inspectErr, closeErr))
-		if closeErr == nil && identityToken != nil && isTruncatedPrepared(ctx, inspectErr) {
+		if closeErr == nil && identityToken != nil && isUnreadablePrepared(ctx, inspectErr) {
 			return FetchResult{}, &unavailablePreparedError{cause: failure, directoryIdentity: identityToken}
 		}
 		return FetchResult{}, failure
@@ -196,7 +195,7 @@ func (s *Service) inspectPrepared(ctx context.Context, path, expectedCommit stri
 	return FetchResult{RepositoryPath: path, Revision: revision, DirectoryIdentity: identityToken, CommitMessage: stagedCommitMessage(snapshot.commitMessage)}, nil
 }
 
-// unavailablePreparedError 仅标记可重新核验的缺失目录或确切截断数据，保留原协议错误。
+// unavailablePreparedError 只允许复验后缺失目录或无法读取的暂存，保留原协议错误。
 type unavailablePreparedError struct {
 	cause             *Error
 	directoryIdentity *filesystem.DirectoryIdentity
@@ -205,12 +204,13 @@ type unavailablePreparedError struct {
 func (e *unavailablePreparedError) Error() string { return e.cause.Error() }
 func (e *unavailablePreparedError) Unwrap() error { return e.cause }
 
-func isTruncatedPrepared(ctx context.Context, err error) bool {
-	if !errors.Is(err, io.ErrUnexpectedEOF) || isCancellation(ctx, err) ||
-		errors.Is(err, os.ErrPermission) || isAmbiguousFilesystemError(err) {
+func isUnreadablePrepared(ctx context.Context, err error) bool {
+	if err == nil || isCancellation(ctx, err) || errors.Is(err, os.ErrPermission) ||
+		isAmbiguousFilesystemError(err) || errors.Is(err, errInvalidRepositoryID) ||
+		errors.Is(err, errVersionFileTooLarge) || errors.Is(err, errRepositoryReadCleanup) {
 		return false
 	}
-	// reader 会把读取与关闭错误合并；不能因其中一个 EOF 忽略其余失败。
+	// reader 可能把读取、关闭错误合并；不能仅凭其中一个读取错误忽略其他失败。
 	for err != nil {
 		if joined, ok := err.(interface{ Unwrap() []error }); ok {
 			causes := joined.Unwrap()
@@ -246,6 +246,22 @@ func discardUnavailablePrepared(ctx context.Context, rt syncRuntime, logger Oper
 		"operationId": tx.OperationID, "reason": unavailable.cause.Details()["reason"], "cause": unavailable.cause.Unwrap().Error(),
 	})
 	return nil
+}
+
+// discardObsoleteStage 保留正常旧版本暂存清理行为；损坏的 verify 暂存
+// 仍须按原准备版本复验，并满足与正常启动相同的安全丢弃条件。
+func (s *Service) discardObsoleteStage(ctx context.Context, rt syncRuntime, logger OperationLogger, reporter StageReporter, tx state.TransactionState, current CheckResult) error {
+	if tx.Stage == protocol.StageWorkspaceVerify && current.Healthy &&
+		current.Version == tx.TargetVersion && current.Commit == tx.BaseCommit {
+		target, err := ParseTarget(tx.TargetVersion)
+		if err == nil && target.Branch() == current.Branch {
+			if _, err := s.readPreparedFetch(ctx, tx, target); err != nil {
+				return discardUnavailablePrepared(ctx, rt, logger, reporter, tx, current, err)
+			}
+		}
+	}
+	_, err := rt.Recover(ctx, RecoveryRequest{LogPath: logger.LogPath(), DiscardStaged: true})
+	return err
 }
 
 func stagedCommitMessage(message string) string {

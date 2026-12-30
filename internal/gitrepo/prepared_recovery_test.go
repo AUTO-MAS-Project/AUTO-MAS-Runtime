@@ -53,7 +53,7 @@ func (r beforePreparedRecoveryRuntime) Recover(ctx context.Context, req Recovery
 	return r.syncRuntime.Recover(ctx, req)
 }
 
-func corruptPreparedTree(t *testing.T, path string, truncated bool) {
+func preparedTreeObjectPath(t *testing.T, path string, resTree bool) string {
 	t.Helper()
 	repo, err := git.PlainOpen(path)
 	if err != nil {
@@ -68,15 +68,46 @@ func corruptPreparedTree(t *testing.T, path string, truncated bool) {
 		t.Fatal(err)
 	}
 	tree := commit.TreeHash.String()
-	obj := filepath.Join(path, ".git", "objects", tree[:2], tree[2:])
+	if resTree {
+		root, err := commit.Tree()
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := root.Tree("res")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree = res.Hash.String()
+	}
+	return filepath.Join(path, ".git", "objects", tree[:2], tree[2:])
+}
+
+func corruptPreparedTree(t *testing.T, path, damage string) {
+	t.Helper()
+	obj := preparedTreeObjectPath(t, path, damage == "res")
 	if err := os.Chmod(obj, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if truncated {
+	var payload []byte
+	switch damage {
+	case "truncated":
 		if err := os.Truncate(obj, 2); err != nil {
 			t.Fatal(err)
 		}
-	} else if err := os.WriteFile(obj, []byte("invalid compressed git object"), 0o600); err != nil {
+		return
+	case "empty":
+	case "zero", "res":
+		info, err := os.Stat(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload = make([]byte, info.Size())
+	case "invalid":
+		payload = []byte("invalid compressed git object")
+	default:
+		t.Fatalf("unexpected damage: %s", damage)
+	}
+	if err := os.WriteFile(obj, payload, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -99,7 +130,7 @@ func readPreparedRecoveryState(t *testing.T, layout *config.Layout, kind state.T
 	return tx.State(), nil
 }
 
-func TestPreparedTruncationRequiresSingleCause(t *testing.T) {
+func TestPreparedUnreadableRequiresSingleCause(t *testing.T) {
 	wrapped := fmt.Errorf("read repository version entry: %w", io.ErrUnexpectedEOF)
 	for _, tc := range []struct {
 		name string
@@ -110,11 +141,17 @@ func TestPreparedTruncationRequiresSingleCause(t *testing.T) {
 		{name: "mixed close failure", err: errors.Join(wrapped, errors.New("close error"))},
 		{name: "mixed permission failure", err: errors.Join(wrapped, os.ErrPermission)},
 		{name: "mixed cancellation", err: errors.Join(wrapped, context.Canceled)},
-		{name: "other EOF", err: io.EOF},
+		{name: "other EOF", err: io.EOF, want: true},
+		{name: "other unreadable", err: errors.New("zlib reading error"), want: true},
+		{name: "permission", err: os.ErrPermission},
+		{name: "identity changed", err: filesystem.ErrIdentityChanged},
+		{name: "invalid repository identity", err: errInvalidRepositoryID},
+		{name: "invalid version size", err: errVersionFileTooLarge},
+		{name: "read cleanup failure", err: errRepositoryReadCleanup},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isTruncatedPrepared(t.Context(), tc.err); got != tc.want {
-				t.Fatalf("isTruncatedPrepared(%v) = %t, want %t", tc.err, got, tc.want)
+			if got := isUnreadablePrepared(t.Context(), tc.err); got != tc.want {
+				t.Fatalf("isUnreadablePrepared(%v) = %t, want %t", tc.err, got, tc.want)
 			}
 		})
 	}
@@ -127,10 +164,16 @@ func TestService_UnavailablePreparedStageRecovers(t *testing.T) {
 	}{
 		{name: "bootstrap-truncated", damage: "truncated", useCurrent: true},
 		{name: "bootstrap-missing", damage: "missing", useCurrent: true},
+		{name: "bootstrap-empty", damage: "empty", useCurrent: true},
+		{name: "bootstrap-zero", damage: "zero", useCurrent: true},
+		{name: "bootstrap-res", damage: "res", useCurrent: true},
+		{name: "bootstrap-invalid", damage: "invalid", useCurrent: true},
 		{name: "sync-truncated", damage: "truncated"},
+		{name: "sync-zero-remote-new", damage: "zero", remoteNew: true},
 		{name: "sync-missing", damage: "missing"},
 		{name: "sync-truncated-remote-new", damage: "truncated", remoteNew: true},
 		{name: "stage-truncated", damage: "truncated", stage: true},
+		{name: "stage-res", damage: "res", stage: true},
 		{name: "stage-missing", damage: "missing", stage: true},
 		{name: "healthy-stage", healthy: true},
 		{name: "healthy-repeat-stage", healthy: true, stage: true},
@@ -158,8 +201,8 @@ func TestService_UnavailablePreparedStageRecovers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.damage == "truncated" {
-				corruptPreparedTree(t, path, true)
+			if !tc.healthy && tc.damage != "missing" {
+				corruptPreparedTree(t, path, tc.damage)
 			}
 			if tc.damage == "missing" {
 				// 模拟后台暂存目录已丢失，保留原目录作为隔离测试对照。
@@ -171,6 +214,9 @@ func TestService_UnavailablePreparedStageRecovers(t *testing.T) {
 			t.Logf("prepared inspection = %v", err)
 			if tc.damage == "truncated" && (!errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "read repository version entry")) {
 				t.Fatalf("fixture did not reproduce issue #56: %v", err)
+			}
+			if !tc.healthy && tc.damage != "missing" && err == nil {
+				t.Fatal("fixture did not corrupt prepared repository")
 			}
 			if tc.damage == "missing" && !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("fixture did not remove stage: %v", err)
@@ -265,9 +311,9 @@ func TestService_UnavailablePreparedStageRecovers(t *testing.T) {
 				}
 				reason := "prepared_update_missing"
 				cause := ""
-				if tc.damage == "truncated" {
+				if tc.damage != "missing" {
 					reason = "prepared_update_unreadable"
-					cause = "unexpected EOF"
+					cause = "read repository version entry"
 				}
 				if log.warnings[0]["reason"] != reason || log.warnings[0]["operationId"] != oldID || !strings.Contains(log.warnings[0]["cause"].(string), cause) {
 					t.Fatalf("warning: %#v", log.warnings)
@@ -282,7 +328,7 @@ func TestService_UnavailablePreparedStageRecovers(t *testing.T) {
 					}
 				}
 				wantDeletes := 0
-				if tc.damage == "truncated" {
+				if tc.damage != "missing" {
 					wantDeletes = 1
 				}
 				if oldDeletes != wantDeletes {
@@ -296,7 +342,7 @@ func TestService_UnavailablePreparedStageRecovers(t *testing.T) {
 }
 
 func TestService_UnavailablePreparedStagePreservesAmbiguousState(t *testing.T) {
-	for _, scenario := range []string{"unknown-reader-error", "previous-present", "corrupt-replaced", "missing-replaced", "active-replaced", "cancellation", "ordinary-sync"} {
+	for _, scenario := range []string{"previous-present", "upgrade-previous-present", "corrupt-replaced", "missing-replaced", "active-replaced", "cancellation", "ordinary-sync"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, layout, req, calls := stagingFixture(t)
 			before, err := s.Check(t.Context())
@@ -320,9 +366,9 @@ func TestService_UnavailablePreparedStagePreservesAmbiguousState(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				corruptPreparedTree(t, path, scenario != "unknown-reader-error")
+				corruptPreparedTree(t, path, "truncated")
 			}
-			if scenario == "previous-present" {
+			if scenario == "previous-present" || scenario == "upgrade-previous-present" {
 				previous, err := layout.RepoPreviousDir(oldID)
 				if err != nil {
 					t.Fatal(err)
@@ -375,6 +421,10 @@ func TestService_UnavailablePreparedStagePreservesAmbiguousState(t *testing.T) {
 			}
 			req.OperationID = componentOperationID(71)
 			req.UseCurrent = true
+			if scenario == "upgrade-previous-present" {
+				req.Target = componentTarget(t, "v2.0.0")
+				req.UseCurrent = false
+			}
 			log := &preparedRecoveryLogger{componentSyncLogger: componentSyncLogger{path: filepath.Join(layout.RuntimeLogDir(), "workspace-sync.log")}}
 			auditor := &preparedRecoveryAuditor{}
 			req.LoggerFactory = func(context.Context, string, string) (OperationLogger, error) { return log, nil }
@@ -400,7 +450,7 @@ func TestService_UnavailablePreparedStagePreservesAmbiguousState(t *testing.T) {
 			if err != nil || !after.Healthy || after.Commit != before.Commit {
 				t.Fatalf("active revision changed: %+v %v", after, err)
 			}
-			if scenario == "previous-present" {
+			if scenario == "previous-present" || scenario == "upgrade-previous-present" {
 				previous, err := layout.RepoPreviousDir(oldID)
 				if err != nil {
 					t.Fatal(err)
@@ -411,4 +461,49 @@ func TestService_UnavailablePreparedStagePreservesAmbiguousState(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestService_CorruptStagedUpdateDoesNotBlockVersionUpgrade(t *testing.T) {
+	s, layout, req, calls := stagingFixture(t)
+	before, err := s.Check(t.Context())
+	if err != nil || !before.Healthy {
+		t.Fatalf("active before: %+v %v", before, err)
+	}
+	if _, err := s.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	oldID := req.OperationID
+	path, err := layout.RepoUpdateDir(oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptPreparedTree(t, path, "truncated")
+	req.Target = componentTarget(t, "v2.0.0")
+	req.OperationID = componentOperationID(72)
+	log := &preparedRecoveryLogger{componentSyncLogger: componentSyncLogger{path: filepath.Join(layout.RuntimeLogDir(), "workspace-sync.log")}}
+	auditor := &preparedRecoveryAuditor{}
+	req.LoggerFactory = func(context.Context, string, string) (OperationLogger, error) { return log, nil }
+	req.Auditor = auditor
+	result, err := s.Sync(t.Context(), req)
+	t.Logf("version upgrade: %+v err=%v calls=%d", result, err, *calls)
+	if err != nil || !result.Changed || result.Revision.Version() != "v2.0.0" || *calls != 2 {
+		t.Fatalf("Sync = %+v, %v, fetches=%d, want new version", result, err, *calls)
+	}
+	after, err := s.Check(t.Context())
+	if err != nil || !after.Healthy || after.Version != "v2.0.0" || after.Commit == before.Commit {
+		t.Fatalf("active after: %+v %v", after, err)
+	}
+	if len(log.warnings) != 1 || log.warnings[0]["operationId"] != oldID || log.warnings[0]["reason"] != "prepared_update_unreadable" {
+		t.Fatalf("warnings: %#v", log.warnings)
+	}
+	oldDeletes := 0
+	for _, record := range auditor.records {
+		if record.OperationID == oldID && record.Kind == filesystem.DeleteRepositoryUpdate && record.Removed {
+			oldDeletes++
+		}
+	}
+	if oldDeletes != 1 {
+		t.Fatalf("old audited deletes=%d want 1", oldDeletes)
+	}
+	assertNoComponentTemporaryDirectories(t, layout)
 }

@@ -445,7 +445,7 @@ func (s *Service) Sync(ctx context.Context, request SyncRequest) (result SyncRes
 	if pendingErr == nil && pending.State().Command == "workspace stage" {
 		pendingState = pending.State()
 		if pendingState.TargetVersion != request.Target.Version() || !check.Healthy || check.Branch != request.Target.Branch() || pendingState.BaseCommit != check.Commit || pendingState.TargetCommit == check.Commit {
-			if _, err := runtime.Recover(ctx, RecoveryRequest{LogPath: logger.LogPath(), DiscardStaged: true}); err != nil {
+			if err := s.discardObsoleteStage(ctx, runtime, logger, request.StageReporter, pendingState, check); err != nil {
 				return SyncResult{}, s.finishPreSwap(ctx, request, runtime, machine, err)
 			}
 			pendingState = state.TransactionState{}
