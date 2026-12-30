@@ -189,15 +189,8 @@ func (s *DependenciesService) syncWithMirrors(
 
 // 中继不可用时仍按制品顺序轮换。优先复用进程内实测，不登记或重跑探针。
 func (s *DependenciesService) artifactPlan(ctx context.Context, history mirror.PackageHistory) (mirror.Plan, error) {
-	if s.intel != nil {
-		plans, err := s.relayPlans(ctx, history, "")
-		return plans.Artifacts, err
-	}
-	base, err := s.buildPackageIndexPlan(ctx, history.Policy)
-	if err != nil {
-		return mirror.Plan{}, err
-	}
-	return history.OrderArtifacts(ctx, base), nil
+	plans, err := s.relayPlans(ctx, history, false, "")
+	return plans.Artifacts, err
 }
 
 // buildPackageIndexPlan 仅补齐省略的策略。显式源不可选时不得放宽限制重试。

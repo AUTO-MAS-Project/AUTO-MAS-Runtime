@@ -238,17 +238,10 @@ func (e *engine) probeSize(ctx context.Context, key fileKey, upstream Upstream, 
 func (e *engine) setUpstreams(route Route, upstreams []Upstream) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	known := make(map[string]bool, len(e.upstreams[route]))
-	for _, upstream := range e.upstreams[route] {
-		known[upstream.Key] = upstream.AcceptRange
-	}
 	replaced := make([]Upstream, 0, len(upstreams))
 	for _, upstream := range upstreams {
 		if e.strikes[route] != nil && e.strikes[route][upstream.Key] >= 2 {
 			continue
-		}
-		if known[upstream.Key] {
-			upstream.AcceptRange = true
 		}
 		replaced = append(replaced, upstream)
 	}
@@ -260,6 +253,12 @@ func (e *engine) setUpstreams(route Route, upstreams []Upstream) {
 
 // routeUpstreams 返回路由的上游快照。包索引和制品按冷却情况重排，已剔除的源不补回。
 func (e *engine) routeUpstreams(ctx context.Context, route Route) []Upstream {
+	list, _ := e.upstreamSnapshot(ctx, route)
+	return list
+}
+
+// 排序和调度使用同一份冷却快照，实际故障仍允许按完整队列回退。
+func (e *engine) upstreamSnapshot(ctx context.Context, route Route) ([]Upstream, func(string) bool) {
 	e.mu.Lock()
 	list := append([]Upstream(nil), e.upstreams[route]...)
 	var slow []string
@@ -274,15 +273,27 @@ func (e *engine) routeUpstreams(ctx context.Context, route Route) []Upstream {
 		}
 	}
 	e.mu.Unlock()
-	h := e.cfg.PackageHistory
-	if h == nil && len(slow) > 0 {
-		h = &mirror.PackageHistory{}
-	}
-	if h != nil && (route == RouteSimple || route == RoutePackages) {
-		compare := h.UpstreamOrder(ctx, route == RouteSimple, slow)
+	ready := func(key string) bool { return !slices.Contains(slow, key) }
+	if h := e.cfg.PackageHistory; h != nil && (route == RouteSimple || route == RoutePackages) {
+		compare, available := h.UpstreamOrder(ctx, route == RouteSimple, slow)
 		slices.SortStableFunc(list, func(a, b Upstream) int { return compare(a.Key, b.Key) })
+		ready = available
+	} else if len(slow) != 0 {
+		readyFirst(list, ready)
 	}
-	return list
+	return list, ready
+}
+
+func readyFirst(queue []Upstream, ready func(string) bool) {
+	slices.SortStableFunc(queue, func(a, b Upstream) int {
+		if ready(a.Key) == ready(b.Key) {
+			return 0
+		}
+		if ready(a.Key) {
+			return -1
+		}
+		return 1
+	})
 }
 
 func (e *engine) markAcceptRange(route Route, key string) {
@@ -408,8 +419,11 @@ func (e *engine) download(ctx context.Context, spec fileSpec) (string, error) {
 				return false
 			}
 			// 判断时再查剔除表，不能把别的下载刚淘汰的源算作备选。
-			_, available := e.nextUpstream(spec.key.route, queue, plan.failed, upstream.Key)
-			return available
+			_, ready := e.upstreamSnapshot(ctx, spec.key.route)
+			// 把仍可用的备选提前，保留请求开始时的源集合及故障兜底。
+			readyFirst(queue, ready)
+			next, ok := e.nextUpstream(spec.key.route, queue, plan.failed, upstream.Key)
+			return ok && ready(next.Key)
 		}
 		trial := spec
 		var received, temporarySize int64
@@ -494,6 +508,9 @@ func (e *engine) publish(
 	return target, true
 }
 
+// TopSource 返回下载摘要中贡献字节最多的源，无记录时返回空字符串。
+func (s Summary) TopSource() string { return topSource(s.BySource) }
+
 // topSource 返回贡献字节最多的源；并列时取 key 字典序最小的，保证结果稳定。
 func topSource(contributions map[string]int64) string {
 	best := ""
@@ -566,10 +583,10 @@ func (e *engine) singleStream(
 		complete := length > 0 && transferred >= length
 		wait := slowCheckAfter(transferred, e.now().Sub(started))
 		if wait <= 0 {
-			if onSlow() && !complete {
+			if onSlow() && (length <= 0 || length-transferred > minSlowBytes) {
 				return OutcomeSlowSource, 0
 			}
-			// 已收齐或已无备选，继续到正常校验和交付。
+			// 接近完成或已无可用备选，继续到正常校验和交付。
 			onSlow = nil
 		}
 		if complete {

@@ -300,13 +300,20 @@ func TestBackendSupervise_CancelsArtifactProbeOnClose(t *testing.T) {
 	f := newBackendFixture(t)
 	// 保留零值策略，后台探测与直连列表都应采用相同的默认值。
 	session := &fakeRelaySession{baseURL: "http://127.0.0.1:41444"}
-	f.relay, _ = fakeRelayStarter(session, nil)
+	start, _ := fakeRelayStarter(session, nil)
+	want := time.Unix(500, 0)
+	f.relay = func(ctx context.Context, cfg relay.Config, deps relay.Deps) (RelaySession, error) {
+		if deps.Clock == nil || !deps.Clock().Equal(want) || !cfg.PackageHistory.Clock().Equal(want) {
+			t.Error("supervised relay clocks differ from ranker")
+		}
+		return start(ctx, cfg, deps)
+	}
 	entered, exited := make(chan struct{}), make(chan struct{})
 	catalog, err := mirror.DefaultCatalog()
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.ranker, err = mirror.NewRanker(catalog, mirror.WithRankerProbeFunc(func(ctx context.Context, _ mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+	f.ranker, err = mirror.NewRanker(catalog, mirror.WithRankerCache(mirror.NewProbeCache(func() time.Time { return want }, mirror.DefaultProbeCacheTTL)), mirror.WithRankerProbeFunc(func(ctx context.Context, _ mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
 		defer close(exited)
 		if target != mirror.PackageProbeTarget("") {
 			t.Errorf("no-lock target=%+v", target)
@@ -404,7 +411,7 @@ func TestBackendSupervise_UsesHistoryWithoutProbing(t *testing.T) {
 		probes = append(probes, mirror.ProbeResult{Source: src, OK: true, BytesPerSecond: rate, TTFB: time.Millisecond, AcceptRanges: src.Key() == "tsinghua"})
 	}
 	history.RecordProbe(t.Context(), probes)
-	ranker, err := mirror.NewRanker(catalog, mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+	ranker, err := mirror.NewRanker(catalog, mirror.WithRankerCache(mirror.NewProbeCache(history.Clock, mirror.DefaultProbeCacheTTL)), mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
 		t.Error("unexpected background probe")
 		return nil, nil
 	}))

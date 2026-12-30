@@ -519,12 +519,21 @@ func (s *CandidateService) Prepare(
 // 仅识别 uv 的索引提示和 HTTP 错误行，避免把版本号、包名或 URL 中的数字当作响应码。
 var solveHTTPPattern = regexp.MustCompile(`(?im)(?:an index \([^\r\n]*?\) returned (?:a |an )?|http status (?:client |server )?error \()([45][0-9]{2})\b`)
 
+// 忽略最终无解报告之前的重试信息，保留报告后附带的索引故障提示。
+func solveDiagnostic(result UVResult) string {
+	text := strings.ToLower(result.Stderr + "\n" + result.Stdout)
+	if i := strings.LastIndex(text, "no solution found"); i >= 0 {
+		return text[i:]
+	}
+	return text
+}
+
 func solveHTTPStatus(result UVResult) int {
-	match := solveHTTPPattern.FindStringSubmatch(result.Stderr + "\n" + result.Stdout)
-	if len(match) != 2 {
+	matches := solveHTTPPattern.FindAllStringSubmatch(solveDiagnostic(result), -1)
+	if len(matches) == 0 {
 		return 0
 	}
-	status, _ := strconv.Atoi(match[1])
+	status, _ := strconv.Atoi(matches[len(matches)-1][1])
 	return status
 }
 
@@ -534,7 +543,7 @@ func classifyUVSolveFailure(result UVResult, runErr error, offline bool, httpSta
 	if httpStatus != 0 {
 		return "artifact_read_failed", fmt.Sprintf("uv index or artifact HTTP %d", httpStatus), mirror.PackageHTTPFailure(httpStatus)
 	}
-	combined := strings.ToLower(result.Stderr + "\n" + result.Stdout)
+	combined := solveDiagnostic(result)
 	// 使用具体网络错误短语而非裸词 "timeout"/"tls"/"certificate"，避免将涉及 async-timeout、tlslite 等包名的无解冲突误判为网络故障。
 	for _, sig := range []string{"timed out", "connect timeout", "read timeout"} {
 		if strings.Contains(combined, sig) {
@@ -646,8 +655,11 @@ func (s *CandidateService) runSourceLock(ctx context.Context, source SolverSourc
 	sourceCtx, cancel := context.WithTimeout(ctx, solveSourceTimeout)
 	defer cancel()
 	result, err := s.runner.Run(sourceCtx, args, opts)
-	if deadlineErr := sourceCtx.Err(); deadlineErr != nil {
-		return result, deadlineErr
+	if ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+	if (err != nil || result.ExitCode != 0) && sourceCtx.Err() != nil {
+		return result, sourceCtx.Err()
 	}
 	return result, err
 }

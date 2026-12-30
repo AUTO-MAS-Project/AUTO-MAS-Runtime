@@ -263,11 +263,16 @@ func (h PackageHistory) RecordProbe(ctx context.Context, probes []ProbeResult) P
 				continue
 			}
 			state := record.Sources[key]
-			at := p.probedAt
-			if at.IsZero() {
-				at = now
+			// 同刻新测量可覆盖旧值。缓存回放只能补入较旧的记录，不能撤销之后发生的故障。
+			at := now
+			if !p.cachedAt.IsZero() {
+				at = p.cachedAt
+				if !at.After(state.ProbedAt) {
+					continue
+				}
 			}
-			if !at.After(state.ProbedAt) {
+			// 单件缺失不能使之前有效的整源测速失效，也不续期。
+			if !p.OK && p.httpStatus == 404 && state.BytesPerSecond > 0 {
 				continue
 			}
 			state.ProbedAt = at
@@ -275,6 +280,10 @@ func (h PackageHistory) RecordProbe(ctx context.Context, probes []ProbeResult) P
 				state.TTFBMs = p.TTFB.Milliseconds()
 				state.BytesPerSecond = p.BytesPerSecond
 				state.AcceptRanges = new(p.AcceptRanges)
+				// 探测只证明网络恢复，不解除实际下载的低速冷却，也不清除较新的故障。
+				if kind := state.LastFailureKind; kind != "" && kind != "slow" && p.cachedAt.IsZero() && !at.Add(cooldownFor(kind)).Before(state.CooldownUntil) {
+					state.LastFailureKind, state.CooldownUntil = "", time.Time{}
+				}
 			} else {
 				state.TTFBMs, state.BytesPerSecond, state.AcceptRanges = 0, 0, nil
 				state.coolDown(at, p.packageFailure())

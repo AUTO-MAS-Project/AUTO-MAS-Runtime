@@ -284,12 +284,12 @@ func (p *chunkPlan) credit(key string, count int64) {
 
 // rangeSources 返回该路由中支持 Range 且本文件尚未失败的源；有非慢源时不再分派给本文件内已判慢的源。
 func (e *engine) rangeSources(ctx context.Context, route Route, plan *chunkPlan) []Upstream {
-	upstreams := e.routeUpstreams(ctx, route)
+	upstreams, ready := e.upstreamSnapshot(ctx, route)
 	var sources, fast []Upstream
 	plan.mu.Lock()
 	failed, slow := plan.failed, plan.slow
 	for _, upstream := range upstreams {
-		if !upstream.AcceptRange || failed[upstream.Key] {
+		if !upstream.AcceptRange || !ready(upstream.Key) || failed[upstream.Key] {
 			continue
 		}
 		sources = append(sources, upstream)

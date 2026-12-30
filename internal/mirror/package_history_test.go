@@ -162,7 +162,7 @@ func TestPackageHistory_Orders(t *testing.T) {
 			}
 			before := base.Seal()
 			meta := h.OrderMetadata(t.Context(), base)
-			artifacts := h.OrderArtifacts(t.Context(), base)
+			artifacts := h.Plans(t.Context(), base).Artifacts
 			if !validPlan(meta) || !validPlan(artifacts) || !validPlan(base) || before != base.Seal() ||
 				planKeys(meta) != tc.metadata || planKeys(artifacts) != tc.artifacts {
 				t.Fatalf("got %s / %s, want %s / %s", planKeys(meta), planKeys(artifacts), tc.metadata, tc.artifacts)
@@ -378,11 +378,11 @@ func TestPackageHistory_RecentProbeNeedsOneHealthySource(t *testing.T) {
 	if !h.Plans(t.Context(), base).HasRecentProbe {
 		t.Fatal("healthy source did not return after cooldown")
 	}
-	// 单个制品缺失不触发冷却，但全源都没有成功的测量仍需重新探测。
+	// 单个制品缺失不能抹掉其他制品实测的整源能力。
 	aliyun, _ := mustDefaultCatalog(t).Source(KindPackageIndex, "aliyun")
 	h.RecordProbe(t.Context(), []ProbeResult{{Source: aliyun, httpStatus: 404}})
-	if h.Plans(t.Context(), base).HasRecentProbe {
-		t.Fatal("failed measurements without cooldown suppressed the probe")
+	if !h.Plans(t.Context(), base).HasRecentProbe {
+		t.Fatal("missing wheel erased healthy measurement")
 	}
 }
 
@@ -403,6 +403,11 @@ func TestPackageHistory_CachedProbeDoesNotExtendTTL(t *testing.T) {
 	}
 	run()
 	first := h.Snapshot(t.Context())
+	h.RecordFailure(t.Context(), "aliyun", "", "timeout")
+	run()
+	if h.Snapshot(t.Context()).Sources["aliyun"].LastFailureKind != "timeout" {
+		t.Error("cached success cleared later timeout at the same timestamp")
+	}
 	now = now.Add(10 * time.Minute)
 	run()
 	second := h.Snapshot(t.Context())
@@ -536,12 +541,30 @@ func TestPackageIndexOrder(t *testing.T) {
 	if got := planKeys(history.OrderMetadata(t.Context(), plan)); got != planKeys(plan) {
 		t.Fatalf("artifact success affected metadata tie order: %s", got)
 	}
-	next := history.OrderArtifacts(t.Context(), plan)
+	next := history.Plans(t.Context(), plan).Artifacts
 	if got := sourceKeys(next.Sources()); !validPlan(next) || !slices.Equal(got, []string{"tencent", "pypi", "aliyun", "tsinghua", "ustc", "huawei"}) {
 		t.Fatalf("next = %v", got)
 	}
 	history.Remember(t.Context(), "aliyun", "https://private.example/simple")
 	if got := history.Snapshot(t.Context()).LastSuccessfulSource; got != "tencent" {
 		t.Fatalf("private index overwrote history: %q", got)
+	}
+}
+
+func TestPackageHistory_ProbeRecovery(t *testing.T) {
+	h := testPackageHistory(t)
+	now := time.Unix(50, 0)
+	h.Clock = func() time.Time { return now }
+	src, _ := mustDefaultCatalog(t).Source(KindPackageIndex, "aliyun")
+	probe := ProbeResult{Source: src, OK: true, BytesPerSecond: 123, AcceptRanges: true}
+	h.RecordProbe(t.Context(), []ProbeResult{{Source: src, Err: context.DeadlineExceeded}})
+	state := h.RecordProbe(t.Context(), []ProbeResult{probe}).Sources["aliyun"]
+	if state.BytesPerSecond != 123 || state.LastFailureKind != "" || !state.CooldownUntil.IsZero() {
+		t.Errorf("recovery ignored: %+v", state)
+	}
+	now = now.Add(time.Second)
+	state = h.RecordProbe(t.Context(), []ProbeResult{{Source: src, httpStatus: 404}}).Sources["aliyun"]
+	if state.BytesPerSecond != 123 || state.AcceptRanges == nil || !*state.AcceptRanges || !state.ProbedAt.Before(now) {
+		t.Errorf("404 changed measurement: %+v", state)
 	}
 }

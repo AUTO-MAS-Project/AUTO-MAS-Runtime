@@ -313,3 +313,17 @@ func mirrorResolveRunner(t *testing.T, terminal contracttest.Terminal) contractt
 	}
 	return contracttest.Transcript{Stdout: []byte(r.stdout)}
 }
+
+func TestMirrorResolve_ProbeError(t *testing.T) {
+	var out bytes.Buffer
+	args := []string{"--app-root", t.TempDir(), "--output", "ndjson", "mirror", "resolve", "--kind", "package-index", "--probe"}
+	code := Execute(t.Context(), args, IO{In: strings.NewReader(""), Out: &out, Err: &out}, func(opts *options) error {
+		opts.rankerOptions = []mirror.RankerOption{mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+			return nil, errors.New("internal failure")
+		})}
+		return nil
+	})
+	if code == 0 || !strings.Contains(out.String(), string(protocol.CodeInternalError)) {
+		t.Fatalf("probe failed silently: exit=%d", code)
+	}
+}

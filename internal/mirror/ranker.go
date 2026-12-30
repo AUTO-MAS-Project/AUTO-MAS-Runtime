@@ -230,15 +230,15 @@ func (r *Ranker) packagePlans(ctx context.Context, h PackageHistory, target *Pro
 		return h.Plans(ctx, base), nil
 	}
 	h.Clock = r.ProbeTime
-	ranked, results, err := r.rank(ctx, h.Policy, base, target)
+	_, results, err := r.rank(ctx, h.Policy, base, target)
 	if err != nil {
 		return PackagePlans{}, err
 	}
 	if target == nil {
 		// 纯缓存查询不升级旧文件，也不为另一个工作区回写进程测量。
-		return h.packagePlans(base, h.Snapshot(ctx), ranked, results), nil
+		return h.packagePlans(base, h.Snapshot(ctx), results), nil
 	}
-	return h.packagePlans(base, h.RecordProbe(ctx, results), ranked, results), nil
+	return h.packagePlans(base, h.RecordProbe(ctx, results), results), nil
 }
 
 // PlanFunc 返回可注入各消费方的尝试顺序构造函数。
@@ -314,6 +314,11 @@ func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *Pro
 			r.rounds[key] = round
 		}
 		if entry, ok := r.cache.lookup(key); ok {
+			if kind == KindPackageIndex {
+				for i := range entry.results {
+					entry.results[i].cachedAt = entry.storedAt.UTC()
+				}
+			}
 			round.generation = entry.generation
 			r.mu.Unlock()
 			return entry.plan, entry.results, nil
@@ -346,12 +351,8 @@ func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *Pro
 	if err != nil {
 		return Plan{}, nil, err
 	}
-	if kind == KindPackageIndex {
-		// 同一轮的测量时间随结果保留，缓存命中时不刷新磁盘摘要的时间。
-		at := r.ProbeTime().UTC()
-		for i := range results {
-			results[i].probedAt = at
-		}
+	if len(results) == 0 {
+		return base, nil, nil
 	}
 	r.mu.Lock()
 	round.generation = r.cache.store(key, ranked, results)

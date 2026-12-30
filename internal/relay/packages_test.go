@@ -80,10 +80,21 @@ func TestPackageUpstreams_RangeSurvivesCooldown(t *testing.T) {
 		t.Fatal("cooldown should demote pypi without triggering a full probe")
 	}
 	// 常驻中继只在启动时装入这份快照，冷却到期没有新的 SetUpstreams。
-	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(plans)}
+	e := &engine{cfg: Config{PackageHistory: h}, upstreams: PackageUpstreams(plans), clock: h.Clock, strikes: make(map[Route]map[string]int)}
+	if got := e.rangeSources(t.Context(), RoutePackages, newChunkPlan(h.Clock)); len(got) != 1 || got[0].Key != "aliyun" {
+		t.Errorf("cooling source scheduled: %+v", got)
+	}
 	now = now.Add(2 * time.Minute)
 	got := e.rangeSources(t.Context(), RoutePackages, newChunkPlan(h.Clock))
 	if len(got) != 2 || got[0].Key != "aliyun" || got[1].Key != "pypi" {
 		t.Fatalf("lost Range capability after cooldown: %+v", got)
+	}
+	e.demoteUpstream(RoutePackages, "aliyun")
+	if got := e.rangeSources(t.Context(), RoutePackages, newChunkPlan(h.Clock)); len(got) != 1 || got[0].Key != "pypi" {
+		t.Errorf("session cooldown ignored: %+v", got)
+	}
+	e.setUpstreams(RoutePackages, []Upstream{{Key: "pypi"}})
+	if got := e.rangeSources(t.Context(), RoutePackages, newChunkPlan(h.Clock)); len(got) != 0 {
+		t.Errorf("stale Range after refresh: %+v", got)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
@@ -396,5 +397,37 @@ func TestProductionEnvironment_RankerAndRelayPropagate(t *testing.T) {
 	}
 	if _, err := NewProductionEnvironment(layout, WithProductionRanker(nil)); err == nil {
 		t.Fatal("WithProductionRanker(nil) error = nil, want error")
+	}
+}
+
+func TestCandidateService_LockAtDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runner := &fakeDependenciesRunner{onRun: func([]string, RunOptions) {
+			<-time.After(solveSourceTimeout)
+			synctest.Wait()
+		}}
+		svc := &CandidateService{runner: runner}
+		if _, err := svc.runSourceLock(t.Context(), SolverSource{}, false, nil, RunOptions{}); err != nil {
+			t.Fatalf("successful lock lost: %v", err)
+		}
+	})
+}
+
+func TestSolveFinalDiagnostic(t *testing.T) {
+	const retry = "warning: HTTP status server error (503 Busy)\n"
+	for _, tc := range []struct {
+		final  string
+		code   int
+		status string
+	}{
+		{"error: HTTP status client error (401 Unauthorized)", 401, "artifact_read_failed"},
+		{"× No solution found when resolving dependencies: conflicting requirements", 0, "unsolvable"},
+	} {
+		result := UVResult{ExitCode: 1, Stderr: retry + tc.final}
+		code := solveHTTPStatus(result)
+		status, _, _ := classifyUVSolveFailure(result, nil, false, code)
+		if status != tc.status || code != tc.code {
+			t.Errorf("%s: %s %d", tc.final, status, code)
+		}
 	}
 }

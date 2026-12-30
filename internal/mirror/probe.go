@@ -29,7 +29,7 @@ var (
 	// ErrInvalidProbeRequest 表示 Probe 的 Plan 或 ProbeTarget 参数非法。
 	ErrInvalidProbeRequest = errors.New("mirror probe request is invalid")
 
-	errProbeBudgetExceeded = errors.New("probe budget exceeded before response headers")
+	errProbeBudgetExceeded = errors.New("probe budget exceeded before first sample")
 	errProbeCancelled      = errors.New("probe request cancelled")
 	errProbeHTTPStatus     = errors.New("probe response status is not successful")
 	errProbeRedirectPolicy = errors.New("probe redirect violates download policy")
@@ -56,7 +56,7 @@ type ProbeResult struct {
 	AcceptRanges bool
 	Err          error
 	// 按实际探测时刻记账，命中进程缓存时不可延长跨进程摘要或故障冷却。
-	probedAt   time.Time
+	cachedAt   time.Time
 	httpStatus int
 }
 
@@ -318,6 +318,10 @@ func (p *Prober) probeSource(
 
 	read, readErr := io.CopyN(io.Discard, response.Body, window)
 	finishedAt := p.clock()
+	if read == 0 && budgetCtx.Err() != nil {
+		result.Err = classifyProbeTransportError(operationCtx, budgetCtx, budgetCtx.Err())
+		return result
+	}
 	if errors.Is(readErr, io.EOF) {
 		readErr = nil
 	}

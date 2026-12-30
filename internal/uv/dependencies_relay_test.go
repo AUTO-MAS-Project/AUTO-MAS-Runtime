@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -244,11 +245,11 @@ func TestDependencies_RelayWithoutPlannedArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := mirror.PackageHistory{Layout: f.layout, Policy: policy, Clock: clock}
-	if _, err := f.service.relayPlans(t.Context(), h, "first.whl"); err != nil {
+	if _, err := f.service.relayPlans(t.Context(), h, true, "first.whl"); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(16 * time.Minute)
-	plans, err := f.service.relayPlans(t.Context(), h, "")
+	plans, err := f.service.relayPlans(t.Context(), h, false, "")
 	if err != nil || probes != 1 || plans.Metadata.Sources()[1].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" {
 		t.Fatalf("no planned artifact: metadata=%v artifacts=%v probes=%d err=%v", plans.Metadata.Sources(), plans.Artifacts.Sources(), probes, err)
 	}
@@ -266,7 +267,7 @@ func TestDependencies_RelayWithoutPlannedArtifact(t *testing.T) {
 	// 进程缓存也到期后，不能用另一个阶段登记的目标触发探测。
 	now = now.Add(15 * time.Minute)
 	ranker.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget("unrelated.whl"))
-	plans, err = f.service.relayPlans(t.Context(), h, "")
+	plans, err = f.service.relayPlans(t.Context(), h, false, "")
 	if err != nil || probes != 1 || plans.Artifacts.Sources()[0].Key() != "pypi" || len(plans.AcceptRanges) != 0 {
 		t.Fatalf("stale probe reused: probes=%d cached=%d err=%v", probes, len(plans.AcceptRanges), err)
 	}
@@ -626,5 +627,25 @@ func TestDependencies_FrozenManagedMirrorCandidateUsesRelay(t *testing.T) {
 			t.Fatal(err)
 		}
 		fixture.assertNoStagingLeftovers(t)
+	}
+}
+
+func TestDependencies_UnplannedProbe(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS falls back to direct sync")
+	}
+	f := newRelayFixture(t, &fakeRelayFactory{err: errors.New("relay unavailable")})
+	var got mirror.ProbeTarget
+	ranker, err := mirror.NewRanker(f.service.catalog, mirror.WithRankerProbeFunc(func(_ context.Context, _ mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		got = target
+		return nil, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.intel = ranker
+	_, _, err = f.service.syncWithRelay(t.Context(), f.request(t, mirror.PolicySpec{}), "missing.lock", syncProject{}, mirror.PackageHistory{Layout: f.layout})
+	if err != nil || got != mirror.PackageProbeTarget("") {
+		t.Fatalf("fallback target=%+v err=%v", got, err)
 	}
 }

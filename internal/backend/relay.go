@@ -92,6 +92,9 @@ func (s *ManagedSupervisor) startSupervisedRelay(
 	diagnostics *relayDiagnostics,
 ) (*supervisedRelay, uv.SupervisionInfrastructure, error) {
 	history := mirror.PackageHistory{Layout: s.layout, Policy: s.deps.MirrorPolicy, Clock: s.deps.Clock}
+	if s.deps.Ranker != nil {
+		history.Clock = s.deps.Ranker.ProbeTime
+	}
 	plans, err := planSupervision(ctx, history)
 	if err != nil {
 		return nil, uv.SupervisionInfrastructure{}, err
@@ -110,7 +113,7 @@ func (s *ManagedSupervisor) startSupervisedRelay(
 		Upstreams:      upstreams,
 		Ports:          supervisedRelayPorts(s.layout.IdentityKey(), backendPort),
 		ClientCache:    true,
-	}, relay.Deps{PinStaging: func(ctx context.Context, dir string) (io.Closer, error) {
+	}, relay.Deps{Clock: history.Clock, PinStaging: func(ctx context.Context, dir string) (io.Closer, error) {
 		return filesystem.EnsureManagedDirectory(ctx, s.layout, dir)
 	}, Logger: relayLogger(diagnostics)})
 	if err != nil {

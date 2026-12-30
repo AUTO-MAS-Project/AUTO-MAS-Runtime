@@ -3,6 +3,7 @@ package mirror
 import (
 	"cmp"
 	"context"
+	"maps"
 	"slices"
 	"time"
 )
@@ -23,11 +24,11 @@ func (h PackageHistory) Plans(ctx context.Context, base Plan) PackagePlans {
 	if base.kind != KindPackageIndex || base.offline {
 		return PackagePlans{Metadata: base, Artifacts: base, State: make(map[string]PackageSourceState)}
 	}
-	return h.packagePlans(base, h.Snapshot(ctx), Plan{}, nil)
+	return h.packagePlans(base, h.Snapshot(ctx), nil)
 }
 
-// 索引只参考短期磁盘摘要。进程内已有制品实测排名时，只需将仍在冷却的源移到末尾。
-func (h PackageHistory) packagePlans(base Plan, snapshot PackageSnapshot, ranked Plan, probes []ProbeResult) PackagePlans {
+// 索引只参考短期磁盘摘要。制品还可使用进程内的实测结果。
+func (h PackageHistory) packagePlans(base Plan, snapshot PackageSnapshot, probes []ProbeResult) PackagePlans {
 	plans := PackagePlans{State: make(map[string]PackageSourceState), AcceptRanges: make(map[string]bool)}
 	now := h.now()
 	pin, _ := h.Policy.Preferred(KindPackageIndex)
@@ -49,34 +50,27 @@ func (h PackageHistory) packagePlans(base Plan, snapshot PackageSnapshot, ranked
 			covered = false
 			continue
 		}
-		// 冷却只调整优先级。常驻中继到期时不会重新装载 Range 能力。
+		// 冷却期间保留能力。常驻中继到期时不会重新装载 Range 能力。
 		healthy = healthy || !now.Before(state.CooldownUntil)
 		plans.AcceptRanges[src.key] = *state.AcceptRanges
 	}
 	plans.HasRecentProbe = covered && healthy
-	// 与实测排序配套的进程探测优先于磁盘摘要，失败或不支持时也要覆盖旧值。
-	for _, probe := range probes {
-		key := probe.Source.Key()
-		plans.AcceptRanges[key] = probe.OK && probe.AcceptRanges
-	}
 	plans.Metadata = orderPackages(base, snapshot, now, pin, true)
-	if len(probes) == 0 {
-		plans.Artifacts = orderPackages(base, snapshot, now, pin, false)
-	} else {
-		// RankPlan 已按显式首选、吞吐和首字节排好序。保持该轮实测的原始精度与有效期。
-		plans.Artifacts = ranked
-		var ready, cooling []Source
-		for _, src := range ranked.sources {
-			if src.key != pin && now.Before(snapshot.Sources[src.key].CooldownUntil) {
-				cooling = append(cooling, src)
-			} else {
-				ready = append(ready, src)
+	// 进程测量只覆盖本次制品排序，不延长磁盘摘要或改变索引顺序。
+	if len(probes) != 0 {
+		snapshot.Sources = maps.Clone(snapshot.Sources)
+		for _, p := range probes {
+			key := p.Source.Key()
+			state := snapshot.Sources[key]
+			state.ProbedAt, state.TTFBMs, state.BytesPerSecond = now, 0, 0
+			if p.OK {
+				state.TTFBMs, state.BytesPerSecond = p.TTFB.Milliseconds(), p.BytesPerSecond
 			}
-		}
-		if len(cooling) > 0 {
-			plans.Artifacts = newPlan(base.kind, append(ready, cooling...))
+			snapshot.Sources[key] = state
+			plans.AcceptRanges[key] = p.OK && p.AcceptRanges
 		}
 	}
+	plans.Artifacts = orderPackages(base, snapshot, now, pin, false)
 	return plans
 }
 
@@ -88,7 +82,7 @@ func orderPackages(base Plan, snapshot PackageSnapshot, now time.Time, pin strin
 
 // UpstreamOrder 在请求开始时只更新冷却。两条路由保留各自的实测顺序，
 // 后台测速必须连同 Range 能力一起通过 SetUpstreams 更新制品队列。
-func (h PackageHistory) UpstreamOrder(ctx context.Context, metadata bool, slow []string) func(a, b string) int {
+func (h PackageHistory) UpstreamOrder(ctx context.Context, metadata bool, slow []string) (func(a, b string) int, func(string) bool) {
 	snapshot := h.Snapshot(ctx)
 	now := h.now()
 	pin, _ := h.Policy.Preferred(KindPackageIndex)
@@ -113,7 +107,7 @@ func (h PackageHistory) UpstreamOrder(ctx context.Context, metadata bool, slow [
 			prefer(ready(a), ready(b)),
 			prefer(a == official, b == official),
 		)
-	}
+	}, ready
 }
 
 func packageComparator(snapshot PackageSnapshot, now time.Time, pin string, metadata bool) func(a, b Source) int {
@@ -171,18 +165,5 @@ func prefer(a, b bool) int {
 
 // OrderMetadata 排列索引与求解的单源查询顺序。
 func (h PackageHistory) OrderMetadata(ctx context.Context, base Plan) Plan {
-	return h.order(ctx, base, true)
-}
-
-// OrderArtifacts 排列制品下载顺序。
-func (h PackageHistory) OrderArtifacts(ctx context.Context, base Plan) Plan {
-	return h.order(ctx, base, false)
-}
-
-func (h PackageHistory) order(ctx context.Context, base Plan, metadata bool) Plan {
-	if base.kind != KindPackageIndex || base.offline {
-		return base
-	}
-	pin, _ := h.Policy.Preferred(KindPackageIndex)
-	return orderPackages(base, h.Snapshot(ctx), h.now(), pin, metadata)
+	return h.Plans(ctx, base).Metadata
 }

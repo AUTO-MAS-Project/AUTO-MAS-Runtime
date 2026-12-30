@@ -462,7 +462,7 @@ func TestFetch_SlowPackageStream(t *testing.T) {
 		{"registered", true, true}, {"unregistered", false, true}, {"only source", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			data := testContent(900<<10, 7)
+			data := testContent(1536<<10, 7)
 			first, backup := newFakeMirror(t, false), newFakeMirror(t, false)
 			first.put(wheelPath, data)
 			backup.put(wheelPath, data)
@@ -509,10 +509,12 @@ func TestFetch_SlowPackageStillAvailable(t *testing.T) {
 		registered                 bool
 		wantSlowGET, wantBackupGET int
 	}{
+		{"near end", 600 << 10, true, 1, 0},
+		{"cooling", 1536 << 10, true, 1, 0},
 		{"complete locked", 512 << 10, true, 1, 0},
 		{"complete dynamic", 512 << 10, false, 1, 0},
-		{"incomplete with missing backup", 900 << 10, true, 2, 1},
-		{"dynamic with missing backup", 900 << 10, false, 2, 0},
+		{"incomplete with missing backup", 1536 << 10, true, 2, 1},
+		{"dynamic with missing backup", 1536 << 10, false, 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := testContent(tc.size, 77)
@@ -526,6 +528,9 @@ func TestFetch_SlowPackageStillAvailable(t *testing.T) {
 			}
 			cfg.PackageHistory = relayPackageHistory(t)
 			cfg.PackageHistory.Remember(t.Context(), "ustc", "")
+			if tc.name == "cooling" {
+				cfg.PackageHistory.RecordFailure(t.Context(), "aliyun", "", "timeout")
+			}
 			f := startFixture(t, fixtureOptions{cfg: cfg}, slow, missing)
 			f.clock.setStep(time.Second)
 			resp, got := f.get(t, relayPath(wheelPath))

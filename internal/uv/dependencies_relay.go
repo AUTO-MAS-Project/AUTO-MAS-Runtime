@@ -90,7 +90,7 @@ func (s *DependenciesService) syncWithRelay(
 		}
 		relayLogf(request.RelayLog, "warning", "relay lock planning unavailable; uv retains frozen verification", map[string]any{"failureKind": "lock_plan_invalid"})
 	}
-	plans, err := s.relayPlans(ctx, history, plan.Largest.Path)
+	plans, err := s.relayPlans(ctx, history, true, plan.Largest.Path)
 	if err != nil {
 		return DependenciesResult{}, true, err
 	}
@@ -218,11 +218,11 @@ func relayLogf(log func(level, message string, fields map[string]any), level, me
 	log(level, message, fields)
 }
 
-func (s *DependenciesService) relayPlans(ctx context.Context, history mirror.PackageHistory, path string) (mirror.PackagePlans, error) {
+func (s *DependenciesService) relayPlans(ctx context.Context, history mirror.PackageHistory, probe bool, path string) (mirror.PackagePlans, error) {
 	if s.intel != nil {
 		var plans mirror.PackagePlans
 		var err error
-		if path == "" {
+		if !probe {
 			plans, err = s.intel.CachedPackages(ctx, history)
 		} else {
 			plans, err = s.intel.ProbePackages(ctx, history, path)
@@ -241,23 +241,10 @@ func (s *DependenciesService) relayPlans(ctx context.Context, history mirror.Pac
 
 // dominantSource 返回贡献字节最多的源 key；没有字节记录时返回 relay。
 func dominantSource(summary relay.Summary) string {
-	best, bestBytes := relaySourceKey, int64(-1)
-	keys := make([]string, 0, len(summary.BySource))
-	for key := range summary.BySource {
-		keys = append(keys, key)
+	if best := summary.TopSource(); best != "" {
+		return best
 	}
-	// 固定遍历顺序，让并列时的结果可复现。
-	for i := 1; i < len(keys); i++ {
-		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
-			keys[j], keys[j-1] = keys[j-1], keys[j]
-		}
-	}
-	for _, key := range keys {
-		if bytes := summary.BySource[key]; bytes > bestBytes {
-			best, bestBytes = key, bytes
-		}
-	}
-	return best
+	return relaySourceKey
 }
 
 // RelaySummaryDetails 把中继摘要整理成 result.details.relay（增补 2 C18 第 7 条）。

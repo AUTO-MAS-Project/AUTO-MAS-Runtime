@@ -591,3 +591,21 @@ func TestRanker_WarmProbesRequestedKinds(t *testing.T) {
 		t.Fatal("WithRankerProber(nil) error = nil, want error")
 	}
 }
+
+func TestRanker_RetryFailedPackageProbe(t *testing.T) {
+	h := testPackageHistory(t)
+	h.Remember(t.Context(), "tencent", "")
+	p := &fakeRankerProber{err: errors.New("probe unavailable")}
+	r, err := NewRanker(mustDefaultCatalog(t), withRankerSourceProber(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ProbePackages(t.Context(), h, ""); err != nil {
+		t.Fatal(err)
+	}
+	p.err = nil
+	plans, err := r.ProbePackages(t.Context(), h, "")
+	if err != nil || p.probeCalls() != 2 || plans.Artifacts.Sources()[0].Key() != "tencent" {
+		t.Fatalf("calls=%d order=%s err=%v", p.probeCalls(), planKeys(plans.Artifacts), err)
+	}
+}

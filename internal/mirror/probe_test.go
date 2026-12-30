@@ -703,3 +703,17 @@ func TestProbeThroughput_ClampsElapsed(t *testing.T) {
 		})
 	}
 }
+
+func TestProber_EmptyBudget(t *testing.T) {
+	budget, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p := mustProber(t, WithProbeClient(httpClientFunc(func(req *http.Request) (*http.Response, error) {
+		cancel()
+		return &http.Response{StatusCode: 206, Request: req, Body: http.NoBody}, nil
+	})))
+	src, _ := mustDefaultCatalog(t).Source(KindPackageIndex, "pypi")
+	got := p.probeSource(t.Context(), budget, src, "https://files.pythonhosted.org/packages/test.whl", probeTestWindow)
+	if got.OK || !errors.Is(got.Err, errProbeBudgetExceeded) {
+		t.Fatalf("empty probe: %+v", got)
+	}
+}
