@@ -36,11 +36,15 @@ type Ranker struct {
 	ranked  RankedFunc
 	logger  func(message string)
 
-	mu      sync.Mutex // 保护 targets、results 与 inflight
+	mu      sync.Mutex // 保护 targets 与 rounds
 	targets map[Kind]ProbeTarget
-	results map[Kind][]ProbeResult
-	// inflight 让同一 Kind 的并发首次调用只探测一次，其余调用等待结果。
-	inflight map[Kind]chan struct{}
+	rounds  map[probeKey]*probeRound
+}
+
+// 同一策略共用在途探测。完成后只记本次操作用过的缓存编号，避免把另一操作的新测量归给本次。
+type probeRound struct {
+	done       chan struct{}
+	generation uint64
 }
 
 // RankerOption 配置构造后只读的 Ranker 依赖。
@@ -137,11 +141,10 @@ func NewRanker(catalog *Catalog, options ...RankerOption) (*Ranker, error) {
 		return nil, fmt.Errorf("%w: catalog", ErrInvalidRankerOption)
 	}
 	ranker := &Ranker{
-		catalog:  catalog,
-		cache:    NewProbeCache(time.Now, DefaultProbeCacheTTL),
-		targets:  make(map[Kind]ProbeTarget, len(AllKinds())),
-		results:  make(map[Kind][]ProbeResult, len(AllKinds())),
-		inflight: make(map[Kind]chan struct{}, len(AllKinds())),
+		catalog: catalog,
+		cache:   NewProbeCache(time.Now, DefaultProbeCacheTTL),
+		targets: make(map[Kind]ProbeTarget, len(AllKinds())),
+		rounds:  make(map[probeKey]*probeRound, len(AllKinds())),
 	}
 	for _, option := range options {
 		if option == nil {
@@ -161,9 +164,9 @@ func NewRanker(catalog *Catalog, options ...RankerOption) (*Ranker, error) {
 	return ranker, nil
 }
 
-// SetTarget 登记某个 Kind 的探针目标；uv 与 git 的目标在启动时已知，python 与 package-index 由各自阶段在探测前登记。
+// SetTarget 只登记可复用的非包索引目标。包制品按锁选择，由 ProbePackages 随本次调用传递。
 func (r *Ranker) SetTarget(kind Kind, target ProbeTarget) {
-	if r == nil || !kind.Valid() || target.Kind != kind {
+	if r == nil || kind == KindPackageIndex || !kind.Valid() || target.Kind != kind {
 		return
 	}
 	r.mu.Lock()
@@ -171,18 +174,85 @@ func (r *Ranker) SetTarget(kind Kind, target ProbeTarget) {
 	r.mu.Unlock()
 }
 
-// Results 返回某个 Kind 最近一次探测的结果（按最终尝试顺序）；未探测过返回 nil。
-func (r *Ranker) Results(kind Kind) []ProbeResult {
-	if r == nil {
+// Results 返回本策略最近一次探测的结果，未探测过返回 nil。
+func (r *Ranker) Results(kind Kind, policy Policy) []ProbeResult {
+	if r == nil || policy.Offline() {
 		return nil
 	}
+	base, err := BuildPlan(r.catalog, policy.OrDefault(), kind)
+	if err != nil {
+		return nil
+	}
+	pinned, _ := policy.Preferred(kind)
+	key := probeKeyFor(base, pinned)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	results, ok := r.results[kind]
-	if !ok {
+	round := r.rounds[key]
+	if round == nil {
 		return nil
 	}
-	return append([]ProbeResult(nil), results...)
+	return r.cache.measurements(key, round.generation)
+}
+
+// ProbeTime 是包源测量的时钟。独立读写同一份 PackageHistory 时也应使用这个时钟。
+func (r *Ranker) ProbeTime() time.Time {
+	return r.cache.now()
+}
+
+// PackageProbeTarget 优先使用本次要取的锁内制品。无锁的查询与监督使用公开的通用 wheel，
+// 只取同一个 256 KiB 窗口，不访问或合并任何索引页。
+func PackageProbeTarget(path string) ProbeTarget {
+	if path == "" {
+		path = "71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl"
+	}
+	return ProbeTarget{Kind: KindPackageIndex, Path: path, WindowBytes: DefaultProbeWindowBytes}
+}
+
+// ProbePackages 执行有界制品探测。测量、健康记录与排序统一使用 ProbeTime，不修改调用方的 h.Clock。
+// 测速与缓存锁互不重叠，写入失败时保留本轮实测顺序。
+func (r *Ranker) ProbePackages(ctx context.Context, h PackageHistory, path string) (PackagePlans, error) {
+	target := PackageProbeTarget(path)
+	return r.packagePlans(ctx, h, &target)
+}
+
+// CachedPackages 按 ProbeTime 复用实测顺序，不发起网络请求或更新健康记录。
+func (r *Ranker) CachedPackages(ctx context.Context, h PackageHistory) (PackagePlans, error) {
+	return r.packagePlans(ctx, h, nil)
+}
+
+func (r *Ranker) packagePlans(ctx context.Context, h PackageHistory, target *ProbeTarget) (PackagePlans, error) {
+	h.Policy = h.Policy.OrDefault()
+	base, err := r.basePlan(ctx, h.Policy, KindPackageIndex)
+	if err != nil {
+		return PackagePlans{}, err
+	}
+	if base.Offline() {
+		return h.Plans(ctx, base), nil
+	}
+	h.Clock = r.ProbeTime
+	var plans PackagePlans
+	_, results, err := r.rank(ctx, h.Policy, base, target, func(probes []ProbeResult) Plan {
+		// 新探测只合并一次。事件、诊断和实际下载共用包含冷却及上次成功源的顺序。
+		// 落盘和进程缓存共用探测结束时刻，不能用稍后的缓存写入时间给测量续期。
+		at := h.now()
+		h.Clock = func() time.Time { return at }
+		plans = h.packagePlans(base, h.RecordProbe(ctx, probes), nil)
+		for i := range probes {
+			probes[i].cachedAt = at
+		}
+		return plans.Artifacts
+	})
+	if err != nil {
+		return PackagePlans{}, err
+	}
+	if plans.State != nil {
+		return plans, nil
+	}
+	if target == nil {
+		// 纯缓存查询不升级旧文件，也不为另一个工作区回写进程测量。
+		return h.packagePlans(base, h.Snapshot(ctx), results), nil
+	}
+	return h.packagePlans(base, h.RecordProbe(ctx, results), results), nil
 }
 
 // PlanFunc 返回可注入各消费方的尝试顺序构造函数。
@@ -200,8 +270,25 @@ func (r *Ranker) Warm(ctx context.Context, policy Policy, kinds ...Kind) error {
 	return nil
 }
 
-// Plan 是 PlanFunc 的实现：目录顺序 → 缓存命中直接返回 → 否则有目标就探测并排序。
+// Plan 对包索引仅返回策略允许的目录顺序，不能把制品测速或其缓存带入元数据规划。
+// 其他类别优先复用缓存，未命中且有目标时才探测并排序。
 func (r *Ranker) Plan(ctx context.Context, policy Policy, kind Kind) (Plan, error) {
+	base, err := r.basePlan(ctx, policy, kind)
+	if err != nil || base.Offline() || kind == KindPackageIndex {
+		return base, err
+	}
+	r.mu.Lock()
+	registered, ok := r.targets[kind]
+	r.mu.Unlock()
+	var target *ProbeTarget
+	if ok {
+		target = &registered
+	}
+	ranked, _, err := r.rank(ctx, policy, base, target, nil)
+	return ranked, err
+}
+
+func (r *Ranker) basePlan(ctx context.Context, policy Policy, kind Kind) (Plan, error) {
 	if r == nil {
 		return Plan{}, fmt.Errorf("%w: ranker is nil", ErrInvalidRankerOption)
 	}
@@ -211,64 +298,96 @@ func (r *Ranker) Plan(ctx context.Context, policy Policy, kind Kind) (Plan, erro
 	if err := ctx.Err(); err != nil {
 		return Plan{}, err
 	}
-	base, err := BuildPlan(r.catalog, policy, kind)
-	if err != nil {
-		return Plan{}, err
-	}
-	if base.Offline() || kind == KindPackageIndex {
-		return base, nil
-	}
-	seal := base.Seal()
-	if ranked, _, ok := r.cache.Lookup(kind, seal); ok {
-		return ranked, nil
-	}
-	r.mu.Lock()
-	target, hasTarget := r.targets[kind]
-	if !hasTarget {
-		r.mu.Unlock()
-		return base, nil
-	}
-	if waiter, running := r.inflight[kind]; running {
-		r.mu.Unlock()
-		select {
-		case <-waiter:
-		case <-ctx.Done():
-			return Plan{}, ctx.Err()
-		}
-		if ranked, _, ok := r.cache.Lookup(kind, seal); ok {
-			return ranked, nil
-		}
-		return base, nil
-	}
-	done := make(chan struct{})
-	r.inflight[kind] = done
-	r.mu.Unlock()
-	defer func() {
-		r.mu.Lock()
-		delete(r.inflight, kind)
-		r.mu.Unlock()
-		close(done)
-	}()
-
-	pinned, _ := policy.Preferred(kind)
-	ranked, results, err := r.probeAndRank(ctx, base, target, pinned)
-	if err != nil {
-		return Plan{}, err
-	}
-	r.mu.Lock()
-	r.results[kind] = results
-	r.mu.Unlock()
-	r.cache.Store(kind, seal, ranked, results)
-	if r.ranked != nil {
-		if err := r.ranked(kind, ranked, append([]ProbeResult(nil), results...)); err != nil {
-			return Plan{}, err
-		}
-	}
-	return ranked, nil
+	return BuildPlan(r.catalog, policy, kind)
 }
 
-// probeAndRank 执行一次探测并排序；探测失败退回 base，只有取消与报告回调错误会返回 error。
-func (r *Ranker) probeAndRank(ctx context.Context, base Plan, target ProbeTarget, pinned string) (Plan, []ProbeResult, error) {
+// 指定目录首项时基础顺序不变，但该项必须始终置顶，不能与未指定首选的测量共用排名。
+func probeKeyFor(base Plan, pinned string) probeKey {
+	key := probeKey{base.Kind(), base.Seal()}
+	if pinned != "" {
+		key.seal += ":" + pinned
+	}
+	return key
+}
+
+// rank 将探针和顺序一起返回。并发请求不能以另一个策略最后写入的 Results 为准。
+func (r *Ranker) rank(ctx context.Context, policy Policy, base Plan, target *ProbeTarget, packageOrder func([]ProbeResult) Plan) (Plan, []ProbeResult, error) {
+	kind := base.Kind()
+	pinned, _ := policy.Preferred(kind)
+	key := probeKeyFor(base, pinned)
+	// 缓存查找与在途登记必须连续。等待者在前一轮取消或缓存被替换后重新检查。
+	var round *probeRound
+	for {
+		if err := ctx.Err(); err != nil {
+			return Plan{}, nil, err
+		}
+		r.mu.Lock()
+		round = r.rounds[key]
+		if round == nil {
+			round = &probeRound{}
+			r.rounds[key] = round
+		}
+		if entry, ok := r.cache.lookup(key); ok {
+			round.generation = entry.generation
+			r.mu.Unlock()
+			return entry.plan, entry.results, nil
+		}
+		if target == nil {
+			r.mu.Unlock()
+			return base, nil, nil
+		}
+		if waiter := round.done; waiter != nil {
+			r.mu.Unlock()
+			select {
+			case <-waiter:
+				continue
+			case <-ctx.Done():
+				return Plan{}, nil, ctx.Err()
+			}
+		}
+		round.done = make(chan struct{})
+		r.mu.Unlock()
+		break
+	}
+	defer func() {
+		r.mu.Lock()
+		close(round.done)
+		round.done = nil
+		r.mu.Unlock()
+	}()
+
+	results, err := r.probe(ctx, base, *target)
+	if err != nil {
+		return Plan{}, nil, err
+	}
+	if len(results) == 0 {
+		return base, nil, nil
+	}
+	var ranked Plan
+	if packageOrder != nil {
+		results = append([]ProbeResult(nil), results...)
+		ranked = packageOrder(results)
+	} else {
+		ranked, err = RankPlan(base, results, pinned)
+		if err != nil {
+			r.log(fmt.Sprintf("network ranking for %s failed, keeping catalog order: %v", kind, err))
+			ranked = base
+		}
+	}
+	results = orderResults(ranked, results)
+	r.mu.Lock()
+	round.generation = r.cache.store(key, ranked, results)
+	r.mu.Unlock()
+	if r.ranked != nil {
+		if err := r.ranked(kind, ranked, append([]ProbeResult(nil), results...)); err != nil {
+			return Plan{}, nil, err
+		}
+	}
+	return ranked, results, nil
+}
+
+// probe 只采集测量。探测器故障不缓存，取消与报告回调错误交给调用方。
+func (r *Ranker) probe(ctx context.Context, base Plan, target ProbeTarget) ([]ProbeResult, error) {
 	total := len(base.sources)
 	completed := 0
 	var reportErr error
@@ -282,21 +401,16 @@ func (r *Ranker) probeAndRank(ctx context.Context, base Plan, target ProbeTarget
 		}
 	})
 	if reportErr != nil {
-		return Plan{}, nil, reportErr
+		return nil, reportErr
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return Plan{}, nil, err
+			return nil, err
 		}
 		r.log(fmt.Sprintf("network probe for %s failed, keeping catalog order: %v", base.kind, err))
-		return base, nil, nil
+		return nil, nil
 	}
-	ranked, rankErr := RankPlan(base, results, pinned)
-	if rankErr != nil {
-		r.log(fmt.Sprintf("network ranking for %s failed, keeping catalog order: %v", base.kind, rankErr))
-		return base, results, nil
-	}
-	return ranked, orderResults(ranked, results), nil
+	return results, nil
 }
 
 // orderResults 把探测结果按最终尝试顺序重排，供 result.details.networkProbe 直接输出。

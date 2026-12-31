@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	git "github.com/go-git/go-git/v5"
@@ -325,6 +326,194 @@ func TestCandidateService_SolveIsolatesSourcesAndRecordsEvidence(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(layout.OperationsDir(), "active.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Runtime must not write active.json")
+	}
+}
+
+func TestCandidateService_SolvePreservesArtifactPreference(t *testing.T) {
+	for _, outcome := range []string{"solved", "conflict"} {
+		t.Run(outcome, func(t *testing.T) {
+			root := t.TempDir()
+			layout, err := config.NewLayout(root, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const opID = "01K9T7N000A1B2C3D4E5F6G7H8"
+			writeTestSolverInput(t, layout, uv.SolverInput{
+				SchemaVersion: 1, OperationID: opID,
+				Target:       uv.SolverTarget{AppVersion: "v5.10.0-beta.1", SDKVersion: "5.10.0b1", PythonVersion: "3.12.13", Platform: "win32-x64"},
+				Baseline:     uv.SolverBaseline{AppVersion: "v5.10.0-beta.1", SDKVersion: "5.10.0b1"},
+				Requirements: []string{"auto-mas-maa-adapter==0.1.4"},
+				Sources:      []uv.SolverSource{{Key: "pypi", SimpleURL: "https://pypi.org/simple"}},
+			})
+			h := mirror.PackageHistory{Layout: layout}
+			h.Remember(t.Context(), "aliyun", "")
+			runner := stubCandidateRunner{run: func(_ context.Context, _ []string, opts uv.RunOptions) (uv.UVResult, error) {
+				if outcome == "conflict" {
+					return uv.UVResult{ExitCode: 1, Stderr: "No solution found: plugin-b requires incompatible dependencies"}, errors.New("conflict")
+				}
+				lock := testCandidateLock("https://pypi.org/simple", strings.Repeat("a", 64), "5.10.0b1", "0.1.4")
+				return uv.UVResult{}, os.WriteFile(filepath.Join(opts.ProjectDir, "uv.lock"), []byte(lock), 0600)
+			}}
+			service, err := uv.NewCandidateService(layout, runner, &stubCandidateRemover{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := service.Solve(t.Context(), uv.CandidateSolveRequest{OperationID: opID})
+			var uvErr *uv.Error
+			if outcome == "solved" && (err != nil || got.SelectedSource != "pypi") ||
+				outcome == "conflict" && (!errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeDependencyUnsolvable) {
+				t.Fatalf("unexpected result: %+v, %v", got, err)
+			}
+			if key := h.Snapshot(t.Context()).LastSuccessfulSource; key != "aliyun" {
+				t.Fatalf("%s replaced artifact preference with %q", outcome, key)
+			}
+		})
+	}
+}
+
+func TestCandidateService_SolveSourceBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		layout, err := config.NewLayout(root, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const opID = "01K9T7N000A1B2C3D4E5F6G7H8"
+		writeTestSolverInput(t, layout, uv.SolverInput{
+			SchemaVersion: 1, OperationID: opID,
+			Target:       uv.SolverTarget{AppVersion: "v5.10.0-beta.1", SDKVersion: "5.10.0b1", PythonVersion: "3.12.13", Platform: "win32-x64"},
+			Baseline:     uv.SolverBaseline{AppVersion: "v5.10.0-beta.1", SDKVersion: "5.10.0b1"},
+			Requirements: []string{"auto-mas-plugin-mumu>=0.1.0"},
+		})
+		policy, err := mirror.NewPolicy(mirror.PolicySpec{Preferred: map[mirror.Kind]string{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		history := mirror.PackageHistory{Layout: layout, Policy: policy}
+		history.Remember(t.Context(), "aliyun", "")
+		caches := map[string]bool{}
+		runner := stubCandidateRunner{run: func(ctx context.Context, args []string, opts uv.RunOptions) (uv.UVResult, error) {
+			command := strings.Join(args, " ")
+			if strings.Count(command, "--default-index https://") != 1 || strings.Contains(command, "127.0.0.1") || caches[opts.CacheDir] {
+				t.Fatalf("source not isolated: %s, cache %s", command, opts.CacheDir)
+			}
+			caches[opts.CacheDir] = true
+			if len(caches) == 1 && !strings.Contains(command, "--default-index https://pypi.org/simple") {
+				t.Errorf("first query did not use official metadata: %s", command)
+			}
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) != 90*time.Second || opts.Environment["UV_HTTP_TIMEOUT"] != "30" {
+				t.Fatalf("deadline=%v, env=%v", deadline, opts.Environment)
+			}
+			switch len(caches) {
+			case 1:
+				// 虚拟时间推进到单源上限，父请求继续查询剩余源。
+				<-ctx.Done()
+				return uv.UVResult{ExitCode: -1, Stderr: "partial query"}, ctx.Err()
+			case 2:
+				return uv.UVResult{ExitCode: 2, Stderr: "HTTP status client error (408 Request Timeout)"}, errors.New("timeout")
+			case 3:
+				return uv.UVResult{ExitCode: 2, Stderr: "error sending request: operation timed out"}, errors.New("read")
+			case 4:
+				return uv.UVResult{ExitCode: 2, Stderr: "connection refused"}, errors.New("connect")
+			}
+			return uv.UVResult{ExitCode: 1, Stderr: "No solution found: Because only plugin-a<=1.0 is available and you require plugin-a>=2.0"}, errors.New("missing version")
+		}}
+		service, err := uv.NewCandidateService(layout, runner, &stubCandidateRemover{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = service.Solve(t.Context(), uv.CandidateSolveRequest{OperationID: opID, MirrorPolicy: policy})
+		var uvErr *uv.Error
+		if !errors.As(err, &uvErr) || uvErr.Code() != protocol.CodeUVMetadataReadFailed {
+			t.Fatalf("Solve=%v", err)
+		}
+		path, _ := layout.OperationEvidenceFile(opID)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ev uv.SolveEvidence
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Outcome != "query_incomplete" || len(ev.SourceAttempts) != 6 || len(caches) != 6 {
+			t.Fatalf("evidence=%+v", ev)
+		}
+		first := ev.SourceAttempts[0]
+		if first.Source != "pypi" || first.Status != "network_error" || !first.QueryIncomplete || first.DurationMS != 90_000 || first.Stderr != "partial query" {
+			t.Fatalf("timeout evidence=%+v", first)
+		}
+		state := history.Snapshot(t.Context())
+		for i, kind := range []string{"timeout", "timeout", "timeout", "connection", "", ""} {
+			src := ev.SourceAttempts[i]
+			if !src.QueryIncomplete || state.Sources[src.Source].LastFailureKind != kind {
+				t.Errorf("attempt %d: %+v, health=%+v, want incomplete and cooldown %q", i, src, state.Sources[src.Source], kind)
+			}
+		}
+		if ev.SourceAttempts[1].HTTPStatus != 408 || len(state.Sources) != 4 || state.LastSuccessfulSource != "aliyun" {
+			t.Fatalf("unexpected state=%+v", state)
+		}
+	})
+}
+
+func TestCandidateService_SolveParentCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offline bool
+	}{{"online", false}, {"offline", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			layout, err := config.NewLayout(root, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const id = "01K9T7N000A1B2C3D4E5F6G7H8"
+			writeTestSolverInput(t, layout, uv.SolverInput{
+				SchemaVersion: 1, OperationID: id,
+				Target:       uv.SolverTarget{AppVersion: "v5.10.0-beta.1", SDKVersion: "5.10.0b1", PythonVersion: "3.12.13", Platform: "win32-x64"},
+				Baseline:     uv.SolverBaseline{AppVersion: "v5.10.0-beta.1", SDKVersion: "5.10.0b1"},
+				Requirements: []string{"auto-mas-plugin-mumu>=0.1.0"},
+			})
+			policy, err := mirror.NewPolicy(mirror.PolicySpec{Offline: tc.offline})
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			runner := stubCandidateRunner{run: func(ctx context.Context, args []string, opts uv.RunOptions) (uv.UVResult, error) {
+				calls++
+				if tc.offline && (opts.Environment["UV_OFFLINE"] != "1" || opts.Environment["UV_HTTP_TIMEOUT"] != "" || strings.Contains(strings.Join(args, " "), "--default-index")) {
+					t.Fatalf("offline args=%v env=%v", args, opts.Environment)
+				}
+				cancel()
+				return uv.UVResult{ExitCode: -1}, ctx.Err()
+			}}
+			service, err := uv.NewCandidateService(layout, runner, &stubCandidateRemover{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = service.Solve(parent, uv.CandidateSolveRequest{OperationID: id, MirrorPolicy: policy})
+			if !errors.Is(err, context.Canceled) || calls != 1 {
+				t.Fatalf("Solve=%v calls=%d", err, calls)
+			}
+			path, _ := layout.OperationEvidenceFile(id)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ev uv.SolveEvidence
+			if err := json.Unmarshal(data, &ev); err != nil {
+				t.Fatal(err)
+			}
+			if ev.Outcome != "query_incomplete" || len(ev.SourceAttempts) != 1 || ev.SourceAttempts[0].Status != "cancelled" {
+				t.Fatalf("evidence=%+v", ev)
+			}
+			if _, err := os.Stat(layout.PyPISourceFile()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("cancellation affected history: %v", err)
+			}
+		})
 	}
 }
 

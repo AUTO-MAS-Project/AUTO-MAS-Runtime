@@ -210,6 +210,9 @@ func TestDependencies_SyncRotatesToTheNextMirrorOnFailure(t *testing.T) {
 	if result.Source != "tsinghua" || result.SourceKind != mirror.KindPackageIndex.String() {
 		t.Fatalf("result source = %q/%q, want tsinghua/package-index", result.Source, result.SourceKind)
 	}
+	if _, err := os.Stat(fixture.layout.PyPISourceFile()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("direct sync created artifact history, stat error = %v", err)
+	}
 	if result.AttemptCount != 2 || !result.LockRewritten || !result.Synchronized {
 		t.Fatalf("result = %#v, want 2 attempts with a rewritten lock", result)
 	}

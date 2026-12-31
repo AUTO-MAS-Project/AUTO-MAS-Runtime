@@ -9,7 +9,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
@@ -37,11 +39,11 @@ func ProductionRelayFactory() RelayFactory {
 	}
 }
 
-// sourceIntel 是各服务从测速器读取的最小能力：登记探针目标、读取实测结果（Accept-Ranges 等）。
-// 生产实现是 *mirror.Ranker；不注入时探针目标无处登记，中继上游的 Range 能力由中继自行探知。
-type sourceIntel interface {
-	SetTarget(kind mirror.Kind, target mirror.ProbeTarget)
-	Results(kind mirror.Kind) []mirror.ProbeResult
+// packageIntel 把本次锁的目标、策略与测量关联起来，避免读取其他调用的最近结果。
+type packageIntel interface {
+	ProbeTime() time.Time
+	ProbePackages(ctx context.Context, history mirror.PackageHistory, path string) (mirror.PackagePlans, error)
+	CachedPackages(ctx context.Context, history mirror.PackageHistory) (mirror.PackagePlans, error)
 }
 
 // WithDependenciesRelay 启用经回环中继的依赖同步（增补 2 C17）；nil 工厂视为参数错误。
@@ -55,8 +57,8 @@ func WithDependenciesRelay(factory RelayFactory) DependenciesOption {
 	}
 }
 
-// WithDependenciesIntel 注入测速器，用于登记包索引探针目标并把 Accept-Ranges 能力交给中继。
-func WithDependenciesIntel(intel sourceIntel) DependenciesOption {
+// WithDependenciesIntel 注入按锁探测制品并返回两种顺序和 Range 能力的测速器。
+func WithDependenciesIntel(intel packageIntel) DependenciesOption {
 	return func(options *dependenciesOptions) error {
 		if options == nil || intel == nil {
 			return errors.New("dependencies source intel is invalid")
@@ -75,6 +77,7 @@ func (s *DependenciesService) syncWithRelay(
 	request DependenciesRequest,
 	lock string,
 	projectFile syncProject,
+	history mirror.PackageHistory,
 ) (result DependenciesResult, handled bool, returnErr error) {
 	if s.relay == nil {
 		return DependenciesResult{}, false, nil
@@ -87,11 +90,11 @@ func (s *DependenciesService) syncWithRelay(
 		}
 		relayLogf(request.RelayLog, "warning", "relay lock planning unavailable; uv retains frozen verification", map[string]any{"failureKind": "lock_plan_invalid"})
 	}
-	sourcePlan, err := s.buildPackageIndexPlan(ctx, request.MirrorPolicy)
+	plans, err := s.relayPlans(ctx, history, true, plan.Largest.Path)
 	if err != nil {
 		return DependenciesResult{}, true, err
 	}
-	upstreams := relayUpstreams(sourcePlan, s.results(mirror.KindPackageIndex))
+	upstreams := relay.PackageUpstreams(plans)
 	if len(upstreams[relay.RoutePackages]) == 0 {
 		return DependenciesResult{}, false, nil
 	}
@@ -100,13 +103,13 @@ func (s *DependenciesService) syncWithRelay(
 		items = append(items, relay.Item{Path: artifact.Path, Size: artifact.Size, SHA256: artifact.SHA256})
 	}
 	session, err := s.relay(ctx, relay.Config{
-		PackageHistory: &mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy},
+		PackageHistory: &history,
 		StagingDir:     s.layout.RelayStagingDir(),
 		Upstreams:      upstreams,
 		Items:          items,
 	}, relay.Deps{PinStaging: func(ctx context.Context, dir string) (io.Closer, error) {
 		return filesystem.EnsureManagedDirectory(ctx, s.layout, dir)
-	}, Progress: request.Progress, Logger: request.RelayLog})
+	}, Clock: history.Clock, Progress: request.Progress, Logger: request.RelayLog})
 	if err != nil {
 		relayLogf(request.RelayLog, "warning", "relay start failed, falling back to per-source rotation", map[string]any{"error": err.Error()})
 		return DependenciesResult{}, false, nil
@@ -215,65 +218,33 @@ func relayLogf(log func(level, message string, fields map[string]any), level, me
 	log(level, message, fields)
 }
 
-// results 返回测速器记录的探测结果；没有测速器时为 nil。
-func (s *DependenciesService) results(kind mirror.Kind) []mirror.ProbeResult {
-	if s.intel == nil {
-		return nil
-	}
-	return s.intel.Results(kind)
-}
-
-// relayUpstreams 把包索引源顺序翻译成中继的 packages 与 simple 两条路由上游（增补 2 C17 第 1 条）。
-func relayUpstreams(plan mirror.Plan, probes []mirror.ProbeResult) map[relay.Route][]relay.Upstream {
-	acceptRanges := make(map[string]bool, len(probes))
-	for _, probe := range probes {
-		acceptRanges[probe.Source.Key()] = probe.OK && probe.AcceptRanges
-	}
-	sources := plan.Sources()
-	packages := make([]relay.Upstream, 0, len(sources))
-	simple := make([]relay.Upstream, 0, len(sources))
-	for _, source := range sources {
-		rewrite, ok := source.PackageIndexRewrite()
-		if !ok {
-			continue
+func (s *DependenciesService) relayPlans(ctx context.Context, history mirror.PackageHistory, probe bool, path string) (mirror.PackagePlans, error) {
+	if s.intel != nil {
+		var plans mirror.PackagePlans
+		var err error
+		if !probe {
+			plans, err = s.intel.CachedPackages(ctx, history)
+		} else {
+			plans, err = s.intel.ProbePackages(ctx, history, path)
 		}
-		packages = append(packages, relay.Upstream{
-			Key:         source.Key(),
-			Base:        rewrite.PackagesBase(),
-			AcceptRange: acceptRanges[source.Key()],
-		})
-		simple = append(simple, relay.Upstream{
-			Key:         source.Key(),
-			Base:        rewrite.SimpleBase() + "/",
-			AcceptRange: acceptRanges[source.Key()],
-			RewriteFrom: rewrite.PackagesBase(),
-		})
+		if errors.Is(err, mirror.ErrPolicyRejected) {
+			return mirror.PackagePlans{}, invalidPackageIndexPolicy(err)
+		}
+		return plans, err
 	}
-	return map[relay.Route][]relay.Upstream{
-		relay.RoutePackages: packages,
-		relay.RouteSimple:   simple,
+	plan, err := s.buildPackageIndexPlan(ctx, history.Policy)
+	if err != nil {
+		return mirror.PackagePlans{}, err
 	}
+	return history.Plans(ctx, plan), nil
 }
 
 // dominantSource 返回贡献字节最多的源 key；没有字节记录时返回 relay。
 func dominantSource(summary relay.Summary) string {
-	best, bestBytes := relaySourceKey, int64(-1)
-	keys := make([]string, 0, len(summary.BySource))
-	for key := range summary.BySource {
-		keys = append(keys, key)
+	if best := summary.TopSource(); best != "" {
+		return best
 	}
-	// 固定遍历顺序，让并列时的结果可复现。
-	for i := 1; i < len(keys); i++ {
-		for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
-			keys[j], keys[j-1] = keys[j-1], keys[j]
-		}
-	}
-	for _, key := range keys {
-		if bytes := summary.BySource[key]; bytes > bestBytes {
-			best, bestBytes = key, bytes
-		}
-	}
-	return best
+	return relaySourceKey
 }
 
 // RelaySummaryDetails 把中继摘要整理成 result.details.relay（增补 2 C18 第 7 条）。
@@ -312,6 +283,27 @@ func RelaySummaryDetails(summary relay.Summary) map[string]any {
 		"bySource": bySource,
 		"failures": failures,
 	}
+}
+
+// ManagedPackageProbePath 仅读取受管仓库，按同步时相同的规则选择本机可用的最大制品。
+// 没有可用锁时返回空路径，让测速器使用内置公开制品。
+func ManagedPackageProbePath(ctx context.Context, layout *config.Layout) string {
+	lock, err := filesystem.ReadManagedFile(ctx, layout, layout.UVLockFile(), maxUVLockFileBytes+1)
+	if err != nil || len(lock) > maxUVLockFileBytes {
+		return ""
+	}
+	// 缺少精确解释器版本时仍能使用 py3-none-any，不猜测 CPython 的小版本。
+	version := PythonVersion{Major: 3}
+	if data, err := filesystem.ReadManagedFile(ctx, layout, layout.PythonVersionFile(), maxPythonVersionFileBytes+1); err == nil && len(data) <= maxPythonVersionFileBytes {
+		if parsed, ok := ParsePythonVersion(string(data)); ok {
+			version = parsed
+		}
+	}
+	plan, err := PlanLock(string(lock), version)
+	if err != nil {
+		return ""
+	}
+	return plan.Largest.Path
 }
 
 // ParsePythonVersion 解析 "3.12.13" 形式的精确版本文本（允许首尾空白）；缺少 major/minor 或含非数字时报告 false。

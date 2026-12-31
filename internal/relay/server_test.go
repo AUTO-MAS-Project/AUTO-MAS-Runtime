@@ -101,6 +101,8 @@ func TestServer_UnknownRouteIs404(t *testing.T) {
 	}{
 		{name: "root", method: http.MethodGet, path: "/", want: http.StatusNotFound},
 		{name: "unknown prefix", method: http.MethodGet, path: "/files/x.whl", want: http.StatusNotFound},
+		{name: "no metadata API", method: http.MethodGet, path: "/_meta/package-index", want: http.StatusNotFound},
+		{name: "resolution is CLI only", method: http.MethodGet, path: "/mirror/resolve", want: http.StatusNotFound},
 		{name: "prefix without slash", method: http.MethodGet, path: "/packagesx/x.whl", want: http.StatusNotFound},
 		{name: "prefix as file", method: http.MethodGet, path: "/packages", want: http.StatusNotFound},
 		{name: "post on packages", method: http.MethodPost, path: "/packages/a/x.whl", want: http.StatusMethodNotAllowed},

@@ -5,8 +5,11 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 )
 
 // singleSourcePlan 返回只含指定 key 的 Plan，用来证明消费方拿的是注入顺序而不是目录顺序。
@@ -179,6 +182,149 @@ func containsSubstring(value, substring string) bool {
 	})()
 }
 
+func TestPlanner_DefaultsOnlyOmittedPolicy(t *testing.T) {
+	catalog := mustDefaultCatalog(t)
+	only, err := mirror.NewPolicy(mirror.PolicySpec{MirrorOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := errors.New("planner failed")
+	calls := 0
+	plan := func(_ context.Context, policy mirror.Policy, kind mirror.Kind) (mirror.Plan, error) {
+		calls++
+		if policy.MirrorOnly() {
+			return mirror.Plan{}, failed
+		}
+		return mirror.BuildPlan(catalog, policy, kind)
+	}
+	deps := &DependenciesService{plan: plan}
+	network := &networkExecutor{plan: plan}
+	for _, run := range []func(mirror.Policy) (mirror.Plan, error){
+		func(p mirror.Policy) (mirror.Plan, error) { return deps.buildPackageIndexPlan(t.Context(), p) },
+		func(p mirror.Policy) (mirror.Plan, error) {
+			return network.buildPlan(t.Context(), p, mirror.KindPython)
+		},
+	} {
+		calls = 0
+		if _, err := run(mirror.Policy{}); err != nil || calls != 1 {
+			t.Errorf("omitted policy needs one call, got %d, %v", calls, err)
+		}
+		calls = 0
+		if _, err := run(only); !errors.Is(err, failed) || calls != 1 {
+			t.Errorf("planner failure retried with a weaker policy: %d calls, %v", calls, err)
+		}
+	}
+}
+
+func TestProductionEnvironment_CandidateOnlyPlansMetadata(t *testing.T) {
+	layout := newUVTestLayout(t)
+	ranker, err := mirror.NewRanker(mustDefaultCatalog(t), mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		t.Error("candidate solve triggered an artifact probe")
+		return nil, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 即使旧调用方尝试登记制品目标，索引规划也不能触发测速。
+	ranker.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget("packages/test.whl"))
+	env, err := NewProductionEnvironment(layout, WithProductionRanker(ranker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := env.candidateService()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := mirror.NewPolicy(mirror.PolicySpec{MirrorOnly: true, Preferred: map[mirror.Kind]string{mirror.KindPackageIndex: "tencent"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := mirror.PackageHistory{Layout: layout, Policy: policy}
+	h.RecordFailure(t.Context(), "tencent", "", "timeout")
+	sources, offline, err := service.resolveSources(t.Context(), SolverInput{}, policy, "")
+	if err != nil || offline || len(sources) != 5 || sources[0].Key != "tencent" {
+		t.Fatalf("sources=%+v, offline=%v, err=%v", sources, offline, err)
+	}
+	for _, s := range sources {
+		if s.Key == "pypi" {
+			t.Fatal("mirror-only returned pypi")
+		}
+	}
+	input := SolverInput{Sources: []SolverSource{{Key: "first", SimpleURL: "https://first.example/simple"}, {Key: "tencent", SimpleURL: "https://second.example/simple"}}}
+	var rejected *Error
+	if _, _, err := service.resolveSources(t.Context(), input, policy, protocol.StageCandidateSolve); !errors.As(err, &rejected) || rejected.Code() != protocol.CodeInvalidArgument {
+		t.Fatalf("custom URL with matching key satisfied the pin: %v", err)
+	}
+	input.Sources = append(input.Sources,
+		SolverSource{Key: "official", SimpleURL: "https://pypi.org/simple/"},
+		SolverSource{Key: "alias", SimpleURL: "https://mirrors.cloud.tencent.com/pypi/simple"},
+	)
+	before := input.Digest()
+	sources, _, err = service.resolveSources(t.Context(), input, policy, protocol.StageCandidateSolve)
+	if err != nil || len(sources) != 3 || sources[0] != input.Sources[3] || sources[1] != input.Sources[0] || sources[2] != input.Sources[1] || before != input.Digest() {
+		t.Fatalf("explicit pin did not preserve other sources and input: %+v, %v", sources, err)
+	}
+}
+
+func TestCandidateService_SourceOptions(t *testing.T) {
+	runner := &fakeDependenciesRunner{}
+	svc := &CandidateService{runner: runner, layout: newUVTestLayout(t), plan: mirror.CatalogPlanFunc(mustDefaultCatalog(t)),
+		clock: func() time.Time { return time.Unix(1, 0) }}
+	opts := RunOptions{Environment: map[string]string{"UV_CACHE_DIR": "isolated", uvHTTPTimeoutEnv: "60"}}
+	if _, err := svc.runSourceLock(t.Context(), SolverSource{}, false, []string{"lock"}, opts); err != nil {
+		t.Fatal(err)
+	}
+	got := runner.calls[0].options.Environment
+	if got["UV_CACHE_DIR"] != "isolated" || got[uvHTTPTimeoutEnv] != solveUVHTTPTimeoutSeconds || opts.Environment[uvHTTPTimeoutEnv] != "60" {
+		t.Errorf("environment lost or mutated: got %v, input %v", got, opts.Environment)
+	}
+	h := mirror.PackageHistory{Layout: svc.layout, Clock: svc.clock}
+	h.RecordFailure(t.Context(), "pypi", "", "timeout")
+	sources, _, err := svc.resolveSources(t.Context(), SolverInput{}, mirror.Policy{}, protocol.StageCandidateSolve)
+	if err != nil || len(sources) == 0 || sources[len(sources)-1].Key != "pypi" {
+		t.Errorf("injected clock ignored for source cooldown: %v, %v", sources, err)
+	}
+}
+
+func TestCandidateService_ExplicitSourcesRespectMirrorOnly(t *testing.T) {
+	service := &CandidateService{plan: func(context.Context, mirror.Policy, mirror.Kind) (mirror.Plan, error) {
+		t.Fatal("explicit sources must not probe or supplement the input list")
+		return mirror.Plan{}, nil
+	}}
+	input := SolverInput{Sources: []SolverSource{
+		{Key: "pypi", SimpleURL: "https://pypi.org/simple/"},
+		{Key: "a", SimpleURL: "https://a.example/simple"},
+		{Key: "renamed", SimpleURL: "https://PYPI.ORG:443/simple"},
+		{Key: "b", SimpleURL: "https://pypi.org.example/simple"},
+	}}
+	only, err := mirror.NewPolicy(mirror.PolicySpec{MirrorOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := input.Digest()
+	got, _, err := service.resolveSources(t.Context(), input, only, protocol.StageCandidateSolve)
+	if err != nil || len(got) != 2 || got[0] != input.Sources[1] || got[1] != input.Sources[3] || before != input.Digest() {
+		t.Errorf("mirror-only explicit order: got %+v, %v, want a then b with input unchanged", got, err)
+	}
+	var rejected *Error
+	_, _, err = service.resolveSources(t.Context(), SolverInput{Sources: input.Sources[:1]}, only, protocol.StageCandidateSolve)
+	if !errors.As(err, &rejected) || rejected.Code() != protocol.CodeInvalidArgument {
+		t.Errorf("official only: got %v, want INVALID_ARGUMENT", err)
+	}
+	invalid, err := mirror.NewPolicy(mirror.PolicySpec{MirrorOnly: true, Preferred: map[mirror.Kind]string{mirror.KindPackageIndex: "pypi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = service.resolveSources(t.Context(), input, invalid, protocol.StageCandidateSolve)
+	if !errors.As(err, &rejected) || rejected.Code() != protocol.CodeInvalidArgument {
+		t.Errorf("conflicting explicit pin: got %v, want INVALID_ARGUMENT", err)
+	}
+	got, _, err = service.resolveSources(t.Context(), input, mirror.Policy{}, protocol.StageCandidateSolve)
+	if err != nil || len(got) != 4 || got[0] != input.Sources[0] {
+		t.Fatalf("plain explicit sources changed: %+v, %v", got, err)
+	}
+}
+
 // TestProductionEnvironment_PlannerOptionValidation 锁定生产适配器只接受非空 planner，且不传时构造照旧。
 func TestProductionEnvironment_PlannerOptionValidation(t *testing.T) {
 	t.Parallel()
@@ -251,5 +397,40 @@ func TestProductionEnvironment_RankerAndRelayPropagate(t *testing.T) {
 	}
 	if _, err := NewProductionEnvironment(layout, WithProductionRanker(nil)); err == nil {
 		t.Fatal("WithProductionRanker(nil) error = nil, want error")
+	}
+}
+
+func TestCandidateService_LockAtDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runner := &fakeDependenciesRunner{onRun: func([]string, RunOptions) {
+			<-time.After(solveSourceTimeout)
+			synctest.Wait()
+		}}
+		svc := &CandidateService{runner: runner}
+		if _, err := svc.runSourceLock(t.Context(), SolverSource{}, false, nil, RunOptions{}); err != nil {
+			t.Fatalf("successful lock lost: %v", err)
+		}
+	})
+}
+
+func TestSolveFinalDiagnostic(t *testing.T) {
+	const retry = "warning: cached version not found, retrying HTTP status server error (503 Busy)\n"
+	for _, tc := range []struct {
+		final  string
+		code   int
+		status string
+	}{
+		{"error: HTTP status client error (401 Unauthorized)", 401, "artifact_read_failed"},
+		{"× No solution found when resolving dependencies: conflicting requirements", 0, "unsolvable"},
+	} {
+		result := UVResult{ExitCode: 1, Stderr: retry + tc.final}
+		code := solveHTTPStatus(result)
+		status, _, _ := classifyUVSolveFailure(result, nil, false, code)
+		if tc.status == "unsolvable" && indexDependentConflict(result) {
+			t.Error("retry warning changed a definite conflict into an incomplete query")
+		}
+		if status != tc.status || code != tc.code {
+			t.Errorf("%s: %s %d", tc.final, status, code)
+		}
 	}
 }

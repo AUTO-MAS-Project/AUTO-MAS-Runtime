@@ -8,10 +8,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // maxSimpleBody 限制索引页体积：真实索引页最多几 MB，超出即视为上游异常。
 const maxSimpleBody = 64 << 20
+
+// 索引首包超时尽快换源，收到正文后沿用普通失速预算。
+const simpleFirstByteTimeout = 3 * time.Second
 
 var errSimpleBodyTooLarge = errors.New("simple index body exceeds limit")
 
@@ -36,7 +40,7 @@ func (e *engine) serveSimple(
 	}
 	relayPrefix := []byte(e.baseURL + "/" + RoutePackages.String() + "/")
 	var attempts []AttemptOutcome
-	for _, upstream := range e.packageQueue(ctx, RouteSimple) {
+	for _, upstream := range e.routeUpstreams(ctx, RouteSimple) {
 		attempt := AttemptOutcome{Source: upstream.Key}
 		startedAt := e.now()
 		body, contentType, outcome := e.fetchIndex(ctx, upstream, name, headers, &attempt)
@@ -44,18 +48,16 @@ func (e *engine) serveSimple(
 			return
 		}
 		if outcome != "" {
-			e.finishAttempt(&attempt, outcome, startedAt)
+			e.finishAttempt(ctx, RouteSimple, &attempt, outcome, startedAt)
 			attempts = append(attempts, attempt)
 			e.log("warning", "relay simple index attempt failed", attemptLogFields(attempt, RouteSimple, name))
 			continue
 		}
-		if h := e.cfg.PackageHistory; h != nil {
-			if !validProjectIndex(body) {
-				attempt.Outcome = OutcomeNetwork
-				attempts = append(attempts, attempt)
-				continue
-			}
-			h.Remember(ctx, upstream.Key, "")
+		if !validProjectIndex(body) {
+			attempt.FailureKind = "invalid_index"
+			e.finishAttempt(ctx, RouteSimple, &attempt, OutcomeNetwork, startedAt)
+			attempts = append(attempts, attempt)
+			continue
 		}
 		if upstream.RewriteFrom != "" {
 			body = bytes.ReplaceAll(body, []byte(upstream.RewriteFrom), relayPrefix)
@@ -104,7 +106,7 @@ func (e *engine) fetchIndex(
 	headers map[string]string,
 	diagnostics ...*AttemptOutcome,
 ) ([]byte, string, Outcome) {
-	handle, outcome := e.open(ctx, http.MethodGet, upstream.Base+name, headers, diagnostics...)
+	handle, outcome := e.open(ctx, RouteSimple, http.MethodGet, upstream.Base+name, headers, diagnostics...)
 	if outcome != "" {
 		return nil, "", outcome
 	}
@@ -119,7 +121,7 @@ func (e *engine) fetchIndex(
 		return nil, "", OutcomeNetwork
 	}
 	var buffer bytes.Buffer
-	_, outcome = e.readBody(ctx, handle, &limitedWriter{writer: &buffer, remaining: maxSimpleBody}, 0, func(int64) {}, diagnostics...)
+	_, outcome = e.readBody(ctx, handle, &limitedWriter{writer: &buffer, remaining: maxSimpleBody}, 0, nil, diagnostics...)
 	if outcome != "" {
 		return nil, "", outcome
 	}

@@ -143,6 +143,8 @@ const (
 	OutcomeConnectTimeout Outcome = "connect_timeout"
 	// OutcomeReadTimeout 表示响应体读空闲失速。
 	OutcomeReadTimeout Outcome = "read_timeout"
+	// OutcomeSlowSource 表示还有可尝试的源，主动结束当前低速单流。
+	OutcomeSlowSource Outcome = "slow_source"
 	// OutcomeHTTPStatus 表示上游返回了非预期状态码。
 	OutcomeHTTPStatus Outcome = "http_status"
 	// OutcomeChecksumMismatch 表示取回内容与登记的 sha256 不符。

@@ -798,7 +798,7 @@ func (f *fakeSourceIntel) SetTarget(kind mirror.Kind, target mirror.ProbeTarget)
 	f.targets[kind] = target
 }
 
-func (f *fakeSourceIntel) Results(mirror.Kind) []mirror.ProbeResult { return nil }
+func (f *fakeSourceIntel) Results(mirror.Kind, mirror.Policy) []mirror.ProbeResult { return nil }
 
 func nativePythonListFixture(input string) string {
 	goos := runtime.GOOS

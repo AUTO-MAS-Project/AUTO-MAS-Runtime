@@ -45,7 +45,7 @@ type dependenciesOptions struct {
 	stagingRemover TreeRemover
 	plan           mirror.PlanFunc
 	relay          RelayFactory
-	intel          sourceIntel
+	intel          packageIntel
 }
 
 // WithDependenciesPlanner 注入包索引源尝试顺序的构造函数（增补 2 C16 的实测排序）；默认按目录顺序。
@@ -151,20 +151,19 @@ func (s *DependenciesService) syncWithMirrors(
 	request DependenciesRequest,
 	lock string,
 	projectFile syncProject,
+	history mirror.PackageHistory,
 ) (DependenciesResult, error) {
 	digest := sha256.Sum256([]byte(lock))
 	target, err := mirror.NewTarget(mirror.TargetSpec{LockDigest: hex.EncodeToString(digest[:])})
 	if err != nil {
 		return DependenciesResult{}, fmt.Errorf("build package index mirror target: %w", err)
 	}
-	plan, err := s.buildPackageIndexPlan(ctx, request.MirrorPolicy)
+	plan, err := s.artifactPlan(ctx, history)
 	if err != nil {
 		return DependenciesResult{}, err
 	}
 
 	state := mirrorSyncState{}
-	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
-	plan = history.Order(ctx, plan)
 	rotationResult, rotationErr := s.rotator.Run(
 		ctx,
 		plan,
@@ -174,7 +173,7 @@ func (s *DependenciesService) syncWithMirrors(
 		},
 	)
 	if rotationErr == nil {
-		history.Remember(ctx, rotationResult.Source.Key(), rotationResult.Source.BaseURL())
+		// 直连同步可能只命中本地缓存。只有中继能按文件确认实际下载和速率。
 		return DependenciesResult{
 			LockfileChecked: true,
 			Synchronized:    true,
@@ -188,37 +187,24 @@ func (s *DependenciesService) syncWithMirrors(
 	return DependenciesResult{}, s.mapRotationFailure(ctx, plan, state, rotationErr)
 }
 
-// buildPackageIndexPlan 生成包索引源的尝试顺序。
-//
-// 显式 --mirror package-index=<key> 由 BuildPlan 排在最前（C10 的 2026-09-01 修订）。
-// 用户显式指定却选不出源时必须失败关闭，不能静默换成别的源；只有 Policy 自身结构
-// 不合法（例如零值 Policy）才退回目录默认顺序，与 internal/uv 其他网络路径一致。
+// 中继不可用时仍按制品顺序轮换。优先复用进程内实测，不登记或重跑探针。
+func (s *DependenciesService) artifactPlan(ctx context.Context, history mirror.PackageHistory) (mirror.Plan, error) {
+	plans, err := s.relayPlans(ctx, history, false, "")
+	return plans.Artifacts, err
+}
+
+// buildPackageIndexPlan 仅补齐省略的策略。显式源不可选时不得放宽限制重试。
 func (s *DependenciesService) buildPackageIndexPlan(ctx context.Context, policy mirror.Policy) (mirror.Plan, error) {
-	plan, err := s.plan(ctx, policy, mirror.KindPackageIndex)
-	if err == nil {
-		return plan, nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return mirror.Plan{}, err
-	}
+	plan, err := s.plan(ctx, policy.OrDefault(), mirror.KindPackageIndex)
 	if errors.Is(err, mirror.ErrPolicyRejected) {
-		return mirror.Plan{}, newError(
-			protocol.CodeInvalidArgument,
-			protocol.StageDependenciesSync,
-			"镜像源选择无效",
-			map[string]any{"sourceKind": mirror.KindPackageIndex.String()},
-			err,
-		)
+		return mirror.Plan{}, invalidPackageIndexPolicy(err)
 	}
-	defaultPolicy, defaultErr := mirror.NewPolicy(mirror.PolicySpec{Preferred: map[mirror.Kind]string{}})
-	if defaultErr != nil {
-		return mirror.Plan{}, fmt.Errorf("build default package index policy: %w", defaultErr)
-	}
-	plan, defaultErr = s.plan(ctx, defaultPolicy, mirror.KindPackageIndex)
-	if defaultErr != nil {
-		return mirror.Plan{}, fmt.Errorf("build package index mirror plan: %w", errors.Join(err, defaultErr))
-	}
-	return plan, nil
+	return plan, err
+}
+
+func invalidPackageIndexPolicy(err error) error {
+	return newError(protocol.CodeInvalidArgument, protocol.StageDependenciesSync, "镜像源选择无效",
+		map[string]any{"sourceKind": mirror.KindPackageIndex.String()}, err)
 }
 
 // mirrorSyncState 累积轮换过程中的可变事实，只在 Rotator 的串行回调里被写。

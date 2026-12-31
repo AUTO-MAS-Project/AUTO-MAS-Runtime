@@ -128,7 +128,7 @@ func (l *Layout) PyProjectFile() string { return l.paths.pyProjectFile }
 // UVLockFile 返回受管仓库的锁文件路径。
 func (l *Layout) UVLockFile() string { return l.paths.uvLockFile }
 
-// PyPISourceFile 返回三个进程共享的包索引成功记录路径。
+// PyPISourceFile 返回 Runtime 实例共享的包索引健康记录路径。
 func (l *Layout) PyPISourceFile() string { return filepath.Join(l.StateDir(), "pypi-source.json") }
 
 // StateDir 返回 Runtime 状态文件目录。

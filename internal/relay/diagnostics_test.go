@@ -75,7 +75,7 @@ func TestRelay_LocalFailureDiagnostics(t *testing.T) {
 	e := &engine{cfg: Config{ConnectTimeout: time.Second, StallTimeout: time.Second}, client: diagnosticClient{}, timers: newRuntimeTimer}
 	t.Run("open", func(t *testing.T) {
 		attempt := AttemptOutcome{}
-		_, outcome := e.singleStream(t.Context(), fileSpec{}, Upstream{Base: "https://private.invalid/"}, filepath.Join(t.TempDir(), "missing", "archive.part"), map[string]int64{}, &attempt)
+		_, outcome := e.singleStream(t.Context(), fileSpec{}, Upstream{Base: "https://private.invalid/"}, filepath.Join(t.TempDir(), "missing", "archive.part"), map[string]int64{}, nil, &attempt)
 		if outcome != OutcomeNetwork || attempt.FailureKind != "filesystem_open" || attempt.Operation != "open" {
 			t.Fatalf("outcome=%s attempt=%#v, want filesystem_open", outcome, attempt)
 		}
@@ -87,14 +87,14 @@ func TestRelay_LocalFailureDiagnostics(t *testing.T) {
 		response, _ := (diagnosticClient{}).Do(request)
 		handle := &upstreamHandle{response: response, cancel: cancel}
 		attempt := AttemptOutcome{}
-		_, outcome := e.readBody(t.Context(), handle, diagnosticWriter{}, 1, func(int64) {}, &attempt)
+		_, outcome := e.readBody(t.Context(), handle, diagnosticWriter{}, 1, nil, &attempt)
 		if outcome != OutcomeNetwork || attempt.FailureKind != "filesystem_write" || attempt.WindowsError != 5 {
 			t.Fatalf("outcome=%s attempt=%#v, want filesystem_write and errno 5", outcome, attempt)
 		}
 	})
 	t.Run("publish", func(t *testing.T) {
 		attempt := AttemptOutcome{}
-		_, ok := e.publish(fileSpec{}, filepath.Join(t.TempDir(), "missing.part"), filepath.Join(t.TempDir(), "output"), nil, &attempt)
+		_, ok := e.publish(t.Context(), fileSpec{}, filepath.Join(t.TempDir(), "missing.part"), filepath.Join(t.TempDir(), "output"), nil, &attempt)
 		if ok || attempt.FailureKind != "filesystem_publish" || attempt.Operation != "publish" {
 			t.Fatalf("attempt=%#v, want filesystem_publish", attempt)
 		}

@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"errors"
 	"syscall"
 	"time"
@@ -35,11 +36,37 @@ func (e *engine) now() time.Time {
 	return time.Now()
 }
 
-func (e *engine) finishAttempt(attempt *AttemptOutcome, outcome Outcome, startedAt time.Time) {
+func (e *engine) finishAttempt(ctx context.Context, route Route, attempt *AttemptOutcome, outcome Outcome, startedAt time.Time) {
 	attempt.Outcome = outcome
 	attempt.Duration = max(time.Duration(0), e.now().Sub(startedAt))
 	if attempt.FailureKind == "" {
 		attempt.FailureKind = outcome.String()
+	}
+	e.recordPackageFailure(ctx, route, *attempt)
+}
+
+// 只有明确的连通性、超时和服务端故障能跨请求降级；文件校验与本地错误留在本次诊断中。
+func (e *engine) recordPackageFailure(ctx context.Context, route Route, attempt AttemptOutcome) {
+	h := e.cfg.PackageHistory
+	if h == nil || (route != RouteSimple && route != RoutePackages) {
+		return
+	}
+	var kind string
+	switch attempt.Outcome {
+	case OutcomeConnectTimeout, OutcomeReadTimeout:
+		kind = "timeout"
+	case OutcomeHTTPStatus:
+		kind = mirror.PackageHTTPFailure(attempt.HTTPStatus)
+	case OutcomeNetwork:
+		switch attempt.FailureKind {
+		case "dns_timeout", "connect_timeout", "network_timeout":
+			kind = "timeout"
+		case "proxy_failed", "dns_failed", "tls_certificate", "tls_failed", "connect_failed", "network_failed", "network":
+			kind = "connection"
+		}
+	}
+	if kind != "" {
+		h.RecordFailure(ctx, attempt.Source, "", kind)
 	}
 }
 

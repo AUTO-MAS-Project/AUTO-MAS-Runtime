@@ -8,21 +8,27 @@ import (
 // DefaultProbeCacheTTL 是 C16 第 1 条规定的进程内测速结果有效期。
 const DefaultProbeCacheTTL = 30 * time.Minute
 
-type cachedRanking struct {
-	seal     string
-	plan     Plan
-	results  []ProbeResult
-	storedAt time.Time
+type probeKey struct {
+	kind Kind
+	seal string
 }
 
-// ProbeCache 是进程内按 Kind 缓存的实测顺序，供长驻进程复用；过期即未命中。
+type cachedRanking struct {
+	plan       Plan
+	results    []ProbeResult
+	storedAt   time.Time
+	generation uint64
+}
+
+// ProbeCache 按源类别和策略分别保留实测顺序，过期即未命中。
 // 零值可用（默认时钟与 TTL），并发安全。
 type ProbeCache struct {
 	clock func() time.Time
 	ttl   time.Duration
 
-	mu      sync.Mutex // 保护 entries 及其中每一项
-	entries map[Kind]cachedRanking
+	mu         sync.Mutex // 保护 entries 与每次写入的编号
+	entries    map[probeKey]cachedRanking
+	generation uint64
 }
 
 // NewProbeCache 构造缓存；clock 为 nil 时用 time.Now，ttl 非正时用 DefaultProbeCacheTTL。
@@ -42,36 +48,65 @@ func (c *ProbeCache) Lookup(kind Kind, seal string) (Plan, []ProbeResult, bool) 
 	if c == nil || !kind.Valid() || seal == "" {
 		return Plan{}, nil, false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.entries[kind]
-	if !ok || entry.seal != seal {
-		return Plan{}, nil, false
-	}
-	if c.now().Sub(entry.storedAt) >= c.effectiveTTL() {
-		delete(c.entries, kind)
-		return Plan{}, nil, false
-	}
-	return entry.plan, append([]ProbeResult(nil), entry.results...), true
+	entry, ok := c.lookup(probeKey{kind, seal})
+	return entry.plan, entry.results, ok
 }
 
-// Store 登记 kind 的实测顺序，替换同 Kind 的既有项；输入不自洽时静默忽略——
-// 缓存只是加速，写不进去的后果仅是下次重新测速。
+func (c *ProbeCache) lookup(key probeKey) (cachedRanking, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return cachedRanking{}, false
+	}
+	// 必须在读到条目后取时，避免把刚刚并发写入的较新条目误判成时钟回拨。
+	if age := c.now().Sub(entry.storedAt); age < 0 || age >= c.effectiveTTL() {
+		delete(c.entries, key)
+		return cachedRanking{}, false
+	}
+	entry.results = append([]ProbeResult(nil), entry.results...)
+	return entry, true
+}
+
+// measurements 只读取尚在缓存中的诊断。长操作收口时不因经过 TTL 主动淘汰本轮结果。
+func (c *ProbeCache) measurements(key probeKey, generation uint64) []ProbeResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok || entry.generation != generation {
+		return nil
+	}
+	return append([]ProbeResult(nil), entry.results...)
+}
+
+// Store 只替换同一策略的实测顺序。输入不自洽时跳过本次写入。
 func (c *ProbeCache) Store(kind Kind, seal string, plan Plan, results []ProbeResult) {
 	if c == nil || !kind.Valid() || seal == "" || !validPlan(plan) || plan.kind != kind {
 		return
 	}
+	c.store(probeKey{kind, seal}, plan, results)
+}
+
+func (c *ProbeCache) store(id probeKey, plan Plan, results []ProbeResult) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now()
 	if c.entries == nil {
-		c.entries = make(map[Kind]cachedRanking, len(AllKinds()))
+		c.entries = make(map[probeKey]cachedRanking, len(AllKinds()))
 	}
-	c.entries[kind] = cachedRanking{
-		seal:     seal,
-		plan:     plan,
-		results:  append([]ProbeResult(nil), results...),
-		storedAt: c.now(),
+	for key, entry := range c.entries {
+		if key.kind == id.kind && now.Sub(entry.storedAt) >= c.effectiveTTL() {
+			delete(c.entries, key)
+		}
 	}
+	c.generation++
+	c.entries[id] = cachedRanking{
+		plan:       plan,
+		results:    append([]ProbeResult(nil), results...),
+		storedAt:   now,
+		generation: c.generation,
+	}
+	return c.generation
 }
 
 func (c *ProbeCache) now() time.Time {

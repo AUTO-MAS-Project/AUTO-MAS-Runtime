@@ -53,6 +53,7 @@ const codeNone = "NONE"
 
 var knownCommands = map[string]struct{}{
 	"version":                    {},
+	"mirror resolve":             {},
 	"doctor":                     {},
 	"bootstrap":                  {},
 	"workspace check":            {},

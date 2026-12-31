@@ -1,9 +1,18 @@
 package mirror
 
-import "fmt"
+import (
+	"fmt"
+	"sync"
+)
 
-// DefaultCatalog 通过生产校验路径构造冻结的内置 Source。
+var defaultCatalog = sync.OnceValues(buildDefaultCatalog)
+
+// DefaultCatalog 只构造和校验一次内置目录。Catalog 对外只返回值或切片副本。
 func DefaultCatalog() (*Catalog, error) {
+	return defaultCatalog()
+}
+
+func buildDefaultCatalog() (*Catalog, error) {
 	specs := []struct {
 		kind         Kind
 		key          string

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -163,6 +164,151 @@ func TestDependencies_SyncUsesRelayAndSingleAttempt(t *testing.T) {
 	}
 	fixture.assertRepositoryUntouched(t)
 	fixture.assertNoStagingLeftovers(t)
+}
+
+func TestDependencies_RelayOrders(t *testing.T) {
+	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39172"}
+	f := newRelayFixture(t, &fakeRelayFactory{session: session})
+	now := time.Unix(1, 0).UTC()
+	cache := mirror.NewProbeCache(func() time.Time { return now }, mirror.DefaultProbeCacheTTL)
+	var targets []mirror.ProbeTarget
+	ranker, err := mirror.NewRanker(f.service.catalog, mirror.WithRankerCache(cache), mirror.WithRankerProbeFunc(func(_ context.Context, plan mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		targets = append(targets, target)
+		var probes []mirror.ProbeResult
+		for _, source := range plan.Sources() {
+			rate := int64(512 << 10)
+			if source.Key() == "aliyun" {
+				rate = 4 << 20
+			}
+			probes = append(probes, mirror.ProbeResult{Source: source, OK: true, BytesPerSecond: rate, TTFB: time.Millisecond, AcceptRanges: source.Key() != "tencent"})
+		}
+		return probes, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.plan, f.service.intel = ranker.PlanFunc(), ranker
+	if _, err = f.service.Sync(t.Context(), f.request(t, mirror.PolicySpec{})); err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || len(session.config.Items) != 1 || targets[0].Path != session.config.Items[0].Path || targets[0].Kind != mirror.KindPackageIndex || targets[0].WindowBytes != 256<<10 {
+		t.Fatalf("lock probes=%+v, items=%+v", targets, session.config.Items)
+	}
+	packages, simple := session.config.Upstreams[relay.RoutePackages], session.config.Upstreams[relay.RouteSimple]
+	if len(packages) != 6 || len(simple) != 6 || packages[0].Key != "aliyun" || simple[0].Key != "pypi" {
+		t.Fatalf("packages=%+v, simple=%+v", packages, simple)
+	}
+	for _, u := range packages {
+		if u.AcceptRange != (u.Key != "tencent") || !strings.HasSuffix(u.Base, "/packages/") {
+			t.Errorf("package upstream=%+v", u)
+		}
+	}
+	for _, u := range simple {
+		if u.AcceptRange || u.RewriteFrom == "" || !strings.HasSuffix(u.Base, "/simple/") {
+			t.Errorf("simple upstream=%+v", u)
+		}
+	}
+	history := session.config.PackageHistory
+	now = now.Add(time.Minute)
+	history.RecordFailure(t.Context(), "aliyun", "", "slow")
+	state := history.Snapshot(t.Context()).Sources["aliyun"]
+	if state.BytesPerSecond != 4<<20 || !state.ProbedAt.Equal(now.Add(-time.Minute)) || !state.CooldownUntil.Equal(now.Add(mirror.PackageSlowCooldown)) {
+		t.Fatalf("relay and probe clocks differ: state=%+v, now=%s", state, now)
+	}
+	f.assertRepositoryUntouched(t)
+}
+
+func TestDependencies_RelayWithoutPlannedArtifact(t *testing.T) {
+	f := newRelayFixture(t, &fakeRelayFactory{err: errors.New("bind: address in use")})
+	now := time.Date(2026, 12, 29, 7, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	probes := 0
+	ranker, err := mirror.NewRanker(f.service.catalog, mirror.WithRankerCache(mirror.NewProbeCache(clock, mirror.DefaultProbeCacheTTL)),
+		mirror.WithRankerProbeFunc(func(_ context.Context, plan mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+			probes++
+			var results []mirror.ProbeResult
+			for _, source := range plan.Sources() {
+				rate := int64(512 << 10)
+				if source.Key() == "tencent" {
+					rate = 4 << 20
+				}
+				results = append(results, mirror.ProbeResult{Source: source, OK: true, BytesPerSecond: rate})
+			}
+			return results, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.plan, f.service.intel = ranker.PlanFunc(), ranker
+	policy, err := mirror.NewPolicy(mirror.PolicySpec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := mirror.PackageHistory{Layout: f.layout, Policy: policy, Clock: clock}
+	if _, err := f.service.relayPlans(t.Context(), h, true, "first.whl"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(16 * time.Minute)
+	plans, err := f.service.relayPlans(t.Context(), h, false, "")
+	if err != nil || probes != 1 || plans.Metadata.Sources()[1].Key() != "aliyun" || plans.Artifacts.Sources()[0].Key() != "tencent" {
+		t.Fatalf("no planned artifact: metadata=%v artifacts=%v probes=%d err=%v", plans.Metadata.Sources(), plans.Artifacts.Sources(), probes, err)
+	}
+	// 中继起不来时，逐源同步仍应复用进程实测顺序，不回退到已过期的磁盘摘要。
+	h.Remember(t.Context(), "pypi", "")
+	f.runner.responses = []fakeRunnerResponse{{}, {}}
+	result, err := f.service.Sync(t.Context(), f.request(t, mirror.PolicySpec{}))
+	if err != nil || probes != 1 || result.Source != "tencent" || result.AttemptCount != 1 {
+		t.Fatalf("fallback ignored live probe: %+v, probes=%d, err=%v", result, probes, err)
+	}
+	// 直连同步即使成功也可能完全命中 uv 本地缓存，没有单文件速率证据。
+	if got := h.Snapshot(t.Context()).LastSuccessfulSource; got != "pypi" {
+		t.Fatalf("direct sync changed artifact preference to %q, want pypi", got)
+	}
+	// 进程缓存也到期后，不能用另一个阶段登记的目标触发探测。
+	now = now.Add(15 * time.Minute)
+	ranker.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget("unrelated.whl"))
+	plans, err = f.service.relayPlans(t.Context(), h, false, "")
+	if err != nil || probes != 1 || plans.Artifacts.Sources()[0].Key() != "pypi" || len(plans.AcceptRanges) != 0 {
+		t.Fatalf("stale probe reused: probes=%d cached=%d err=%v", probes, len(plans.AcceptRanges), err)
+	}
+}
+
+func TestDependencies_RelayUsesOwnProbeResults(t *testing.T) {
+	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39172"}
+	f := newRelayFixture(t, &fakeRelayFactory{session: session})
+	only, err := mirror.NewPolicy(mirror.PolicySpec{MirrorOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ranker *mirror.Ranker
+	ranker, err = mirror.NewRanker(f.service.catalog, mirror.WithRankerProbeFunc(func(_ context.Context, plan mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		var probes []mirror.ProbeResult
+		for _, source := range plan.Sources() {
+			probes = append(probes, mirror.ProbeResult{Source: source, OK: true, BytesPerSecond: 500000, AcceptRanges: target.Path != "other.whl"})
+		}
+		return probes, nil
+	}), mirror.WithRankerRanked(func(_ mirror.Kind, plan mirror.Plan, _ []mirror.ProbeResult) error {
+		if len(plan.Sources()) == 6 {
+			// 首轮排序已确定、组装中继之前，另一策略完成了不支持 Range 的探测。
+			_, err := ranker.ProbePackages(t.Context(), mirror.PackageHistory{Policy: only}, "other.whl")
+			return err
+		}
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.plan, f.service.intel = ranker.PlanFunc(), ranker
+	if _, err := f.service.Sync(t.Context(), f.request(t, mirror.PolicySpec{})); err != nil {
+		t.Fatal(err)
+	}
+	packages := session.config.Upstreams[relay.RoutePackages]
+	if len(packages) != 6 || !packages[0].AcceptRange || !packages[1].AcceptRange {
+		t.Fatalf("another probe replaced the lock's Range capabilities: %+v", packages)
+	}
+	if got := len(session.config.PackageHistory.Snapshot(t.Context()).Sources); got != 6 {
+		t.Fatalf("cached %d sources for the original probe, want 6", got)
+	}
 }
 
 func TestDependencies_RelayLimitsConcurrentDownloads(t *testing.T) {
@@ -481,5 +627,25 @@ func TestDependencies_FrozenManagedMirrorCandidateUsesRelay(t *testing.T) {
 			t.Fatal(err)
 		}
 		fixture.assertNoStagingLeftovers(t)
+	}
+}
+
+func TestDependencies_UnplannedProbe(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS falls back to direct sync")
+	}
+	f := newRelayFixture(t, &fakeRelayFactory{err: errors.New("relay unavailable")})
+	var got mirror.ProbeTarget
+	ranker, err := mirror.NewRanker(f.service.catalog, mirror.WithRankerProbeFunc(func(_ context.Context, _ mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		got = target
+		return nil, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.intel = ranker
+	_, _, err = f.service.syncWithRelay(t.Context(), f.request(t, mirror.PolicySpec{}), "missing.lock", syncProject{}, mirror.PackageHistory{Layout: f.layout})
+	if err != nil || got != mirror.PackageProbeTarget("") {
+		t.Fatalf("fallback target=%+v err=%v", got, err)
 	}
 }

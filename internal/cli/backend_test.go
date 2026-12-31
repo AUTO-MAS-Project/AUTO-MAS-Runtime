@@ -313,6 +313,7 @@ func TestBackendSupervise_PassesMirrorPolicyToFactory(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var captured mirror.Policy
+			var ranker *rankerHolder
 			var stdout, stderr bytes.Buffer
 			arguments := append([]string{"--app-root", t.TempDir(), "--output", "ndjson"}, test.arguments...)
 			arguments = append(arguments, "backend", "supervise", "--mode", "managed")
@@ -320,8 +321,12 @@ func TestBackendSupervise_PassesMirrorPolicyToFactory(t *testing.T) {
 				context.Background(),
 				arguments,
 				IO{In: strings.NewReader(""), Out: &stdout, Err: &stderr},
+				func(opts *options) error { ranker = opts.ranker; return nil },
 				WithBackendFactory(func(_ context.Context, _ *config.Layout, _ io.Writer, _ func() time.Time, policy mirror.Policy) (backendService, error) {
 					captured = policy
+					if !policy.Offline() && ranker.get() == nil {
+						t.Error("backend factory received no ranker")
+					}
 					return backendServiceFunc(func(context.Context, backend.Request) error { return nil }), nil
 				}),
 			)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +20,9 @@ import (
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
 )
+
+// 单个索引可能触发多次 HTTP 请求，整次 uv lock 也需要独立上限。
+const solveSourceTimeout = 90 * time.Second
 
 // CandidateService 承接受管 uv 按源隔离联合求解、独立候选准备与只读核验（T15.2 / #2442）。
 // 仅读写 T01 冻结产物路径，绝不写 active.json 或修改现役 venv/repo。
@@ -183,6 +187,7 @@ func (s *CandidateService) Solve(
 		_ = saveEvidence(writeCtx, "query_incomplete", "", "", "")
 	}
 	outcome := "query_incomplete"
+	history := s.packageHistory(request.MirrorPolicy)
 	missing := 0
 	for index, source := range sources {
 		if err := ctx.Err(); err != nil {
@@ -235,22 +240,29 @@ func (s *CandidateService) Solve(
 			Commit:           input.Target.TargetSourceCommit,
 			Line:             request.Line,
 		}
-		if offline {
-			runOpts = withOfflineUV(runOpts)
-		} else {
-			if strings.TrimSpace(source.SimpleURL) != "" {
-				args = append(args, "--default-index", strings.TrimSpace(source.SimpleURL))
-			}
-		}
-
 		startedAt := s.clock()
-		uvRes, runErr := s.runner.Run(ctx, args, runOpts)
+		uvRes, runErr := s.runSourceLock(ctx, source, offline, args, runOpts)
 		dur := uvRes.Duration
 		if dur <= 0 {
 			dur = s.clock().Sub(startedAt)
 		}
+		attempt := SourceAttempt{
+			Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL,
+			ExitCode: uvRes.ExitCode, DurationMS: dur.Milliseconds(), QueryIncomplete: true,
+			Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr),
+		}
+		// 父操作取消必须立即收口。单源预算耗尽只说明该源未查清，仍应查询其余源。
+		if err := ctx.Err(); err != nil {
+			runErr = err
+		} else if !offline && errors.Is(runErr, context.DeadlineExceeded) {
+			attempt.Status, attempt.Detail = "network_error", "uv lock source deadline exceeded"
+			attempts = append(attempts, attempt)
+			history.RecordFailure(ctx, source.Key, source.SimpleURL, "timeout")
+			continue
+		}
 		if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
-			attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: uvRes.ExitCode, QueryIncomplete: true, Status: "cancelled", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr)})
+			attempt.Status = "cancelled"
+			attempts = append(attempts, attempt)
 			saveEvidenceOnCancel()
 			return CandidateSolveResult{}, runErr
 		}
@@ -258,7 +270,8 @@ func (s *CandidateService) Solve(
 		if runErr == nil && uvRes.ExitCode == 0 {
 			lockBytes, readErr := readManagedRegularFile(filepath.Join(attemptProjectDir, "uv.lock"), maxUVLockFileBytes)
 			if readErr != nil {
-				attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: 0, QueryIncomplete: true, Status: "artifact_read_failed", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: readErr.Error()})
+				attempt.Status, attempt.Detail = "artifact_read_failed", readErr.Error()
+				attempts = append(attempts, attempt)
 				continue
 			}
 			var allowedSources []SolverSource
@@ -267,7 +280,8 @@ func (s *CandidateService) Solve(
 			}
 			lockedWheels, verifyErr := verifyLockForInput(lockBytes, input, target, allowedSources, protocol.StageCandidateSolve)
 			if verifyErr != nil {
-				attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: 0, QueryIncomplete: true, Status: "lock_rejected", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: verifyErr.Error()})
+				attempt.Status, attempt.Detail = "lock_rejected", verifyErr.Error()
+				attempts = append(attempts, attempt)
 				continue
 			}
 			if err := filesystem.WriteManagedFile(ctx, s.layout, lockPath, lockBytes); err != nil {
@@ -275,14 +289,12 @@ func (s *CandidateService) Solve(
 			}
 			lockSHA := sha256Hex(lockBytes)
 			lockSize := int64(len(lockBytes))
-			attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: 0, QueryIncomplete: false, Status: "succeeded", DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr)})
+			attempt.Status, attempt.QueryIncomplete = "succeeded", false
+			attempts = append(attempts, attempt)
 			lockRel := relativeToAppRoot(s.layout, lockPath)
 			evidenceRel := relativeToAppRoot(s.layout, evidencePath)
 			if err := saveEvidence(ctx, "solved", source.Key, source.SimpleURL, lockSHA); err != nil {
 				return CandidateSolveResult{}, newError(protocol.CodeStateWriteFailed, protocol.StageCandidateSolve, "写入求解尝试证据失败", map[string]any{"operationId": request.OperationID}, err)
-			}
-			if !offline && source.SimpleURL != "" {
-				(mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}).Remember(ctx, source.Key, source.SimpleURL)
 			}
 			return CandidateSolveResult{
 				OperationID:      request.OperationID,
@@ -299,20 +311,25 @@ func (s *CandidateService) Solve(
 			}, nil
 		}
 
-		httpStatus := solveHTTPStatus(uvRes)
-		status, incomplete, detail := classifyUVSolveFailure(uvRes, runErr, offline, httpStatus)
-		// 缺版本可能只是同步延迟。暂不把这份输出交给宿主生成冲突或级联移除建议。
-		if status == "unsolvable" && indexDependentConflict(uvRes) {
-			incomplete = true
-			missing++
+		attempt.HTTPStatus = solveHTTPStatus(uvRes)
+		var cooldown string
+		attempt.Status, attempt.Detail, cooldown = classifyUVSolveFailure(uvRes, runErr, offline, attempt.HTTPStatus)
+		if !offline && cooldown != "" {
+			history.RecordFailure(ctx, source.Key, source.SimpleURL, cooldown)
 		}
-		attempts = append(attempts, SourceAttempt{Tool: "uv", Source: source.Key, IndexURL: source.SimpleURL, ExitCode: uvRes.ExitCode, HTTPStatus: httpStatus, QueryIncomplete: incomplete, Status: status, DurationMS: dur.Milliseconds(), Stdout: truncateEvidenceText(uvRes.Stdout), Stderr: truncateEvidenceText(uvRes.Stderr), Detail: detail})
-		if status == "tool_error" {
+		// 缺版本可能只是同步延迟。暂不把这份输出交给宿主生成冲突或级联移除建议。
+		if attempt.Status == "unsolvable" {
+			attempt.QueryIncomplete = indexDependentConflict(uvRes)
+			if attempt.QueryIncomplete {
+				missing++
+			}
+		}
+		attempts = append(attempts, attempt)
+		if attempt.Status == "tool_error" {
 			break
 		}
-		if !incomplete {
+		if !attempt.QueryIncomplete {
 			outcome = "unsolvable"
-			(mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}).Remember(ctx, source.Key, source.SimpleURL)
 			break
 		}
 	}
@@ -502,46 +519,60 @@ func (s *CandidateService) Prepare(
 // 仅识别 uv 的索引提示和 HTTP 错误行，避免把版本号、包名或 URL 中的数字当作响应码。
 var solveHTTPPattern = regexp.MustCompile(`(?im)(?:an index \([^\r\n]*?\) returned (?:a |an )?|http status (?:client |server )?error \()([45][0-9]{2})\b`)
 
+// 忽略最终无解报告之前的重试信息，保留报告后附带的索引故障提示。
+func solveDiagnostic(result UVResult) string {
+	text := strings.ToLower(result.Stderr + "\n" + result.Stdout)
+	if i := strings.LastIndex(text, "no solution found"); i >= 0 {
+		return text[i:]
+	}
+	return text
+}
+
 func solveHTTPStatus(result UVResult) int {
-	match := solveHTTPPattern.FindStringSubmatch(result.Stderr + "\n" + result.Stdout)
-	if len(match) != 2 {
+	matches := solveHTTPPattern.FindAllStringSubmatch(solveDiagnostic(result), -1)
+	if len(matches) == 0 {
 		return 0
 	}
-	status, _ := strconv.Atoi(match[1])
+	status, _ := strconv.Atoi(matches[len(matches)-1][1])
 	return status
 }
 
 // classifyUVSolveFailure 执行增补 3 C25 第 4 条的退出码单向语义：
-// 绝不仅凭退出码 1 反推无解；只有明确无解诊断且无网络/制品/元数据故障时才标记 queryIncomplete=false。
-func classifyUVSolveFailure(result UVResult, runErr error, offline bool, httpStatus int) (string, bool, string) {
+// 只有明确的无解诊断才进入冲突判断。冷却类别与证据一起产生，调用方不解析诊断文案。
+func classifyUVSolveFailure(result UVResult, runErr error, offline bool, httpStatus int) (status, detail, cooldown string) {
 	if httpStatus != 0 {
-		return "artifact_read_failed", true, fmt.Sprintf("uv index or artifact HTTP %d", httpStatus)
+		return "artifact_read_failed", fmt.Sprintf("uv index or artifact HTTP %d", httpStatus), mirror.PackageHTTPFailure(httpStatus)
 	}
-	combined := strings.ToLower(result.Stderr + "\n" + result.Stdout)
+	combined := solveDiagnostic(result)
 	// 使用具体网络错误短语而非裸词 "timeout"/"tls"/"certificate"，避免将涉及 async-timeout、tlslite 等包名的无解冲突误判为网络故障。
-	for _, sig := range []string{"timed out", "connect timeout", "read timeout", "dns error", "no such host", "connection refused", "connection reset", "error sending request", "tls error", "tls handshake", "invalid certificate", "certificate verify failed", "unknown issuer", "network is unreachable", "failed to connect"} {
+	for _, sig := range []string{"timed out", "connect timeout", "read timeout"} {
 		if strings.Contains(combined, sig) {
-			return "network_error", true, "uv network error: " + sig
+			return "network_error", "uv network error: " + sig, "timeout"
+		}
+	}
+	for _, sig := range []string{"dns error", "no such host", "connection refused", "connection reset", "error sending request", "tls error", "tls handshake", "invalid certificate", "certificate verify failed", "unknown issuer", "network is unreachable", "failed to connect"} {
+		if strings.Contains(combined, sig) {
+			return "network_error", "uv network error: " + sig, "connection"
 		}
 	}
 	for _, sig := range []string{"failed to fetch", "failed to download", "failed to read", "failed to parse", "http status", "invalid metadata", "checksum mismatch", "hash mismatch", "unexpected eof", "broken pipe", "i/o error", "offline mode"} {
 		if strings.Contains(combined, sig) {
-			return "artifact_read_failed", true, "uv metadata/artifact read failed: " + sig
+			return "artifact_read_failed", "uv metadata/artifact read failed: " + sig, ""
 		}
 	}
 	if result.ExitCode != 1 {
 		if runErr != nil {
-			return "tool_error", true, runErr.Error()
+			return "tool_error", runErr.Error(), ""
 		}
-		return "tool_error", true, fmt.Sprintf("uv exited with code %d", result.ExitCode)
+		return "tool_error", fmt.Sprintf("uv exited with code %d", result.ExitCode), ""
 	}
 	if offline {
-		return "artifact_read_failed", true, "offline solve missing cached metadata"
+		return "artifact_read_failed", "offline solve missing cached metadata", ""
 	}
 	if strings.Contains(combined, "no solution found") || (strings.Contains(combined, "because ") && strings.Contains(combined, "unsatisfiable")) {
-		return "unsolvable", false, "uv proved requirements unsatisfiable"
+		return "unsolvable", "uv proved requirements unsatisfiable", ""
 	}
-	return "artifact_read_failed", true, "uv exit 1 without deterministic unsatisfiable proof"
+	return "artifact_read_failed", "uv exit 1 without deterministic unsatisfiable proof", ""
 }
 
 // uv 0.12.3 的单区间提示可跨行，包名后的环境标记还可能包含空格。
@@ -549,7 +580,7 @@ var onlyAvailable = regexp.MustCompile(`(?i)\bonly [^ {}]+(\{[^{}]*\}[^ ]*)? is 
 
 // “all versions of … depend on …” 仅描述当前索引可见的版本，不能证明其他源也无解。
 func indexDependentConflict(result UVResult) bool {
-	diagnostic := strings.Join(strings.Fields(strings.ToLower(result.Stderr+"\n"+result.Stdout)), " ")
+	diagnostic := strings.Join(strings.Fields(solveDiagnostic(result)), " ")
 	for _, hint := range []string{"not found", "no version", "no matching distribution", "only the following versions", "only versions", "all versions of ", "no wheels"} {
 		if strings.Contains(diagnostic, hint) {
 			return true
@@ -611,6 +642,32 @@ func (s *CandidateService) readEvidence(operationID string) (SolveEvidence, erro
 	return evidence, nil
 }
 
+// runSourceLock 把计时范围限制在当前源的在线求解，结束时即释放计时器。
+func (s *CandidateService) runSourceLock(ctx context.Context, source SolverSource, offline bool, args []string, opts RunOptions) (UVResult, error) {
+	if offline {
+		return s.runner.Run(ctx, args, withOfflineUV(opts))
+	}
+	if index := strings.TrimSpace(source.SimpleURL); index != "" {
+		args = append(args, "--default-index", index)
+	}
+	opts = cloneRunOptions(opts)
+	opts.Environment[uvHTTPTimeoutEnv] = solveUVHTTPTimeoutSeconds
+	sourceCtx, cancel := context.WithTimeout(ctx, solveSourceTimeout)
+	defer cancel()
+	result, err := s.runner.Run(sourceCtx, args, opts)
+	if ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+	if (err != nil || result.ExitCode != 0) && sourceCtx.Err() != nil {
+		return result, sourceCtx.Err()
+	}
+	return result, err
+}
+
+func (s *CandidateService) packageHistory(policy mirror.Policy) mirror.PackageHistory {
+	return mirror.PackageHistory{Layout: s.layout, Policy: policy, Clock: s.clock}
+}
+
 func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput, policy mirror.Policy, stage protocol.Stage) ([]SolverSource, bool, error) {
 	if policy.Offline() {
 		if len(input.Sources) > 0 {
@@ -619,9 +676,13 @@ func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput
 		return []SolverSource{{Key: "offline"}}, true, nil
 	}
 	if len(input.Sources) > 0 {
-		return append([]SolverSource(nil), input.Sources...), false, nil
+		sources, err := explicitSolverSources(input.Sources, policy)
+		if errors.Is(err, mirror.ErrPolicyRejected) {
+			return nil, false, newError(protocol.CodeInvalidArgument, stage, "显式索引列表与镜像源策略冲突", map[string]any{"sourceKind": mirror.KindPackageIndex.String()}, err)
+		}
+		return sources, false, err
 	}
-	plan, err := s.plan(ctx, policy, mirror.KindPackageIndex)
+	plan, err := s.plan(ctx, policy.OrDefault(), mirror.KindPackageIndex)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, false, err
@@ -631,7 +692,7 @@ func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput
 		}
 		return nil, false, fmt.Errorf("build package index plan: %w", err)
 	}
-	plan = (mirror.PackageHistory{Layout: s.layout, Policy: policy}).Order(ctx, plan)
+	plan = s.packageHistory(policy).OrderMetadata(ctx, plan)
 	sources := make([]SolverSource, 0, len(plan.Sources()))
 	for _, src := range plan.Sources() {
 		simpleURL := src.BaseURL()
@@ -644,6 +705,61 @@ func (s *CandidateService) resolveSources(ctx context.Context, input SolverInput
 		return nil, false, newError(protocol.CodeMirrorExhausted, stage, "没有可用的包索引源", map[string]any{}, errors.New("no package sources"))
 	}
 	return sources, false, nil
+}
+
+// 显式列表只做策略过滤和首选置顶，不补入目录源，也不修改参与输入摘要的原切片。
+func explicitSolverSources(input []SolverSource, policy mirror.Policy) ([]SolverSource, error) {
+	_, pinned := policy.Preferred(mirror.KindPackageIndex)
+	if !policy.MirrorOnly() && !pinned {
+		return append([]SolverSource(nil), input...), nil
+	}
+	catalog, err := mirror.DefaultCatalog()
+	if err != nil {
+		return nil, err
+	}
+	base, err := mirror.BuildPlan(catalog, policy, mirror.KindPackageIndex)
+	if err != nil {
+		return nil, err
+	}
+	sources := append([]SolverSource(nil), input...)
+	if policy.MirrorOnly() {
+		for _, src := range catalog.Sources(mirror.KindPackageIndex) {
+			if !src.Official() {
+				continue
+			}
+			official, err := url.Parse(src.BaseURL())
+			if err != nil {
+				return nil, err
+			}
+			kept := sources[:0]
+			for _, candidate := range sources {
+				index, err := url.Parse(strings.TrimSpace(candidate.SimpleURL))
+				if err != nil {
+					return nil, err
+				}
+				if candidate.Key != src.Key() && !strings.EqualFold(strings.TrimSuffix(index.Hostname(), "."), official.Hostname()) {
+					kept = append(kept, candidate)
+				}
+			}
+			sources = kept
+		}
+	}
+	if len(sources) == 0 {
+		return nil, mirror.ErrPolicyRejected
+	}
+	if pinned {
+		// BuildPlan 已验证并置顶指定源。显式列表可能使用别名，不能仅凭同名 key 信任自定义地址。
+		want := normalizeIndexBase(base.Sources()[0].BaseURL())
+		for i, candidate := range sources {
+			if normalizeIndexBase(candidate.SimpleURL) == want {
+				copy(sources[1:i+1], sources[:i])
+				sources[0] = candidate
+				return sources, nil
+			}
+		}
+		return nil, mirror.ErrPolicyRejected
+	}
+	return sources, nil
 }
 
 func (s *CandidateService) removeTree(ctx context.Context, kind filesystem.DeleteKind, target, operationID, reason string) error {

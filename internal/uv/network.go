@@ -12,9 +12,9 @@ import (
 const (
 	uvOfflineEnv             = "UV_OFFLINE"
 	uvPythonInstallMirrorEnv = "UV_PYTHON_INSTALL_MIRROR"
-	// uvHTTPTimeoutEnv 只由中继路径注入（增补 2 C17 第 6 条）：中继整文件就绪后才响应，
-	// uv 默认 30 秒的读超时会把正常的大文件等待判成超时。宿主同名变量仍被剔除。
-	uvHTTPTimeoutEnv = "UV_HTTP_TIMEOUT"
+	// 由 Runtime 按调用路径注入。直连索引与等待中继校验整件使用不同预算，宿主同名变量仍被剔除。
+	uvHTTPTimeoutEnv          = "UV_HTTP_TIMEOUT"
+	solveUVHTTPTimeoutSeconds = "30"
 	// uvConcurrentDownloadsEnv 只由 Relay 依赖同步显式注入；固定 uv 默认允许 50 个并行下载，
 	// 这里将它限制为 Relay 同时取回的文件数，宿主同名变量仍被剔除。
 	uvConcurrentDownloadsEnv = "UV_CONCURRENT_DOWNLOADS"
@@ -167,22 +167,7 @@ func (e *networkExecutor) run(
 }
 
 func (e *networkExecutor) buildPlan(ctx context.Context, policy mirror.Policy, kind mirror.Kind) (mirror.Plan, error) {
-	plan, err := e.plan(ctx, policy, kind)
-	if err == nil {
-		return plan, nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return mirror.Plan{}, err
-	}
-	defaultPolicy, defaultErr := mirror.NewPolicy(mirror.PolicySpec{Preferred: map[mirror.Kind]string{}})
-	if defaultErr != nil {
-		return mirror.Plan{}, fmt.Errorf("build default uv mirror policy: %w", defaultErr)
-	}
-	plan, defaultErr = e.plan(ctx, defaultPolicy, kind)
-	if defaultErr != nil {
-		return mirror.Plan{}, fmt.Errorf("build uv mirror plan: %w", errors.Join(err, defaultErr))
-	}
-	return plan, nil
+	return e.plan(ctx, policy.OrDefault(), kind)
 }
 
 func cloneRunOptions(options RunOptions) RunOptions {

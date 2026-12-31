@@ -74,12 +74,12 @@ type DependenciesService struct {
 	catalog        *mirror.Catalog
 	rotator        sourceRotator
 	stagingRemover TreeRemover
-	// plan 给出包索引源的尝试顺序；默认目录顺序，增补 2 C16 起可注入实测排序。
+	// plan 给出包索引源的策略顺序，默认按目录规划。
 	plan mirror.PlanFunc
 	// relay 非 nil 时在线同步先经回环中继（增补 2 C17）；中继起不来退回逐源轮换。
 	relay RelayFactory
-	// intel 为测速器，登记包索引探针目标并提供 Accept-Ranges 能力；可为 nil。
-	intel              sourceIntel
+	// intel 按锁探测制品并提供 Range 能力，未注入时只读本地摘要。
+	intel              packageIntel
 	validateVenvPython func(context.Context, string) error
 }
 
@@ -229,10 +229,15 @@ func (s *DependenciesService) install(ctx context.Context, request DependenciesR
 	if err != nil {
 		return DependenciesResult{}, err
 	}
-	if result, handled, err := s.syncWithRelay(ctx, request, lock, projectFile); handled {
+	// 中继启动失败后沿用同一份策略和时钟，避免在回退时误判冷却已经过期。
+	history := mirror.PackageHistory{Layout: s.layout, Policy: request.MirrorPolicy}
+	if s.intel != nil {
+		history.Clock = s.intel.ProbeTime
+	}
+	if result, handled, err := s.syncWithRelay(ctx, request, lock, projectFile, history); handled {
 		return result, err
 	}
-	return s.syncWithMirrors(ctx, request, lock, projectFile)
+	return s.syncWithMirrors(ctx, request, lock, projectFile, history)
 }
 
 func (s *DependenciesService) syncOffline(

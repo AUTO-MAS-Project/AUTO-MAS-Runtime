@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/relay"
@@ -34,7 +35,7 @@ func (f *fakeRelaySession) SetUpstreams(route relay.Route, upstreams []relay.Ups
 		f.updates = make(map[relay.Route][]relay.Upstream)
 	}
 	f.updates[route] = append([]relay.Upstream(nil), upstreams...)
-	if f.updated != nil && len(f.updates) == 2 {
+	if f.updated != nil {
 		close(f.updated)
 		f.updated = nil
 	}
@@ -190,12 +191,205 @@ func TestBackendSupervise_RelayStartFailureUsesPlainLists(t *testing.T) {
 	}
 }
 
-// TestBackendSupervise_UsesHistoryWithoutProbing 确认常驻中继和直连共享记录。
+func TestBackendSupervise_AsyncArtifactProbe(t *testing.T) {
+	f := newBackendFixture(t)
+	f.mirrorPolicy = testMirrorPolicy(t, mirror.PolicySpec{})
+	f.proc.keepAlive = true
+	writeBackendTestLock(t, f)
+	history := mirror.PackageHistory{Layout: f.layout, Policy: f.mirrorPolicy, Clock: func() time.Time { return time.Unix(0, 0) }}
+	history.Remember(t.Context(), "tsinghua", "")
+	updated := make(chan struct{})
+	session := &fakeRelaySession{baseURL: "http://127.0.0.1:41170", updated: updated}
+	f.relay, _ = fakeRelayStarter(session, nil)
+	entered, release := make(chan struct{}), make(chan struct{})
+	catalog, err := mirror.DefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 上次只测过一个源，不能使其他源跳过本次后台探测。
+	src, _ := catalog.Source(mirror.KindPackageIndex, "tsinghua")
+	history.RecordProbe(t.Context(), []mirror.ProbeResult{{Source: src, OK: true, BytesPerSecond: 1 << 20, AcceptRanges: true}})
+	history.Clock = func() time.Time { return time.Unix(1, 0) }
+	var target mirror.ProbeTarget
+	only := testMirrorPolicy(t, mirror.PolicySpec{MirrorOnly: true})
+	cache := mirror.NewProbeCache(history.Clock, mirror.DefaultProbeCacheTTL)
+	f.ranker, err = mirror.NewRanker(catalog, mirror.WithRankerCache(cache), mirror.WithRankerProbeFunc(func(ctx context.Context, base mirror.Plan, probe mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		if probe.Kind != mirror.KindPackageIndex {
+			t.Errorf("supervision unexpectedly waited on %s probe", probe.Kind)
+			return nil, nil
+		}
+		if probe.Path == "other.whl" {
+			return nil, nil
+		}
+		target = probe
+		close(entered)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		var results []mirror.ProbeResult
+		for _, source := range base.Sources() {
+			rate := int64(512 << 10)
+			if source.Key() == "aliyun" {
+				rate = 8 << 20
+			}
+			results = append(results, mirror.ProbeResult{Source: source, OK: true, BytesPerSecond: rate, AcceptRanges: true})
+		}
+		return results, nil
+	}), mirror.WithRankerRanked(func(_ mirror.Kind, plan mirror.Plan, _ []mirror.ProbeResult) error {
+		// 在监督器更新中继前插入另一轮探测。原顺序和 Range 能力仍应成对交付。
+		if len(plan.Sources()) == 6 {
+			_, err := f.ranker.ProbePackages(t.Context(), mirror.PackageHistory{Policy: only}, "other.whl")
+			return err
+		}
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 共享测速器可能在安装阶段登记了 Python，监督启动不得同步等待。
+	f.ranker.SetTarget(mirror.KindPython, mirror.ProbeTarget{Kind: mirror.KindPython, Path: "python.tar.gz"})
+	supervisor := f.supervisor()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- supervisor.Supervise(ctx, f.request()) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("supervision returned %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("supervision did not stop")
+		}
+	}()
+	waitFor(t, entered)
+	waitFor(t, f.emitter.running)
+	if target.Kind != mirror.KindPackageIndex || target.Path != "38/fc/certifi-2025.1.31-py3-none-any.whl" || target.WindowBytes != 256<<10 {
+		t.Fatalf("probe target = %+v", target)
+	}
+	infrastructure := f.uv.options.Infrastructure
+	simple, packages := session.config.Upstreams[relay.RouteSimple], session.config.Upstreams[relay.RoutePackages]
+	if len(simple) != 6 || simple[0].Key != "pypi" || len(packages) != 6 || packages[0].Key != "tsinghua" || !packages[0].AcceptRange || !session.config.ClientCache {
+		t.Fatalf("initial routes=%+v", session.config.Upstreams)
+	}
+	if infrastructure.RelayBaseURL != session.baseURL || len(infrastructure.PackageIndexSources) != len(simple) {
+		t.Fatalf("spawn infrastructure=%+v", infrastructure)
+	}
+	for i, s := range simple {
+		if infrastructure.PackageIndexSources[i] != s.Base || !strings.HasPrefix(s.Base, "https://") || s.AcceptRange {
+			t.Fatalf("index %d = %+v, environment=%v", i, s, infrastructure.PackageIndexSources)
+		}
+	}
+	close(release)
+	waitFor(t, updated)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	ranked := session.updates[relay.RoutePackages]
+	if len(session.updates) != 1 || len(ranked) != 6 || ranked[0].Key != "aliyun" || !ranked[0].AcceptRange {
+		t.Fatalf("unexpected background changes: %+v", session.updates)
+	}
+	if got := history.Snapshot(t.Context()).Sources["aliyun"].BytesPerSecond; got != 8<<20 {
+		t.Fatalf("probe summary = %d", got)
+	}
+}
+
+func TestBackendSupervise_CancelsArtifactProbeOnClose(t *testing.T) {
+	f := newBackendFixture(t)
+	// 保留零值策略，后台探测与直连列表都应采用相同的默认值。
+	session := &fakeRelaySession{baseURL: "http://127.0.0.1:41444"}
+	start, _ := fakeRelayStarter(session, nil)
+	want := time.Unix(500, 0)
+	f.relay = func(ctx context.Context, cfg relay.Config, deps relay.Deps) (RelaySession, error) {
+		if deps.Clock == nil || !deps.Clock().Equal(want) || !cfg.PackageHistory.Clock().Equal(want) {
+			t.Error("supervised relay clocks differ from ranker")
+		}
+		return start(ctx, cfg, deps)
+	}
+	entered, exited := make(chan struct{}), make(chan struct{})
+	catalog, err := mirror.DefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ranker, err = mirror.NewRanker(catalog, mirror.WithRankerCache(mirror.NewProbeCache(func() time.Time { return want }, mirror.DefaultProbeCacheTTL)), mirror.WithRankerProbeFunc(func(ctx context.Context, _ mirror.Plan, target mirror.ProbeTarget, _ func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		defer close(exited)
+		if target != mirror.PackageProbeTarget("") {
+			t.Errorf("no-lock target=%+v", target)
+		}
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r, _, err := f.supervisor().startSupervisedRelay(ctx, 0, nil)
+	if err != nil || r == nil {
+		t.Fatalf("start: %v", err)
+	}
+	waitFor(t, entered)
+	done := make(chan error, 1)
+	go func() { done <- r.close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("close did not cancel probe")
+	}
+	select {
+	case <-exited:
+	default:
+		t.Fatal("close did not join probe")
+	}
+	if len(session.updates) != 0 || session.closed != 1 {
+		t.Fatalf("late updates=%v, closes=%d", session.updates, session.closed)
+	}
+	if _, err := os.Stat(f.layout.PyPISourceFile()); !os.IsNotExist(err) {
+		t.Fatalf("cancelled probe updated history: %v", err)
+	}
+}
+
+func TestBackendSupervise_OfflineSkipsRelayAndProbe(t *testing.T) {
+	f := newBackendFixture(t)
+	f.mirrorPolicy = testMirrorPolicy(t, mirror.PolicySpec{Offline: true})
+	catalog, err := mirror.DefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ranker, err = mirror.NewRanker(catalog, mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+		t.Error("offline probe")
+		return nil, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ranker.SetTarget(mirror.KindPackageIndex, mirror.PackageProbeTarget(""))
+	session := &fakeRelaySession{}
+	starter, starts := fakeRelayStarter(session, nil)
+	f.relay = starter
+	r, infra, err := f.supervisor().startSupervisedRelay(t.Context(), 0, nil)
+	if err != nil || r != nil || *starts != 0 || infra.RelayBaseURL != "" || len(infra.PackageIndexSources) != 0 || len(infra.PythonSources) != 0 {
+		t.Fatalf("relay=%v starts=%d infra=%+v err=%v", r, *starts, infra, err)
+	}
+	if _, err := os.Stat(f.layout.PyPISourceFile()); !os.IsNotExist(err) {
+		t.Fatalf("offline history: %v", err)
+	}
+}
+
+// TestBackendSupervise_UsesHistoryWithoutProbing 确认近期有效探测只预排制品，不挤走官方索引。
 func TestBackendSupervise_UsesHistoryWithoutProbing(t *testing.T) {
 	f := newBackendFixture(t)
+	f.mirrorPolicy = testMirrorPolicy(t, mirror.PolicySpec{})
 	f.uv.checkErr = nil
 	f.proc.keepAlive = true
-	(mirror.PackageHistory{Layout: f.layout}).Remember(t.Context(), "tsinghua", "")
+	history := mirror.PackageHistory{Layout: f.layout, Clock: func() time.Time { return time.Unix(1, 0) }}
+	history.Remember(t.Context(), "tsinghua", "")
 	session := &fakeRelaySession{baseURL: "http://127.0.0.1:39170"}
 	starter, _ := fakeRelayStarter(session, nil)
 	f.relay = starter
@@ -203,7 +397,21 @@ func TestBackendSupervise_UsesHistoryWithoutProbing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultCatalog() error = %v", err)
 	}
-	ranker, err := mirror.NewRanker(catalog, mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
+	var probes []mirror.ProbeResult
+	for _, src := range catalog.Sources(mirror.KindPackageIndex) {
+		// 已测过整组，单个镜像暂时超时，不应触发整组重测或丢失其他源的能力。
+		if src.Key() == "ustc" {
+			probes = append(probes, mirror.ProbeResult{Source: src, Err: context.DeadlineExceeded})
+			continue
+		}
+		rate := int64(1 << 20)
+		if src.Key() == "tsinghua" {
+			rate = 2 << 20
+		}
+		probes = append(probes, mirror.ProbeResult{Source: src, OK: true, BytesPerSecond: rate, TTFB: time.Millisecond, AcceptRanges: src.Key() == "tsinghua"})
+	}
+	history.RecordProbe(t.Context(), probes)
+	ranker, err := mirror.NewRanker(catalog, mirror.WithRankerCache(mirror.NewProbeCache(history.Clock, mirror.DefaultProbeCacheTTL)), mirror.WithRankerProbeFunc(func(context.Context, mirror.Plan, mirror.ProbeTarget, func(mirror.ProbeResult)) ([]mirror.ProbeResult, error) {
 		t.Error("unexpected background probe")
 		return nil, nil
 	}))
@@ -224,10 +432,13 @@ func TestBackendSupervise_UsesHistoryWithoutProbing(t *testing.T) {
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	if got := f.uv.options.Infrastructure.PackageIndexSources[0]; got != "https://pypi.tuna.tsinghua.edu.cn/simple/" {
+	if got := f.uv.options.Infrastructure.PackageIndexSources[0]; got != "https://pypi.org/simple/" {
 		t.Fatalf("first index = %q", got)
 	}
-	if h := session.config.PackageHistory; h == nil || h.Preferred(t.Context()) != "tsinghua" {
+	if packages := session.config.Upstreams[relay.RoutePackages]; len(packages) != 6 || packages[0].Key != "tsinghua" || !packages[0].AcceptRange || packages[1].AcceptRange || len(session.updates) != 0 {
+		t.Fatalf("fresh snapshot not used: %+v, updates=%v", packages, session.updates)
+	}
+	if h := session.config.PackageHistory; h == nil || h.Snapshot(t.Context()).LastSuccessfulSource != "tsinghua" {
 		t.Fatal("missing shared relay history")
 	}
 	if session.closed != 1 {

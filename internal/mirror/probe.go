@@ -29,7 +29,7 @@ var (
 	// ErrInvalidProbeRequest 表示 Probe 的 Plan 或 ProbeTarget 参数非法。
 	ErrInvalidProbeRequest = errors.New("mirror probe request is invalid")
 
-	errProbeBudgetExceeded = errors.New("probe budget exceeded before response headers")
+	errProbeBudgetExceeded = errors.New("probe budget exceeded before first sample")
 	errProbeCancelled      = errors.New("probe request cancelled")
 	errProbeHTTPStatus     = errors.New("probe response status is not successful")
 	errProbeRedirectPolicy = errors.New("probe redirect violates download policy")
@@ -55,6 +55,9 @@ type ProbeResult struct {
 	// AcceptRanges 表示返回 206 或响应头 Accept-Ranges: bytes。
 	AcceptRanges bool
 	Err          error
+	// 按实际探测时刻记账，命中进程缓存时不可延长跨进程摘要或故障冷却。
+	cachedAt   time.Time
+	httpStatus int
 }
 
 // ProbeOption 配置构造后只读的 Prober。
@@ -295,6 +298,7 @@ func (p *Prober) probeSource(
 		return result
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		result.httpStatus = response.StatusCode
 		result.Err = fmt.Errorf("%w: %d", errProbeHTTPStatus, response.StatusCode)
 		return result
 	}
@@ -314,6 +318,14 @@ func (p *Prober) probeSource(
 
 	read, readErr := io.CopyN(io.Discard, response.Body, window)
 	finishedAt := p.clock()
+	if read == 0 && budgetCtx.Err() != nil {
+		result.Err = classifyProbeTransportError(operationCtx, budgetCtx, budgetCtx.Err())
+		return result
+	}
+	if read == 0 && errors.Is(readErr, io.EOF) {
+		result.Err = errors.New("empty probe response body")
+		return result
+	}
 	if errors.Is(readErr, io.EOF) {
 		readErr = nil
 	}
