@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -206,6 +207,100 @@ func TestHealthStore_LayoutPersistenceWithinStateLimit(t *testing.T) {
 	}
 }
 
+func TestHealthStore_ConcurrentIndependentUpdatesPreserveBoth(t *testing.T) {
+	clock := newFakeProbeClock()
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatalf("config.NewLayout() error = %v", err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]HealthApplyResult, 2)
+
+	ttfbA, bwA := 60.0, 18.0*1024*1024
+	srTrue := true
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		storeA := &HealthStore{Layout: layout, Clock: clock.Now}
+		results[0] = storeA.ApplyUpdatesResult(t.Context(), "direct", []HealthUpdate{
+			{MirrorID: "mirror_a", OK: true, TTFBMs: &ttfbA, BwBps: &bwA, SupportsRange: &srTrue},
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		storeB := &HealthStore{Layout: layout, Clock: clock.Now}
+		results[1] = storeB.ApplyUpdatesResult(t.Context(), "direct", []HealthUpdate{
+			{MirrorID: "mirror_b", OK: false, Poisoned: true, Reason: "HTML"},
+		})
+	}()
+	close(start)
+	wg.Wait()
+
+	for i, res := range results {
+		if !res.Persisted || res.Err != nil {
+			t.Fatalf("concurrent writer %d persisted=%v err=%v, want persisted=true err=nil", i, res.Persisted, res.Err)
+		}
+	}
+
+	reloaded := (&HealthStore{Layout: layout, Clock: clock.Now}).SnapshotBucket(t.Context(), "direct")
+	if got := reloaded["mirror_a"]; got.SuccessCount != 1 || got.SupportsRange == nil || !*got.SupportsRange {
+		t.Fatalf("reloaded mirror_a = %+v, want persisted success", got)
+	}
+	nowUnix := float64(clock.Now().UnixNano()) / 1e9
+	if got := reloaded["mirror_b"]; !got.IsCircuitOpen(nowUnix) || got.FailureCount != 1 {
+		t.Fatalf("reloaded mirror_b = %+v, want persisted poisoned circuit open", got)
+	}
+}
+
+func TestHealthStore_LockContentionReportsNotPersistedWithoutClobbering(t *testing.T) {
+	clock := newFakeProbeClock()
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatalf("config.NewLayout() error = %v", err)
+	}
+	store := &HealthStore{Layout: layout, Clock: clock.Now, LockWait: 40 * time.Millisecond}
+
+	ttfb := 50.0
+	initial := store.ApplyUpdatesResult(t.Context(), "direct", []HealthUpdate{
+		{MirrorID: "existing", OK: true, TTFBMs: &ttfb},
+	})
+	if !initial.Persisted {
+		t.Fatalf("initial write persisted=false err=%v, want true", initial.Err)
+	}
+
+	lockFile, err := filesystem.TryLockFile(layout.MirrorHealthFile() + ".lock")
+	if err != nil {
+		t.Fatalf("TryLockFile() error = %v", err)
+	}
+	defer func() { _ = lockFile.Close() }()
+
+	contended := store.ApplyUpdatesResult(t.Context(), "direct", []HealthUpdate{
+		{MirrorID: "pending_only", OK: true, TTFBMs: &ttfb},
+	})
+	if contended.Persisted || contended.Err == nil {
+		t.Fatalf("contended write persisted=%v err=%v, want persisted=false and non-nil err", contended.Persisted, contended.Err)
+	}
+	if contended.Bucket["pending_only"].SuccessCount != 1 {
+		t.Fatalf("in-memory bucket missing pending_only: %+v", contended.Bucket)
+	}
+
+	// 锁释放后校验磁盘上既有记录完整保留且未被并发写破坏。
+	_ = lockFile.Close()
+	reloaded := (&HealthStore{Layout: layout, Clock: clock.Now}).SnapshotBucket(t.Context(), "direct")
+	if reloaded["existing"].SuccessCount != 1 {
+		t.Fatalf("existing record lost after contended write: %+v", reloaded)
+	}
+	if _, exists := reloaded["pending_only"]; exists {
+		t.Fatalf("unpersisted record should not appear on disk: %+v", reloaded)
+	}
+}
+
 func TestArtifactProber_EndToEnd_PoisonRangeAndMirrorChyanGuard(t *testing.T) {
 	payload := make([]byte, 512*1024)
 	copy(payload, []byte("PK\x03\x04ZIPARCHIVE"))
@@ -304,12 +399,14 @@ func TestArtifactProber_EndToEnd_PoisonRangeAndMirrorChyanGuard(t *testing.T) {
 	hitsBefore := goodHits.Load()
 	ranked, _, probed, err := prober.EnsureFreshForMode(
 		context.Background(),
-		candidates,
+		ArtifactProbeRequest{
+			Candidates:       candidates,
+			SampleThroughput: true,
+			ExpectBinary:     true,
+			Timeout:          3 * time.Second,
+		},
 		RouteModeRangeZIP,
-		"",
 		30*time.Minute,
-		true,
-		3*time.Second,
 		nil,
 	)
 	if err != nil || probed {
@@ -320,6 +417,22 @@ func TestArtifactProber_EndToEnd_PoisonRangeAndMirrorChyanGuard(t *testing.T) {
 	}
 	if len(ranked) != 1 || ranked[0].MirrorID != "ghfast" {
 		t.Fatalf("range_zip ranked = %+v, want only ghfast", ranked)
+	}
+
+	// 热缓存下包含 cdk= 的 MirrorChyan URL 同样必须被拒绝，不能借缓存绕过校验
+	if _, _, _, err := prober.EnsureFreshForMode(
+		context.Background(),
+		ArtifactProbeRequest{
+			Candidates:         candidates,
+			IncludeMirrorChyan: true,
+			MirrorChyanURL:     mcSrv.URL + "?cdk=SECRET",
+			Timeout:            3 * time.Second,
+		},
+		RouteModeRangeZIP,
+		30*time.Minute,
+		nil,
+	); err == nil {
+		t.Fatal("expected EnsureFreshForMode with cdk= to be rejected even on warm cache")
 	}
 }
 

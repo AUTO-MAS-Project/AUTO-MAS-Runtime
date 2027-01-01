@@ -3,6 +3,7 @@ package mirror
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -42,6 +43,15 @@ const (
 
 	// maxHealthStoreBytes 复用受管状态文件上限，避免在 Linux 上超出 ReadExternalFile 的大小限制。
 	maxHealthStoreBytes = filesystem.MaxStateFileBytes
+
+	defaultHealthLockWait  = 500 * time.Millisecond
+	healthLockPollInterval = 10 * time.Millisecond
+)
+
+var (
+	errHealthNoPath             = errors.New("mirror health store path is empty")
+	errHealthLockBusy           = errors.New("mirror health store lock busy")
+	errHealthUnsupportedVersion = errors.New("mirror health store schema version unsupported")
 )
 
 // HealthMetric 记录单个镜像源在特定网络指纹下的 EWMA 指标与分级熔断器状态。
@@ -87,9 +97,10 @@ type mirrorHealthPayload struct {
 // HealthStore 是按网络指纹隔离的持久化镜像健康表（EWMA + 分级熔断器 + 跨进程文件锁）。
 // 既支持挂载 Layout 的受管路径，也支持仅在测试或自定义路径下直接落盘到指定文件。
 type HealthStore struct {
-	Layout *config.Layout
-	Path   string
-	Clock  func() time.Time
+	Layout   *config.Layout
+	Path     string
+	Clock    func() time.Time
+	LockWait time.Duration
 }
 
 func (s *HealthStore) now() time.Time {
@@ -119,10 +130,10 @@ func emptyHealthPayload() mirrorHealthPayload {
 	}
 }
 
-func (s *HealthStore) readUnlocked(ctx context.Context) mirrorHealthPayload {
+func (s *HealthStore) readUnlocked(ctx context.Context) (mirrorHealthPayload, bool, error) {
 	path := s.filePath()
 	if path == "" {
-		return emptyHealthPayload()
+		return emptyHealthPayload(), false, errHealthNoPath
 	}
 	var (
 		data []byte
@@ -130,19 +141,36 @@ func (s *HealthStore) readUnlocked(ctx context.Context) mirrorHealthPayload {
 	)
 	if s.Layout != nil && s.Path == "" {
 		info, inspectErr := filesystem.InspectManagedFile(ctx, s.Layout, path)
-		if inspectErr != nil || !info.Exists {
-			return emptyHealthPayload()
+		if inspectErr != nil {
+			return emptyHealthPayload(), false, inspectErr
+		}
+		if !info.Exists {
+			return emptyHealthPayload(), true, nil
 		}
 		data, err = filesystem.ReadExternalFile(ctx, path, maxHealthStoreBytes)
 	} else {
 		data, err = os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return emptyHealthPayload(), true, nil
+		}
 	}
-	if err != nil || len(data) == 0 {
-		return emptyHealthPayload()
+	if err != nil {
+		// 文件已存在但读取失败时禁止覆盖磁盘，避免破坏仍在使用的跨进程健康记录。
+		return emptyHealthPayload(), false, err
+	}
+	if len(data) == 0 {
+		return emptyHealthPayload(), true, nil
 	}
 	var raw mirrorHealthPayload
-	if err := json.Unmarshal(data, &raw); err != nil || raw.Version != MirrorHealthSchemaVersion {
-		return emptyHealthPayload()
+	if err := json.Unmarshal(data, &raw); err != nil {
+		// 损坏的 JSON 可在持锁后以干净结构重写恢复。
+		return emptyHealthPayload(), true, nil
+	}
+	if raw.Version != 0 && raw.Version != MirrorHealthSchemaVersion {
+		return emptyHealthPayload(), false, errHealthUnsupportedVersion
+	}
+	if raw.Version != MirrorHealthSchemaVersion {
+		return emptyHealthPayload(), true, nil
 	}
 	nowUnix := float64(s.now().UnixNano()) / 1e9
 	persistTTL := DefaultMirrorHealthPersistTTL.Seconds()
@@ -162,7 +190,7 @@ func (s *HealthStore) readUnlocked(ctx context.Context) mirrorHealthPayload {
 			cleaned.Fingerprints[fp] = bucket
 		}
 	}
-	return cleaned
+	return cleaned, true, nil
 }
 
 func (s *HealthStore) writeUnlocked(ctx context.Context, payload mirrorHealthPayload) error {
@@ -206,45 +234,67 @@ func (s *HealthStore) writeUnlocked(ctx context.Context, payload mirrorHealthPay
 	return nil
 }
 
-func (s *HealthStore) withLock(ctx context.Context, fn func()) {
+func (s *HealthStore) lockWaitBudget() time.Duration {
+	if s != nil && s.LockWait > 0 {
+		return s.LockWait
+	}
+	return defaultHealthLockWait
+}
+
+func (s *HealthStore) withLock(ctx context.Context, fn func() error) error {
 	path := s.filePath()
 	if path == "" {
-		fn()
-		return
+		return errHealthNoPath
 	}
+	var parent *filesystem.DirectoryLease
 	if s.Layout != nil && s.Path == "" {
-		parent, err := filesystem.EnsureManagedDirectory(ctx, s.Layout, s.Layout.StateDir())
+		// 首次并发写入时多个调用方可能同时创建 StateDir；命中已存在竞态时复开一次即可。
+		var err error
+		for attempt := 0; attempt < 3; attempt++ {
+			parent, err = filesystem.EnsureManagedDirectory(ctx, s.Layout, s.Layout.StateDir())
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, os.ErrExist) {
+				return err
+			}
+		}
 		if err != nil {
-			fn()
-			return
+			return err
 		}
 		defer func() { _ = parent.Close() }()
-	} else {
-		_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	} else if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
 	}
 	lockPath := path + ".lock"
-	lock, err := filesystem.TryLockFile(lockPath)
-	if err != nil {
-		// 若有短暂竞争，短暂退避一次；仍被占用时跳过落盘以免阻塞网络探测。
-		timer := time.NewTimer(15 * time.Millisecond)
+	waitCtx, cancel := context.WithTimeout(ctx, s.lockWaitBudget())
+	defer cancel()
+
+	var lock *os.File
+	for {
+		var err error
+		lock, err = filesystem.TryLockFile(lockPath)
+		if err == nil {
+			break
+		}
+		timer := time.NewTimer(healthLockPollInterval)
 		select {
 		case <-timer.C:
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			timer.Stop()
-			return
-		}
-		lock, err = filesystem.TryLockFile(lockPath)
-		if err != nil {
-			return
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errors.Join(errHealthLockBusy, err)
 		}
 	}
 	defer func() { _ = lock.Close() }()
-	fn()
+	return fn()
 }
 
 // SnapshotBucket 读取指定网络指纹下的全部镜像健康指标快照（只读、不创建文件）。
 func (s *HealthStore) SnapshotBucket(ctx context.Context, fingerprint string) map[string]HealthMetric {
-	payload := s.readUnlocked(ctx)
+	payload, _, _ := s.readUnlocked(ctx)
 	bucket := payload.Fingerprints[fingerprint]
 	out := make(map[string]HealthMetric, len(bucket))
 	for k, v := range bucket {
@@ -265,14 +315,25 @@ type HealthUpdate struct {
 	Reason        string
 }
 
-// ApplyUpdates 在单次文件锁内批量应用测速或下载反馈，避免并发多源探测产生多次文件写竞争。
-func (s *HealthStore) ApplyUpdates(
+// HealthApplyResult 报告一次批量更新的合并结果与是否实际持久化落盘。
+type HealthApplyResult struct {
+	Bucket    map[string]HealthMetric
+	Persisted bool
+	Err       error
+}
+
+// ApplyUpdatesResult 在跨进程文件锁内批量应用观测，并返回最新内存快照与真实落盘状态。
+// 当锁超时或磁盘不可写时仍返回合并后的本轮内存结果，并标记 Persisted=false，避免将健康写失败放大为下载业务失败。
+func (s *HealthStore) ApplyUpdatesResult(
 	ctx context.Context,
 	fingerprint string,
 	updates []HealthUpdate,
-) map[string]HealthMetric {
+) HealthApplyResult {
 	if len(updates) == 0 {
-		return s.SnapshotBucket(ctx, fingerprint)
+		return HealthApplyResult{
+			Bucket:    s.SnapshotBucket(ctx, fingerprint),
+			Persisted: true,
+		}
 	}
 	nowUnix := float64(s.now().UnixNano()) / 1e9
 	var updatedBucket map[string]HealthMetric
@@ -299,16 +360,40 @@ func (s *HealthStore) ApplyUpdates(
 		}
 	}
 
-	s.withLock(ctx, func() {
-		payload := s.readUnlocked(ctx)
+	persisted := false
+	persistErr := s.withLock(ctx, func() error {
+		payload, writable, readErr := s.readUnlocked(ctx)
 		apply(&payload)
-		_ = s.writeUnlocked(ctx, payload)
+		if !writable {
+			if readErr != nil {
+				return readErr
+			}
+			return errHealthNoPath
+		}
+		if err := s.writeUnlocked(ctx, payload); err != nil {
+			return err
+		}
+		persisted = true
+		return nil
 	})
 	if updatedBucket == nil {
-		payload := s.readUnlocked(ctx)
+		payload, _, _ := s.readUnlocked(ctx)
 		apply(&payload)
 	}
-	return updatedBucket
+	return HealthApplyResult{
+		Bucket:    updatedBucket,
+		Persisted: persisted,
+		Err:       persistErr,
+	}
+}
+
+// ApplyUpdates 在单次文件锁内批量应用测速或下载反馈，返回合并后的最新分桶快照。
+func (s *HealthStore) ApplyUpdates(
+	ctx context.Context,
+	fingerprint string,
+	updates []HealthUpdate,
+) map[string]HealthMetric {
+	return s.ApplyUpdatesResult(ctx, fingerprint, updates).Bucket
 }
 
 func applySingleUpdate(metric *HealthMetric, upd HealthUpdate, nowUnix float64) {

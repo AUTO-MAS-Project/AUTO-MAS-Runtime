@@ -152,70 +152,40 @@ func runMirrorProbe(
 		_ = emitter.EmitProgress(ev)
 	}
 
-	var (
-		outcomes []mirror.ArtifactProbeOutcome
-		ranked   []mirror.ArtifactCandidate
-		probed   bool
-	)
-	if flags.ensureFresh {
-		ttl := time.Duration(flags.ttlSeconds) * time.Second
-		ranked, outcomes, probed, err = prober.EnsureFreshForMode(
-			ctx,
-			candidates,
-			mode,
-			flags.proxyURL,
-			ttl,
-			flags.expectBinary,
-			timeout,
-			emitProgress,
-		)
-		if err != nil {
-			return sessionSuccess{}, err
-		}
-	} else {
-		outcomes, err = prober.ProbeAll(ctx, mirror.ArtifactProbeRequest{
-			Candidates:         candidates,
-			ProxyURL:           flags.proxyURL,
-			SampleThroughput:   flags.sampleThroughput,
-			ExpectBinary:       flags.expectBinary,
-			IncludeMirrorChyan: flags.includeMirrorChyan,
-			MirrorChyanURL:     flags.mirrorChyanURL,
-			Timeout:            timeout,
-		}, emitProgress)
-		if err != nil {
-			return sessionSuccess{}, err
-		}
-		probed = true
-		nowUnix := float64(time.Now().UnixNano()) / 1e9
-		if deps.options.clock != nil {
-			nowUnix = float64(deps.options.clock().UnixNano()) / 1e9
-		}
-		ranked = mirror.RankArtifactCandidates(
-			candidates,
-			health.SnapshotBucket(ctx, fp),
-			reg,
-			mode,
-			nowUnix,
-		)
+	probeReq := mirror.ArtifactProbeRequest{
+		Candidates:         candidates,
+		ProxyURL:           flags.proxyURL,
+		SampleThroughput:   flags.sampleThroughput,
+		ExpectBinary:       flags.expectBinary,
+		IncludeMirrorChyan: flags.includeMirrorChyan,
+		MirrorChyanURL:     flags.mirrorChyanURL,
+		Timeout:            timeout,
 	}
-	if outcomes == nil {
-		outcomes = []mirror.ArtifactProbeOutcome{}
+	ttl := time.Duration(flags.ttlSeconds) * time.Second
+	runRes, err := prober.RunProbe(ctx, probeReq, mode, flags.ensureFresh, ttl, emitProgress)
+	if err != nil {
+		return sessionSuccess{}, err
 	}
-	if ranked == nil {
-		ranked = []mirror.ArtifactCandidate{}
+	details := map[string]any{
+		"probe_engine":        "runtime",
+		"network_fingerprint": fp,
+		"mode":                string(mode),
+		"probed":              runRes.Probed,
+		"persisted":           runRes.Persisted,
+		"outcomes":            runRes.Outcomes,
+		"ranked":              runRes.Ranked,
+		"status":              runRes.Status,
 	}
-	status := prober.StatusSnapshot(ctx, flags.proxyURL)
+	msg := fmt.Sprintf("镜像测速完成（模式 %s，可用候选 %d 个）", mode, len(runRes.Ranked))
+	if runRes.Probed && !runRes.Persisted {
+		msg = fmt.Sprintf("镜像测速完成，但本轮结果未能持久化落盘（模式 %s，可用候选 %d 个）", mode, len(runRes.Ranked))
+		if runRes.PersistError != "" {
+			details["persist_error"] = runRes.PersistError
+		}
+	}
 	return sessionSuccess{
-		message: fmt.Sprintf("镜像测速完成（模式 %s，可用候选 %d 个）", mode, len(ranked)),
-		details: map[string]any{
-			"probe_engine":        "runtime",
-			"network_fingerprint": fp,
-			"mode":                string(mode),
-			"probed":              probed,
-			"outcomes":            outcomes,
-			"ranked":              ranked,
-			"status":              status,
-		},
+		message: msg,
+		details: details,
 	}, nil
 }
 
@@ -352,12 +322,21 @@ func runMirrorReport(ctx context.Context, deps *deps, flags mirrorReportFlags) (
 		Layout: deps.global.layout,
 		Clock:  deps.options.clock,
 	}
-	bucket := health.ApplyUpdates(ctx, fp, []mirror.HealthUpdate{upd})
+	res := health.ApplyUpdatesResult(ctx, fp, []mirror.HealthUpdate{upd})
+	details := map[string]any{
+		"network_fingerprint": fp,
+		"metric":              res.Bucket[mirrorID],
+		"persisted":           res.Persisted,
+	}
+	msg := fmt.Sprintf("已更新并持久化镜像 %s 的健康记录", mirrorID)
+	if !res.Persisted {
+		msg = fmt.Sprintf("已计算镜像 %s 的本轮健康记录，但未能持久化落盘", mirrorID)
+		if res.Err != nil {
+			details["persist_error"] = res.Err.Error()
+		}
+	}
 	return sessionSuccess{
-		message: fmt.Sprintf("已更新镜像 %s 的健康记录", mirrorID),
-		details: map[string]any{
-			"network_fingerprint": fp,
-			"metric":              bucket[mirrorID],
-		},
+		message: msg,
+		details: details,
 	}, nil
 }

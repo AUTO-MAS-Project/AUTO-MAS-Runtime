@@ -365,22 +365,50 @@ type singleProbeResult struct {
 	update  HealthUpdate
 }
 
+// ArtifactProbeRunResult 汇总单次测速或缓存复用的结果、排序、健康快照与落盘状态。
+type ArtifactProbeRunResult struct {
+	Outcomes     []ArtifactProbeOutcome
+	Ranked       []ArtifactCandidate
+	Status       ArtifactMirrorStatusSnapshot
+	Probed       bool
+	Persisted    bool
+	PersistError string
+}
+
+func validateMirrorChyanProbeURL(include bool, rawURL string) (string, error) {
+	if !include {
+		return "", nil
+	}
+	pingURL := strings.TrimSpace(rawURL)
+	if pingURL == "" {
+		pingURL = DefaultMirrorChyanPingURL
+	}
+	if strings.Contains(strings.ToLower(pingURL), "cdk=") {
+		return "", errors.New("Mirror 酱测速 URL 禁止携带 CDK")
+	}
+	return pingURL, nil
+}
+
 // ProbeAll 并发探测全部候选镜像（及可选 Mirror 酱公开端点），单次加锁合并写入 HealthStore。
 func (p *ArtifactProber) ProbeAll(
 	ctx context.Context,
 	req ArtifactProbeRequest,
 	onProgress func(outcome ArtifactProbeOutcome, completed, total int),
 ) ([]ArtifactProbeOutcome, error) {
-	if req.IncludeMirrorChyan {
-		pingURL := req.MirrorChyanURL
-		if strings.TrimSpace(pingURL) == "" {
-			pingURL = DefaultMirrorChyanPingURL
-		}
-		if strings.Contains(strings.ToLower(pingURL), "cdk=") {
-			return nil, errors.New("Mirror 酱测速 URL 禁止携带 CDK")
-		}
-		req.MirrorChyanURL = pingURL
+	outcomes, _, _, _, err := p.probeAllDetailed(ctx, req, onProgress)
+	return outcomes, err
+}
+
+func (p *ArtifactProber) probeAllDetailed(
+	ctx context.Context,
+	req ArtifactProbeRequest,
+	onProgress func(outcome ArtifactProbeOutcome, completed, total int),
+) ([]ArtifactProbeOutcome, map[string]HealthMetric, bool, error, error) {
+	pingURL, err := validateMirrorChyanProbeURL(req.IncludeMirrorChyan, req.MirrorChyanURL)
+	if err != nil {
+		return nil, nil, false, nil, err
 	}
+	req.MirrorChyanURL = pingURL
 
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -393,8 +421,13 @@ func (p *ArtifactProber) ProbeAll(
 	if req.IncludeMirrorChyan {
 		total++
 	}
+	fp := ProxyFingerprint(req.ProxyURL)
 	if total == 0 {
-		return []ArtifactProbeOutcome{}, nil
+		bucket := map[string]HealthMetric{}
+		if p.Health != nil {
+			bucket = p.Health.SnapshotBucket(ctx, fp)
+		}
+		return []ArtifactProbeOutcome{}, bucket, true, nil, nil
 	}
 
 	type indexedResult struct {
@@ -436,10 +469,16 @@ func (p *ArtifactProber) ProbeAll(
 	for _, r := range results {
 		updates = append(updates, r.update)
 	}
-	fp := ProxyFingerprint(req.ProxyURL)
-	var bucket map[string]HealthMetric
+	var (
+		bucket     map[string]HealthMetric
+		persisted  bool
+		persistErr error
+	)
 	if p.Health != nil {
-		bucket = p.Health.ApplyUpdates(ctx, fp, updates)
+		applyRes := p.Health.ApplyUpdatesResult(ctx, fp, updates)
+		bucket = applyRes.Bucket
+		persisted = applyRes.Persisted
+		persistErr = applyRes.Err
 	} else {
 		bucket = make(map[string]HealthMetric, total)
 		nowUnix := float64(p.clock().UnixNano()) / 1e9
@@ -496,7 +535,7 @@ func (p *ArtifactProber) ProbeAll(
 		}
 		outcomes = append(outcomes, out)
 	}
-	return outcomes, nil
+	return outcomes, bucket, persisted, persistErr, nil
 }
 
 func (p *ArtifactProber) probeCandidate(
@@ -766,76 +805,126 @@ func (p *ArtifactProber) probeMirrorChyanPublic(
 	}
 }
 
-// EnsureFreshForMode 检查指定网络指纹与下载模式下是否存在新鲜有效样本；若无则自动触发并发竞速测速。
-func (p *ArtifactProber) EnsureFreshForMode(
+// RunProbe 统一执行直接测速或 --ensure-fresh 缓存复用，确保冷缓存未命中时完整沿用请求参数。
+// 若健康表落盘失败，仍使用本轮内存测量结果生成排序与状态快照，并通过 Persisted=false 如实上报。
+func (p *ArtifactProber) RunProbe(
 	ctx context.Context,
-	candidates []ArtifactCandidate,
+	req ArtifactProbeRequest,
 	mode RouteMode,
-	proxyURL string,
+	ensureFresh bool,
 	ttl time.Duration,
-	expectBinary bool,
-	timeout time.Duration,
 	onProgress func(outcome ArtifactProbeOutcome, completed, total int),
-) (ranked []ArtifactCandidate, outcomes []ArtifactProbeOutcome, probed bool, err error) {
-	if ttl <= 0 {
-		ttl = DefaultMirrorHealthTTL
+) (ArtifactProbeRunResult, error) {
+	if _, err := validateMirrorChyanProbeURL(req.IncludeMirrorChyan, req.MirrorChyanURL); err != nil {
+		return ArtifactProbeRunResult{}, err
 	}
-	fp := ProxyFingerprint(proxyURL)
-	nowUnix := float64(p.clock().UnixNano()) / 1e9
-	bucket := map[string]HealthMetric{}
-	if p.Health != nil {
-		bucket = p.Health.SnapshotBucket(ctx, fp)
-	}
+	fp := ProxyFingerprint(req.ProxyURL)
 	reg := p.registry()
 
-	hasFreshValid := false
-	for _, cand := range candidates {
-		metric := bucket[cand.MirrorID]
-		if metric.MirrorID == "" {
-			metric.MirrorID = cand.MirrorID
-		}
-		if metric.IsStale(ttl.Seconds(), nowUnix) {
-			continue
-		}
-		bias := 0.0
-		if def, ok := reg.Get(cand.MirrorID); ok {
-			bias = def.PriorityBias
-		}
-		if ScoreForMode(metric, mode, bias, nowUnix) >= 0 {
-			hasFreshValid = true
-			break
-		}
-	}
+	var (
+		outcomes   []ArtifactProbeOutcome
+		bucket     map[string]HealthMetric
+		probed     bool
+		persisted  bool
+		persistErr error
+		err        error
+	)
 
-	if !hasFreshValid && len(candidates) > 0 {
-		outcomes, err = p.ProbeAll(ctx, ArtifactProbeRequest{
-			Candidates:         candidates,
-			ProxyURL:           proxyURL,
-			SampleThroughput:   true,
-			ExpectBinary:       expectBinary,
-			IncludeMirrorChyan: false,
-			Timeout:            timeout,
-		}, onProgress)
-		if err != nil {
-			return nil, nil, false, err
+	shouldProbe := !ensureFresh
+	if ensureFresh {
+		if ttl <= 0 {
+			ttl = DefaultMirrorHealthTTL
 		}
-		probed = true
+		nowUnix := float64(p.clock().UnixNano()) / 1e9
+		bucket = map[string]HealthMetric{}
 		if p.Health != nil {
 			bucket = p.Health.SnapshotBucket(ctx, fp)
 		}
+		hasFreshCandidate := len(req.Candidates) == 0
+		for _, cand := range req.Candidates {
+			metric := bucket[cand.MirrorID]
+			if metric.MirrorID == "" {
+				metric.MirrorID = cand.MirrorID
+			}
+			if metric.IsStale(ttl.Seconds(), nowUnix) {
+				continue
+			}
+			bias := 0.0
+			if def, ok := reg.Get(cand.MirrorID); ok {
+				bias = def.PriorityBias
+			}
+			if ScoreForMode(metric, mode, bias, nowUnix) >= 0 {
+				hasFreshCandidate = true
+				break
+			}
+		}
+		hasFreshMirrorChyan := !req.IncludeMirrorChyan || !bucket["mirrorchyan"].IsStale(ttl.Seconds(), nowUnix)
+		if (!hasFreshCandidate || !hasFreshMirrorChyan) && (len(req.Candidates) > 0 || req.IncludeMirrorChyan) {
+			shouldProbe = true
+		} else {
+			persisted = true
+		}
 	}
-	ranked = RankArtifactCandidates(candidates, bucket, reg, mode, float64(p.clock().UnixNano())/1e9)
-	return ranked, outcomes, probed, nil
+
+	if shouldProbe {
+		outcomes, bucket, persisted, persistErr, err = p.probeAllDetailed(ctx, req, onProgress)
+		if err != nil {
+			return ArtifactProbeRunResult{}, err
+		}
+		probed = true
+	}
+
+	if outcomes == nil {
+		outcomes = []ArtifactProbeOutcome{}
+	}
+	ranked := RankArtifactCandidates(req.Candidates, bucket, reg, mode, float64(p.clock().UnixNano())/1e9)
+	if ranked == nil {
+		ranked = []ArtifactCandidate{}
+	}
+	persistErrText := ""
+	if persistErr != nil {
+		persistErrText = persistErr.Error()
+	}
+	return ArtifactProbeRunResult{
+		Outcomes:     outcomes,
+		Ranked:       ranked,
+		Status:       p.statusSnapshotFromBucket(fp, bucket),
+		Probed:       probed,
+		Persisted:    persisted,
+		PersistError: persistErrText,
+	}, nil
+}
+
+// EnsureFreshForMode 检查指定网络指纹与下载模式下是否存在新鲜有效样本；若无则沿用原请求参数触发并发竞速测速。
+func (p *ArtifactProber) EnsureFreshForMode(
+	ctx context.Context,
+	req ArtifactProbeRequest,
+	mode RouteMode,
+	ttl time.Duration,
+	onProgress func(outcome ArtifactProbeOutcome, completed, total int),
+) (ranked []ArtifactCandidate, outcomes []ArtifactProbeOutcome, probed bool, err error) {
+	res, err := p.RunProbe(ctx, req, mode, true, ttl, onProgress)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return res.Ranked, res.Outcomes, res.Probed, nil
 }
 
 // StatusSnapshot 输出与 MAS 下载中心前端完全对齐的镜像健康快照。
 func (p *ArtifactProber) StatusSnapshot(ctx context.Context, proxyURL string) ArtifactMirrorStatusSnapshot {
 	fp := ProxyFingerprint(proxyURL)
-	nowUnix := float64(p.clock().UnixNano()) / 1e9
 	bucket := map[string]HealthMetric{}
 	if p.Health != nil {
 		bucket = p.Health.SnapshotBucket(ctx, fp)
 	}
+	return p.statusSnapshotFromBucket(fp, bucket)
+}
+
+func (p *ArtifactProber) statusSnapshotFromBucket(
+	fp string,
+	bucket map[string]HealthMetric,
+) ArtifactMirrorStatusSnapshot {
+	nowUnix := float64(p.clock().UnixNano()) / 1e9
 	reg := p.registry()
 	defs := reg.List()
 	items := make([]ArtifactMirrorStatusItem, 0, len(defs))
