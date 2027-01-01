@@ -40,7 +40,8 @@ const (
 	// DefaultMirrorHealthPersistTTL 是落盘记录的过期裁剪周期（24 小时）。
 	DefaultMirrorHealthPersistTTL = 24 * time.Hour
 
-	maxHealthStoreBytes = 512 << 10
+	// maxHealthStoreBytes 复用受管状态文件上限，避免在 Linux 上超出 ReadExternalFile 的大小限制。
+	maxHealthStoreBytes = filesystem.MaxStateFileBytes
 )
 
 // HealthMetric 记录单个镜像源在特定网络指纹下的 EWMA 指标与分级熔断器状态。

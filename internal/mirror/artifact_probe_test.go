@@ -10,6 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/config"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
 )
 
 func TestPayloadGuardAndProxyFingerprint(t *testing.T) {
@@ -171,6 +174,35 @@ func TestHealthStore_EWMA_CircuitBreaker_PersistenceAndScoring(t *testing.T) {
 	}
 	if ScoreForMode(reloaded["poison"], RouteModeHTTPXFull, 0, nowUnix) >= 0 {
 		t.Fatal("circuit-opened mirror must return -1")
+	}
+}
+
+func TestHealthStore_LayoutPersistenceWithinStateLimit(t *testing.T) {
+	if maxHealthStoreBytes > filesystem.MaxStateFileBytes {
+		t.Fatalf("maxHealthStoreBytes = %d, exceeds filesystem.MaxStateFileBytes (%d)", maxHealthStoreBytes, filesystem.MaxStateFileBytes)
+	}
+	clock := newFakeProbeClock()
+	root := t.TempDir()
+	layout, err := config.NewLayout(root, root)
+	if err != nil {
+		t.Fatalf("config.NewLayout() error = %v", err)
+	}
+	store := &HealthStore{Layout: layout, Clock: clock.Now}
+
+	ttfb, bw := 85.0, 12.0*1024*1024
+	srTrue := true
+	store.ApplyUpdates(t.Context(), "direct", []HealthUpdate{
+		{MirrorID: "ghfast", OK: true, TTFBMs: &ttfb, BwBps: &bw, SupportsRange: &srTrue},
+		{MirrorID: "ghproxy_com", OK: false, Poisoned: true, Reason: "HTML"},
+	})
+
+	reloaded := (&HealthStore{Layout: layout, Clock: clock.Now}).SnapshotBucket(t.Context(), "direct")
+	if got := reloaded["ghfast"]; got.SuccessCount != 1 || got.SupportsRange == nil || !*got.SupportsRange {
+		t.Fatalf("reloaded ghfast = %+v, want persisted healthy metric", got)
+	}
+	nowUnix := float64(clock.Now().UnixNano()) / 1e9
+	if got := reloaded["ghproxy_com"]; !got.IsCircuitOpen(nowUnix) {
+		t.Fatalf("reloaded ghproxy_com = %+v, want circuit open", got)
 	}
 }
 
