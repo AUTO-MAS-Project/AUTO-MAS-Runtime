@@ -172,6 +172,8 @@ func (h PackageHistory) Remember(ctx context.Context, key, indexURL string) {
 
 func cooldownFor(kind string) time.Duration {
 	switch kind {
+	case "poisoned":
+		return time.Hour
 	case "slow":
 		return PackageSlowCooldown
 	case "connection", "timeout", "http_429", "http_5xx":
@@ -198,7 +200,11 @@ func (h PackageHistory) RecordFailure(ctx context.Context, key, indexURL, kind s
 
 // cleanFailure 清理失效冷却，不因新版本增加故障类型而丢弃已知的测量值。
 func (s *PackageSourceState) cleanFailure(now time.Time) {
-	if !s.CooldownUntil.After(now) || s.CooldownUntil.After(now.Add(PackageSlowCooldown)) {
+	maxWindow := PackageSlowCooldown
+	if s.LastFailureKind == "poisoned" {
+		maxWindow = time.Hour
+	}
+	if !s.CooldownUntil.After(now) || s.CooldownUntil.After(now.Add(maxWindow)) {
 		s.CooldownUntil = time.Time{}
 		s.LastFailureKind = ""
 	} else if cooldownFor(s.LastFailureKind) == 0 {
@@ -232,6 +238,8 @@ func PackageHTTPFailure(status int) string {
 
 func (p ProbeResult) packageFailure() string {
 	switch {
+	case p.Poisoned || errors.Is(p.Err, errProbePoisoned):
+		return "poisoned"
 	case p.httpStatus != 0:
 		return PackageHTTPFailure(p.httpStatus)
 	case errors.Is(p.Err, errProbeBudgetExceeded), errors.Is(p.Err, context.DeadlineExceeded):

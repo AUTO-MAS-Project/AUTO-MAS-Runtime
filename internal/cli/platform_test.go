@@ -15,7 +15,7 @@ func platformCommands() []string {
 		"backend supervise", "bootstrap", "candidate prepare", "candidate solve", "candidate verify", "cleanup",
 		"dependencies check", "dependencies rebuild", "dependencies sync",
 		"doctor", "environment check", "environment ensure", "environment repair",
-		"mirror resolve",
+		"mirror probe", "mirror report", "mirror resolve",
 		"operation backup-quiescent", "operation baseline-digest", "operation discard-candidate", "operation identity", "operation latest-backup", "operation lease", "operation prune-backups", "operation recover", "operation restore-backup", "operation settle", "operation swap", "operation verify-takeover",
 		"repair", "version", "workspace check", "workspace stage", "workspace sync",
 	}

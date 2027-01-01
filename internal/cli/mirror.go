@@ -31,6 +31,8 @@ func mirrorGroup(deps *deps) *cobra.Command {
 	resolve.Flags().StringVar(&kind, "kind", "", "源类型，必填，目前支持 package-index")
 	resolve.Flags().BoolVar(&probe, "probe", false, "联网探测制品下载速度并更新健康缓存")
 	group.AddCommand(resolve)
+	group.AddCommand(mirrorProbeCommand(deps))
+	group.AddCommand(mirrorReportCommand(deps))
 	return group
 }
 
