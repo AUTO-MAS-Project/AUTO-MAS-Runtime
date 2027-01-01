@@ -34,6 +34,7 @@ var (
 	errProbeHTTPStatus     = errors.New("probe response status is not successful")
 	errProbeRedirectPolicy = errors.New("probe redirect violates download policy")
 	errProbeNoResponse     = errors.New("http client returned no response")
+	errProbePoisoned       = errors.New("probe response appears to be HTML or error page")
 )
 
 // ProbeTarget 描述一个 Kind 的探针：Path 拼在每个源的 base（package-index 用 packages 前缀）之后。
@@ -52,9 +53,13 @@ type ProbeResult struct {
 	TTFB           time.Duration
 	BytesPerSecond int64
 	Bytes          int64
-	// AcceptRanges 表示返回 206 或响应头 Accept-Ranges: bytes。
+	// AcceptRanges 表示返回 206 或响应头 Accept-Ranges: bytes（若响应带压缩编码则一律为 false）。
 	AcceptRanges bool
-	Err          error
+	// StrictRange 表示严格满足 HTTP 206 + 合法 Content-Range + 非压缩编码。
+	StrictRange bool
+	// Poisoned 表示响应疑似 HTML / 报错伪装页，需触发长熔断。
+	Poisoned bool
+	Err      error
 	// 按实际探测时刻记账，命中进程缓存时不可延长跨进程摘要或故障冷却。
 	cachedAt   time.Time
 	httpStatus int
@@ -307,16 +312,42 @@ func (p *Prober) probeSource(
 	if ttfb < 0 {
 		ttfb = 0
 	}
-	acceptRanges := response.StatusCode == http.StatusPartialContent ||
-		strings.EqualFold(strings.TrimSpace(response.Header.Get("Accept-Ranges")), "bytes")
+	compressed := HasNonIdentityEncoding(response.Header)
+	strictRange := StrictSupportsRange(response)
+	acceptRanges := !compressed && (response.StatusCode == http.StatusPartialContent ||
+		strings.EqualFold(strings.TrimSpace(response.Header.Get("Accept-Ranges")), "bytes"))
 	if window == 0 {
 		result.OK = true
 		result.TTFB = ttfb
 		result.AcceptRanges = acceptRanges
+		result.StrictRange = strictRange
 		return result
 	}
 
-	read, readErr := io.CopyN(io.Discard, response.Body, window)
+	// 先读取最多 4 KiB 头部样本做 HTML/报错伪装页检测，再流式丢弃窗口剩余字节。
+	sniffLimit := int64(artifactSniffBytes)
+	if window < sniffLimit {
+		sniffLimit = window
+	}
+	sniffBuf := make([]byte, sniffLimit)
+	sniffRead, sniffErr := io.ReadFull(response.Body, sniffBuf)
+	if sniffRead > 0 && IsHTMLOrErrorPayload(response.Header.Get("Content-Type"), sniffBuf[:sniffRead], true) {
+		result.Poisoned = true
+		result.AcceptRanges = false
+		result.StrictRange = false
+		result.Err = errProbePoisoned
+		return result
+	}
+	read := int64(sniffRead)
+	readErr := sniffErr
+	if errors.Is(readErr, io.ErrUnexpectedEOF) {
+		readErr = io.EOF
+	}
+	if readErr == nil && read < window {
+		var more int64
+		more, readErr = io.CopyN(io.Discard, response.Body, window-read)
+		read += more
+	}
 	finishedAt := p.clock()
 	if read == 0 && budgetCtx.Err() != nil {
 		result.Err = classifyProbeTransportError(operationCtx, budgetCtx, budgetCtx.Err())
@@ -344,6 +375,7 @@ func (p *Prober) probeSource(
 	result.OK = true
 	result.TTFB = ttfb
 	result.AcceptRanges = acceptRanges
+	result.StrictRange = strictRange
 	result.Bytes = read
 	result.BytesPerSecond = probeThroughput(read, finishedAt.Sub(headersAt))
 	return result

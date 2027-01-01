@@ -131,6 +131,9 @@ func (l *Layout) UVLockFile() string { return l.paths.uvLockFile }
 // PyPISourceFile 返回 Runtime 实例共享的包索引健康记录路径。
 func (l *Layout) PyPISourceFile() string { return filepath.Join(l.StateDir(), "pypi-source.json") }
 
+// MirrorHealthFile 返回跨进程共享的统一镜像健康表路径（含网络指纹分桶、EWMA 与熔断器状态）。
+func (l *Layout) MirrorHealthFile() string { return filepath.Join(l.StateDir(), "mirror-health.json") }
+
 // StateDir 返回 Runtime 状态文件目录。
 func (l *Layout) StateDir() string { return l.paths.stateDir }
 
