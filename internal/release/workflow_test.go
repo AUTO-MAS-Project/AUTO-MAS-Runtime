@@ -259,7 +259,7 @@ func TestReleaseWorkflow_PublishCnbJobContract(t *testing.T) {
 		snippet string
 	}{
 		{name: "job id", snippet: "publish-cnb:"},
-		{name: "after smoke", snippet: "needs:\n      - package\n      - publish\n      - smoke"},
+		{name: "after smoke", snippet: "needs:\n      - published\n      - smoke\n      - smoke-linux\n      - smoke-posix"},
 		{name: "windows runner", snippet: "runs-on: windows-latest"},
 		{name: "read-only permission", snippet: "permissions:\n      contents: read"},
 		{name: "repository checkout", snippet: "persist-credentials: false"},
@@ -401,5 +401,26 @@ func TestWorkflows_ImmutableActionReferences(t *testing.T) {
 				t.Errorf("%s: mutable action %s", path, ref)
 			}
 		}
+	}
+}
+
+func TestReleaseWorkflow_ResumePublished(t *testing.T) {
+	source := releaseWorkflowSource(t)
+	build, remainder, ok := strings.Cut(source, "\n  published:\n")
+	if !ok || !strings.Contains(build, "github.event_name == 'push'") {
+		t.Fatal("manual recovery must not build or publish GitHub assets")
+	}
+	metadata, smoke, ok := strings.Cut(remainder, "\n  smoke:\n")
+	if !ok {
+		t.Fatal("missing download verification after release selection")
+	}
+	for _, check := range []string{"needs.publish.result == 'success'", "github.ref == 'refs/heads/main'",
+		".immutable == true", ".draft == false", ".prerelease == false", "git/ref/tags/"} {
+		if !strings.Contains(metadata, check) {
+			t.Errorf("missing release recovery check %q", check)
+		}
+	}
+	if strings.Count(smoke, "needs: published\n") != 3 || !strings.Contains(smoke, "needs: [published, smoke, smoke-linux, smoke-posix, smoke-cnb-macos]") {
+		t.Error("both routes must run download checks before updating the host")
 	}
 }

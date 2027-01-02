@@ -104,16 +104,49 @@ func TestAssembleRuntimeRelease_AssetMatrix(t *testing.T) {
 			if runErr != nil {
 				t.Fatalf("assemble release: %v\n%s", runErr, output)
 			}
-			lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+			if strings.ContainsRune(string(data), '\r') || !strings.HasSuffix(string(data), "\n") {
+				t.Fatalf("checksum manifest must use LF with a final newline: %q", data)
+			}
+			lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 			if len(lines) != len(hashes) {
 				t.Fatalf("got %d checksum lines, want %d", len(lines), len(hashes))
 			}
 			for _, line := range lines {
-				hash, name, ok := strings.Cut(strings.TrimSuffix(line, "\r"), "  ")
+				hash, name, ok := strings.Cut(line, "  ")
 				if want := hashes[name]; !ok || want == "" || hash != want {
 					t.Fatalf("got checksum line %q, want valid unique asset and digest", line)
 				}
 				delete(hashes, name)
+			}
+		})
+	}
+}
+
+func TestSelectRuntimeChecksum(t *testing.T) {
+	awk, err := exec.LookPath("awk")
+	if err != nil {
+		t.Skip("checksum selector needs awk")
+	}
+	const name = "auto-mas-runtime_v1.2.3_darwin_amd64"
+	line := strings.Repeat("a", 64) + "  " + name
+	for _, tc := range []struct {
+		name, manifest string
+		wantOK         bool
+	}{
+		{"LF", line + "\n", true},
+		{"CRLF", line + "_extra\r\n" + line + "\r\n", true},
+		{"missing", line + "_extra\r\n", false},
+		{"duplicate", line + "\n" + line + "\r\n", false},
+		{"extra field", line + " other\n", false},
+		{"short digest", line[1:] + "\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(awk, "-v", "BINMODE=3", "-v", "name="+name, "-f",
+				filepath.ToSlash(filepath.Join(repositoryRoot(t), "scripts", "select-runtime-checksum.awk")))
+			cmd.Stdin = strings.NewReader(tc.manifest)
+			output, err := cmd.CombinedOutput()
+			if (err == nil) != tc.wantOK || (tc.wantOK && string(output) != line+"\n") {
+				t.Fatalf("output %q, error %v, want success %t", output, err, tc.wantOK)
 			}
 		})
 	}
