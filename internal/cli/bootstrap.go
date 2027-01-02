@@ -92,6 +92,9 @@ func runBootstrap(
 			returnErr = errors.Join(returnErr, mutationCloseError(closeErr))
 		}
 	}()
+	if err := requireLegacyDependencyEnvironment(deps.global.layout, protocol.StageBootstrap); err != nil {
+		return sessionSuccess{}, err
+	}
 	if err := recoverPreparationTransaction(ctx, store, deps.global.layout, recoveryMode{bootstrap: true}); err != nil {
 		return sessionSuccess{}, err
 	}

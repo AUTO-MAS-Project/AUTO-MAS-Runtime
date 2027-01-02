@@ -23,6 +23,28 @@ import (
 
 const m5TransactionCleanupTimeout = 30 * time.Second
 
+// requireLegacyDependencyEnvironment 在 mutation 租约内保护 T07 已接管的环境。
+// 旧 M5 操作使用后端仓库的基础 uv.lock，精确同步或重建会卸载联合求解的插件。
+func requireLegacyDependencyEnvironment(layout *config.Layout, stage protocol.Stage) error {
+	marked, err := uv.HasManagedPluginsMarker(layout.VenvDir())
+	if err != nil {
+		return &commandError{
+			code: protocol.CodeUnsupportedMode, stage: stage,
+			message: "无法确认插件环境归属，请通过主程序修复插件环境",
+			details: map[string]any{"reason": "managed_plugins_marker_invalid"}, cause: err,
+		}
+	}
+	if marked {
+		return &commandError{
+			code: protocol.CodeUnsupportedMode, stage: stage,
+			message: "当前环境由插件联合求解管理，请通过主程序启动或修复插件环境",
+			details: map[string]any{"reason": "managed_plugin_environment"},
+			cause:   errors.New("legacy dependency mutation would remove managed plugins"),
+		}
+	}
+	return nil
+}
+
 func beginM5Transaction(
 	ctx context.Context,
 	store environmentStateStore,
