@@ -25,6 +25,7 @@ var (
 	errInvalidRepositoryRead = errors.New("repository read request is invalid")
 	errInvalidRepositoryID   = errors.New("repository identity is invalid")
 	errVersionFileTooLarge   = errors.New("repository version file is too large")
+	errRepositoryReadCleanup = errors.New("repository read cleanup failed")
 )
 
 // Revision 保存经静态校验的仓库版本、分支、Commit 和来源。
@@ -206,7 +207,11 @@ func (goGitRepositoryReader) Inspect(
 	if err != nil {
 		return repositorySnapshot{}, fmt.Errorf("open repository: %w", err)
 	}
-	defer func() { returnErr = errors.Join(returnErr, files.close()) }()
+	defer func() {
+		if closeErr := files.close(); closeErr != nil {
+			returnErr = errors.Join(returnErr, fmt.Errorf("%w: %w", errRepositoryReadCleanup, closeErr))
+		}
+	}()
 	return inspectOpenRepository(ctx, repository)
 }
 
@@ -314,7 +319,17 @@ func inspectOpenRepository(ctx context.Context, repository *git.Repository) (rep
 	// go-git 的 ReferenceIter.Close 无返回值；调用仅用于释放迭代器。
 	tags.Close()
 
-	versionFile, err := commit.File(repositoryVersionTreePath)
+	// Tree.File masks subtree read errors as ErrFileNotFound, including permission
+	// or filesystem identity errors. Keep the actual cause for recovery decisions.
+	tree, err := commit.Tree()
+	if err != nil {
+		return repositorySnapshot{}, fmt.Errorf("read repository version entry: %w", err)
+	}
+	entry, err := tree.FindEntry(repositoryVersionTreePath)
+	if err != nil {
+		return repositorySnapshot{}, fmt.Errorf("read repository version entry: %w", err)
+	}
+	versionFile, err := tree.TreeEntryFile(entry)
 	if err != nil {
 		return repositorySnapshot{}, fmt.Errorf("read repository version entry: %w", err)
 	}
@@ -328,6 +343,9 @@ func inspectOpenRepository(ctx context.Context, repository *git.Repository) (rep
 	}
 	payload, readErr := io.ReadAll(io.LimitReader(reader, maxRepositoryVersionBytes+1))
 	closeErr := reader.Close()
+	if closeErr != nil {
+		closeErr = fmt.Errorf("%w: %w", errRepositoryReadCleanup, closeErr)
+	}
 	if readErr != nil || closeErr != nil {
 		return repositorySnapshot{}, errors.Join(
 			wrapRepositoryError("read repository version blob", readErr),

@@ -3,10 +3,15 @@ package gitrepo
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"time"
 
+	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/filesystem"
+	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/logging"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/mirror"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/protocol"
 	"github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/internal/state"
@@ -99,12 +104,13 @@ func (s *Service) Stage(ctx context.Context, request StageRequest) (result Stage
 		}
 		if tx.Stage == protocol.StageWorkspaceVerify && tx.TargetVersion == current.Version && tx.BaseCommit == current.Commit {
 			fetched, err := s.readPreparedFetch(ctx, tx, request.Target)
-			if err != nil {
+			if err == nil {
+				return StageResult{Revision: fetched.Revision, Staged: fetched.Revision.Commit() != current.Commit, CommitMessage: fetched.CommitMessage}, nil
+			}
+			if err := discardUnavailablePrepared(ctx, runtime, logger, request.StageReporter, tx, current, err); err != nil {
 				return StageResult{}, err
 			}
-			return StageResult{Revision: fetched.Revision, Staged: fetched.Revision.Commit() != current.Commit, CommitMessage: fetched.CommitMessage}, nil
-		}
-		if _, err := runtime.Recover(ctx, RecoveryRequest{LogPath: logger.LogPath(), DiscardStaged: true}); err != nil {
+		} else if _, err := runtime.Recover(ctx, RecoveryRequest{LogPath: logger.LogPath(), DiscardStaged: true}); err != nil {
 			return StageResult{}, err
 		}
 	} else if !errors.Is(err, state.ErrNotFound) {
@@ -162,13 +168,21 @@ func (s *Service) inspectPrepared(ctx context.Context, path, expectedCommit stri
 		if err == nil {
 			err = errDirectoryIdentityMissing
 		}
-		return FetchResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "prepared_update_missing", err)
+		failure := serviceAmbiguousError(protocol.StageWorkspaceVerify, "prepared_update_missing", err)
+		if errors.Is(err, os.ErrNotExist) && !isAmbiguousFilesystemError(err) {
+			return FetchResult{}, &unavailablePreparedError{cause: failure}
+		}
+		return FetchResult{}, failure
 	}
 	identityToken := lease.Identity()
 	snapshot, inspectErr := s.reader.Inspect(ctx, repositoryAccess{path: path, lease: lease})
 	closeErr := lease.Close()
 	if inspectErr != nil || closeErr != nil {
-		return FetchResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "prepared_update_unreadable", errors.Join(inspectErr, closeErr))
+		failure := serviceAmbiguousError(protocol.StageWorkspaceVerify, "prepared_update_unreadable", errors.Join(inspectErr, closeErr))
+		if closeErr == nil && identityToken != nil && isUnreadablePrepared(ctx, inspectErr) {
+			return FetchResult{}, &unavailablePreparedError{cause: failure, directoryIdentity: identityToken}
+		}
+		return FetchResult{}, failure
 	}
 	identity, err := repositoryIdentityFromSnapshot(snapshot)
 	if err != nil || identity.version != target.Version() || identity.branch != target.Branch() || identityToken == nil || (expectedCommit != "" && identity.commit != expectedCommit) {
@@ -182,6 +196,80 @@ func (s *Service) inspectPrepared(ctx context.Context, path, expectedCommit stri
 		return FetchResult{}, serviceAmbiguousError(protocol.StageWorkspaceVerify, "prepared_update_revision", err)
 	}
 	return FetchResult{RepositoryPath: path, Revision: revision, DirectoryIdentity: identityToken, CommitMessage: stagedCommitMessage(snapshot.commitMessage)}, nil
+}
+
+// unavailablePreparedError 只允许复验后缺失目录或无法读取的暂存，保留原协议错误。
+type unavailablePreparedError struct {
+	cause             *Error
+	directoryIdentity *filesystem.DirectoryIdentity
+}
+
+func (e *unavailablePreparedError) Error() string { return e.cause.Error() }
+func (e *unavailablePreparedError) Unwrap() error { return e.cause }
+
+func isUnreadablePrepared(ctx context.Context, err error) bool {
+	if err == nil || isCancellation(ctx, err) || errors.Is(err, os.ErrPermission) ||
+		isAmbiguousFilesystemError(err) || errors.Is(err, errInvalidRepositoryID) ||
+		errors.Is(err, errVersionFileTooLarge) || errors.Is(err, errRepositoryReadCleanup) {
+		return false
+	}
+	// go-git reports permission-denied HEAD/ref files as these missing-repository
+	// or missing-reference errors. Neither proves a discardable stage.
+	if errors.Is(err, git.ErrRepositoryNotExists) || errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return false
+	}
+	// reader 可能把读取、关闭错误合并；不能仅凭其中一个读取错误忽略其他失败。
+	for err != nil {
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			causes := joined.Unwrap()
+			if len(causes) != 1 {
+				return false
+			}
+			err = causes[0]
+		} else {
+			err = errors.Unwrap(err)
+		}
+	}
+	return true
+}
+
+func discardUnavailablePrepared(ctx context.Context, rt syncRuntime, logger OperationLogger, reporter StageReporter, tx state.TransactionState, current CheckResult, cause error) error {
+	var unavailable *unavailablePreparedError
+	if !errors.As(cause, &unavailable) || isCancellation(ctx, cause) || !current.Healthy ||
+		current.Version != tx.TargetVersion || current.Commit != tx.BaseCommit {
+		return cause
+	}
+	result, err := rt.Recover(ctx, RecoveryRequest{
+		DiscardStaged: true, LogPath: logger.LogPath(), StageReporter: reporter,
+		discardPrepared: &preparedDiscardRequest{transaction: tx, active: current, updateIdentity: unavailable.directoryIdentity},
+	})
+	if err != nil {
+		return err
+	}
+	if !result.TransactionRemoved {
+		return cause
+	}
+	// 已完成受审计的恢复；本地诊断日志故障不应再次阻止健康仓库启动。
+	_, _ = logger.Record(ctx, logging.LevelWarn, "已清理不可读取的后台暂存更新", map[string]any{
+		"operationId": tx.OperationID, "reason": unavailable.cause.Details()["reason"], "cause": unavailable.cause.Unwrap().Error(),
+	})
+	return nil
+}
+
+// discardObsoleteStage 保留正常旧版本暂存清理行为；损坏的 verify 暂存
+// 仍须按原准备版本复验，并满足与正常启动相同的安全丢弃条件。
+func (s *Service) discardObsoleteStage(ctx context.Context, rt syncRuntime, logger OperationLogger, reporter StageReporter, tx state.TransactionState, current CheckResult) error {
+	if tx.Stage == protocol.StageWorkspaceVerify && current.Healthy &&
+		current.Version == tx.TargetVersion && current.Commit == tx.BaseCommit {
+		target, err := ParseTarget(tx.TargetVersion)
+		if err == nil && target.Branch() == current.Branch {
+			if _, err := s.readPreparedFetch(ctx, tx, target); err != nil {
+				return discardUnavailablePrepared(ctx, rt, logger, reporter, tx, current, err)
+			}
+		}
+	}
+	_, err := rt.Recover(ctx, RecoveryRequest{LogPath: logger.LogPath(), DiscardStaged: true})
+	return err
 }
 
 func stagedCommitMessage(message string) string {

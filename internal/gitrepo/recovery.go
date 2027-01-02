@@ -79,9 +79,17 @@ func (s *stateRecoveryStore) WriteEnvironment(
 
 // RecoveryRequest 提供补写 repository_changed 所需的当前 Runtime 日志路径。
 type RecoveryRequest struct {
-	DiscardStaged bool
-	LogPath       string
-	StageReporter StageReporter
+	DiscardStaged   bool
+	LogPath         string
+	StageReporter   StageReporter
+	discardPrepared *preparedDiscardRequest
+}
+
+// preparedDiscardRequest 绑定本次复验失败时的事务和目录身份，不能扩大普通恢复的可删范围。
+type preparedDiscardRequest struct {
+	transaction    state.TransactionState
+	active         CheckResult
+	updateIdentity *filesystem.DirectoryIdentity
 }
 
 // RecoveryResult 保存恢复动作和已证明 active revision 的事实。
@@ -191,6 +199,9 @@ func (r *Recovery) Recover(
 			returnErr = &recoveryDiagnosticError{cause: returnErr, snapshot: diagnostics}
 		}
 	}()
+	if request.discardPrepared != nil {
+		return r.recoverUnavailablePrepared(ctx, request, transaction, paths, &diagnostics)
+	}
 	if transaction.state.Command == "workspace stage" && (transaction.state.Stage == protocol.StageWorkspaceClone || transaction.state.Stage == protocol.StageWorkspaceVerify) {
 		update, err := r.classifyPath(ctx, paths.update, recoveryPathPolicy{
 			allowUnreadable: transaction.state.Stage == protocol.StageWorkspaceClone,
@@ -348,8 +359,9 @@ type recoveryPath struct {
 }
 
 type recoveryPathPolicy struct {
-	allowUnreadable      bool
-	allowInvalidIdentity bool
+	allowUnreadable         bool
+	allowInvalidIdentity    bool
+	allowUnreadablePrepared bool
 }
 
 func (p recoveryPath) exists() bool {
@@ -404,7 +416,8 @@ func (r *Recovery) classifyPath(
 		return recoveryPath{}, fmt.Errorf("close recovery path lease: %w", err)
 	}
 	if err != nil {
-		if policy.allowUnreadable && !isCancellation(ctx, err) && !errors.Is(err, os.ErrPermission) {
+		if (policy.allowUnreadable && !isCancellation(ctx, err) && !errors.Is(err, os.ErrPermission)) ||
+			(policy.allowUnreadablePrepared && isUnreadablePrepared(ctx, err)) {
 			return recoveryPath{kind: recoveryPathIncomplete, directoryIdentity: directoryIdentity}, nil
 		}
 		return recoveryPath{}, fmt.Errorf("inspect recovery repository: %w", err)
@@ -436,6 +449,51 @@ func (r *Recovery) classificationError(
 		return recoveryCancelledError(stage, cause)
 	}
 	return recoveryAmbiguousError(stage, reason, cause)
+}
+
+func (r *Recovery) recoverUnavailablePrepared(ctx context.Context, request RecoveryRequest, transaction recoveryTransaction, paths recoveryPaths, diagnostics *recoveryDiagnostics) (RecoveryResult, error) {
+	discard := request.discardPrepared
+	tx := transaction.state
+	if !request.DiscardStaged || tx.Command != "workspace stage" || tx.Stage != protocol.StageWorkspaceVerify ||
+		tx != discard.transaction || !discard.active.Healthy {
+		return RecoveryResult{}, recoveryAmbiguousError(tx.Stage, "staged_update_transaction_changed", errRecoveryIdentityUnknown)
+	}
+	active, err := r.classifyPath(ctx, paths.repository, recoveryPathPolicy{})
+	diagnostics.repository = describeRecoveryDirectory(active, err)
+	if err != nil {
+		return RecoveryResult{}, r.classificationError(ctx, tx.Stage, "repository_unknown", err)
+	}
+	if active.kind != recoveryPathValid || active.identity.version != tx.TargetVersion ||
+		active.identity.commit != tx.BaseCommit || active.identity.branch != discard.active.Branch ||
+		!active.directoryIdentity.Equal(discard.active.directoryIdentity) {
+		return RecoveryResult{}, recoveryAmbiguousError(tx.Stage, "staged_update_base_changed", errRecoveryIdentityUnknown)
+	}
+	previous, err := filesystem.InspectManagedDirectory(ctx, r.layout, paths.previous)
+	if err != nil {
+		return RecoveryResult{}, r.classificationError(ctx, tx.Stage, "previous_unknown", err)
+	}
+	if previous.Exists {
+		return RecoveryResult{}, recoveryAmbiguousError(tx.Stage, "staged_update_previous_exists", errRecoveryIdentityUnknown)
+	}
+	update, err := r.classifyPath(ctx, paths.update, recoveryPathPolicy{allowUnreadablePrepared: true})
+	diagnostics.update = describeRecoveryDirectory(update, err)
+	if err != nil {
+		return RecoveryResult{}, r.classificationError(ctx, tx.Stage, "staged_update_unknown", err)
+	}
+	result := RecoveryResult{}
+	if discard.updateIdentity == nil {
+		if update.kind != recoveryPathMissing {
+			return result, recoveryAmbiguousError(tx.Stage, "staged_update_identity_changed", errRecoveryIdentityUnknown)
+		}
+	} else {
+		if update.kind != recoveryPathIncomplete || !update.directoryIdentity.Equal(discard.updateIdentity) {
+			return result, recoveryAmbiguousError(tx.Stage, "staged_update_identity_changed", errRecoveryIdentityUnknown)
+		}
+		if err := r.removeRecoveryTree(ctx, filesystem.DeleteRepositoryUpdate, paths.update, tx.OperationID, recoveryUpdateCleanupReason, update.directoryIdentity, &result, request.StageReporter, false); err != nil {
+			return result, err
+		}
+	}
+	return r.finishRecovery(ctx, transaction, result, request.StageReporter, false)
 }
 
 func (r *Recovery) recoverBeforeSwap(
