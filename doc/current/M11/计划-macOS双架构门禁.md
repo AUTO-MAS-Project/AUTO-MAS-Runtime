@@ -271,3 +271,10 @@ C24 的上游证据见 [桌面发布配置](https://github.com/AUTO-MAS-Project/
 - 合并前候选 `2351f7a` 已通过 Windows、Linux 双架构、macOS 15 Intel、macOS 15/26 ARM64 的常规 CI，以及两档 ARM64 的双 APFS 故障矩阵。[常规 CI](https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/actions/runs/47598914413) · [双 APFS 故障矩阵](https://github.com/AUTO-MAS-Project/AUTO-MAS-Runtime/actions/runs/47598914397)
 - 合入 `origin/main` 的 `73f9380` 时，Linux 保留主线 guardian/session、状态与 glibc wheel 规则，Darwin 保留 launchd、APFS 和 Mach-O 校验。Windows 签名与原始摘要在扩展成五资产清单之前校验。新发版要求 macOS 双架构，CNB 仍可回填只有 Windows/Linux 制品的历史版本。
 - 合并候选本机通过 ARM64 `scripts/verify-posix.sh`、Intel Rosetta 官方 uv 与真实监督生命周期、工作流 `actionlint` 以及 Windows/Linux amd64 编译检查。合并提交的原生 CI 和实际发行仍待独立验收。
+
+## T11.9 已发布版本的下载验收恢复
+
+组装统一写入 LF。GitHub 和 CNB 的原始清单必须逐字节一致，仅在提取当前架构的一条摘要时接受 CRLF。
+用 `go test ./internal/release -run 'TestAssembleRuntimeRelease|TestSelectRuntimeChecksum'` 覆盖 Windows 组装、旧清单、缺失和重复目标。
+
+仅在 GitHub 已发布但后续验收中断时，在 main 手动运行 Release，传入已锁定的正式版本标签和签名程序 `version --output ndjson` 返回的原始 `details.buildDate`。提交从远端标签读取。恢复时跳过构建、签名和 GitHub 上传，重跑 Windows、Linux、macOS 下载验收，失败即停止。CNB 同步及原生下载验收均通过后才提交主仓 PR。

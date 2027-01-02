@@ -94,7 +94,7 @@ func TestReleaseAssets_CNBNativeMacOSSmoke(t *testing.T) {
 		t.Fatal("missing native CNB macOS smoke job")
 	}
 	for _, required := range []string{
-		"needs: [package, publish-cnb]", "runner: macos-15-intel", "runner: macos-15",
+		"needs: [published, publish-cnb]", "runner: macos-15-intel", "runner: macos-15",
 		"cmp github/SHA256SUMS.txt cnb/SHA256SUMS.txt",
 		"shasum -a 256 -c selected.sha256", "go run ./scripts/release-smoke",
 	} {

@@ -27,4 +27,5 @@ $lines = foreach ($name in ($expected | Sort-Object)) {
     }
     "$hash  $name"
 }
-$lines | Set-Content -LiteralPath (Join-Path $AssetsDirectory 'SHA256SUMS.txt') -Encoding ascii
+$manifest = Join-Path $AssetsDirectory 'SHA256SUMS.txt'
+[IO.File]::WriteAllText($manifest, ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
