@@ -394,9 +394,12 @@ jobs:
             echo "build_date=$BUILD_DATE"
           } >> "$GITHUB_OUTPUT"
 
+  # 恢复时构建祖先被跳过，默认 success() 会继续传播跳过状态。
+  # 显式处理取消，并逐项要求直接依赖成功，验收失败或未执行都不能继续发布。
   smoke:
     name: Smoke test published release
     needs: published
+    if: ${{ !cancelled() && needs.published.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
@@ -567,6 +570,7 @@ jobs:
 
   smoke-linux:
     needs: published
+    if: ${{ !cancelled() && needs.published.result == 'success' }}
     strategy:
       matrix:
         include:
@@ -598,6 +602,10 @@ jobs:
       - smoke
       - smoke-linux
       - smoke-posix
+    if: >-
+      !cancelled() && needs.published.result == 'success' &&
+      needs.smoke.result == 'success' && needs.smoke-linux.result == 'success' &&
+      needs.smoke-posix.result == 'success'
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
@@ -719,6 +727,7 @@ jobs:
   smoke-posix:
     name: Smoke published ${{ matrix.os }}/${{ matrix.arch }} on ${{ matrix.runner }}
     needs: published
+    if: ${{ !cancelled() && needs.published.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     strategy:
@@ -778,6 +787,9 @@ jobs:
   smoke-cnb-macos:
     name: Smoke CNB macOS/${{ matrix.arch }} on ${{ matrix.runner }}
     needs: [published, publish-cnb]
+    if: >-
+      !cancelled() && needs.published.result == 'success' &&
+      needs.publish-cnb.result == 'success'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     strategy:
@@ -833,7 +845,11 @@ jobs:
   host-runtime-pr:
     name: 提交主仓随包 Runtime 版本
     needs: [published, smoke, smoke-linux, smoke-posix, smoke-cnb-macos]
-    if: github.repository == 'AUTO-MAS-Project/AUTO-MAS-Runtime' && needs.published.outputs.stable == 'true'
+    if: >-
+      !cancelled() && github.repository == 'AUTO-MAS-Project/AUTO-MAS-Runtime' &&
+      needs.published.result == 'success' && needs.published.outputs.stable == 'true' &&
+      needs.smoke.result == 'success' && needs.smoke-linux.result == 'success' &&
+      needs.smoke-posix.result == 'success' && needs.smoke-cnb-macos.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

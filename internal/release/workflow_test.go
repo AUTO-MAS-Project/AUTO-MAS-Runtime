@@ -424,3 +424,32 @@ func TestReleaseWorkflow_ResumePublished(t *testing.T) {
 		t.Error("both routes must run download checks before updating the host")
 	}
 }
+
+// 恢复时构建任务被跳过，默认的 success() 会沿依赖链跳过所有下载验收。
+func TestReleaseWorkflow_ResumeJobGates(t *testing.T) {
+	source := releaseWorkflowSource(t)
+	for _, tc := range []struct {
+		job   string
+		needs []string
+	}{
+		{"smoke", []string{"published"}},
+		{"smoke-linux", []string{"published"}},
+		{"smoke-posix", []string{"published"}},
+		{"publish-cnb", []string{"published", "smoke", "smoke-linux", "smoke-posix"}},
+		{"smoke-cnb-macos", []string{"published", "publish-cnb"}},
+		{"host-runtime-pr", []string{"published", "smoke", "smoke-linux", "smoke-posix", "smoke-cnb-macos"}},
+	} {
+		t.Run(tc.job, func(t *testing.T) {
+			_, job, found := strings.Cut(source, "\n  "+tc.job+":\n")
+			header, _, _ := strings.Cut(job, "\n    runs-on:")
+			if !found || !strings.Contains(header, "!cancelled()") {
+				t.Fatal("missing explicit status check for recovery with skipped ancestors")
+			}
+			for _, dep := range tc.needs {
+				if !strings.Contains(header, "needs."+dep+".result == 'success'") {
+					t.Errorf("must require successful %s before %s", dep, tc.job)
+				}
+			}
+		})
+	}
+}
